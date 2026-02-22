@@ -854,7 +854,7 @@ end
 """
     jacobian(::ForwardMode, args...; kwargs...)
 
-Equivalent to gradient(::ForwardMode, args...; kwargs...)
+Equivalent to `gradient(::ForwardMode, args...; kwargs...)`
 """
 @inline function jacobian(fm::ForwardMode, args...; kwargs...)
     return gradient(fm, args...; kwargs...)
@@ -1296,7 +1296,6 @@ No guarantees are presently made about the type of the AbstractArray returned by
 
 In the future, when this function is extended to handle non-array return types, 
 this function will return an AbstractArray of shape `size(output)` of values of the input type. 
-```
 """
 @generated function jacobian(
         mode::ReverseMode,
@@ -1333,7 +1332,7 @@ end
 
 Compute the Hessian-vector product of an array-input scalar-output function `f`, as evaluated at `x` times the vector `v`.
 
-In other words, compute hessian(f)(x) * v
+In other words, compute `hessian(f)(x) * v`.
 
 See [`hvp!`](@ref) for a version which stores the result in an existing buffer and also [`hvp_and_gradient!`](@ref) for a function to compute both the hvp and the gradient in a single call.
 
@@ -1364,7 +1363,7 @@ Compute an in-place Hessian-vector product of an array-input scalar-output funct
 The result will be stored into `res`. The function still allocates and zero's a buffer to store the intermediate gradient, which is
 not returned to the user.
 
-In other words, compute res .= hessian(f)(x) * v
+In other words, compute `res .= hessian(f)(x) * v`
 
 See [`hvp_and_gradient!`](@ref) for a function to compute both the hvp and the gradient in a single call.
 
@@ -1406,7 +1405,7 @@ than computing them separately.
 
 The result will be stored into `res`. The gradient will be stored into `grad`.
 
-In other words, compute res .= hessian(f)(x) * v  and grad .= gradient(Reverse, f)(x)
+In other words, compute `res .= hessian(f)(x) * v` and `grad .= gradient(Reverse, f)(x)`
 
 Example:
 
