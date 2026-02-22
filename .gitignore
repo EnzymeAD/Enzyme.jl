@@ -12,6 +12,7 @@ lib/EnzymeCore/Manifest.toml
 /docs/build/
 /docs/src/generated/
 /docs/src/release-notes/
+/docs/src/notebooks/*.md
 test/integration/**/Manifest.toml
 .vscode
 .CondaPkg
