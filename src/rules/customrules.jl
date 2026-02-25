@@ -1047,7 +1047,7 @@ function enzyme_custom_setup_ret(
 
     # Conditionally use the get return. This is done because EnzymeGradientUtilsGetReturnDiffeType
     # calls differential use analysis to determine needsprimal/shadow. However, since now this function
-    # is used as part of differential use analysis, we need to avoid an ininite recursion. Thus use
+    # is used as part of differential use analysis, we need to avoid an infinite recursion. Thus use
     # the version without differential use if actual unreachable results are not available anyways.
     uncacheable = Vector{UInt8}(undef, length(collect(orig.operands)) - 1)
     cmode = mode
@@ -1184,8 +1184,8 @@ end
         )
     end
 
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     world = enzyme_world()
 
     # TODO: don't inject the code multiple times for multiple calls
@@ -1807,8 +1807,8 @@ function enzyme_custom_common_rev(
     alloctx = LLVM.IRBuilder()
     position!(alloctx, LLVM.at_end(LLVM.BasicBlock(API.EnzymeGradientUtilsAllocationBlock(gutils))))
 
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     world = enzyme_world()
 
     mode = get_mode(gutils)
