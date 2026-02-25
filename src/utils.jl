@@ -176,7 +176,7 @@ function setup_global(
     return gv
 end
 
-# This mimicks literal_pointer_val / literal_pointer_val_slot
+# This mimics literal_pointer_val / literal_pointer_val_slot
 # If `insert_name_if_not_exists` is not `nothing`, `val` goes in the table of the compilation
 # `enzyme_ctx` under a name, and the code then refers to that name (see `insert_julia_value!`).
 # A well-known value (`JuliaGlobalNameMap`, `JuliaEnzymeNameMap`) always keeps its well-known
