@@ -485,9 +485,11 @@ end
 
 # The thunks of a package that differentiates while it precompiles, in a process that loads
 # its image. Needs code that can go into an image from Julia's code generator, which wrote the
-# addresses of Julia values into the code before 1.11. Once with the `InlineABI` requested, and
-# once with the default ABI, which the `InlineABI` stands in for while an image is generated
-# (see `Enzyme.Compiler.aot_abi`, and issue #681).
+# addresses of Julia values into the code before 1.11. Once with the `InlineABI` requested,
+# which puts the code into the image, and once with the default ABI, whose thunks are held by
+# their entry points and linked again where the image is loaded (issue #681). The latter
+# does not need relocatable code, but some of the functions below do not differentiate on
+# Julia 1.10 while an image is generated.
 @testset "Thunks in a package image: $abi_name" for (abi_name, pkg, rev, fwd) in (
         ("InlineABI", "EnzymeInlineABIAOT", "set_abi(Reverse, InlineABI)", "set_abi(Forward, InlineABI)"),
         ("default ABI", "EnzymeDefaultABIAOT", "Reverse", "Forward"),
@@ -625,16 +627,16 @@ end
         )
         exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
         push!(exec, "--pkgimages=yes")
-        # Where Julia binds the values of a thunk to its code (`LLVMCALL_GLOBAL_SLOTS`), the
-        # thunk holds nothing, and only the process that compiled it, which has the values,
-        # can generate the code of a call of it: a process that loads the image runs the code
-        # that the image has.
+        # Where Julia binds the values of an `InlineABI` thunk to its code
+        # (`LLVMCALL_GLOBAL_SLOTS`), the thunk holds nothing, and only the process that compiled
+        # it, which has the values, can generate the code of a call of it: a process that loads
+        # the image runs the code that the image has.
         code = """
         using Enzyme, $pkg
         # A call that this process compiles, of a derivative of the image. Its argument is a
         # constant, which Julia's compiler tries to specialize the call of the thunk for.
         fresh() = Enzyme.autodiff($pkg.R, $pkg.scaled, Active(4.0))[1][1]
-        # The image has no code for a call of this thunk.
+        # The image has no code for a call of this thunk. The default ABI links it here.
         late = try
             string($pkg.late(4.0))
         catch err
@@ -688,8 +690,8 @@ end
                             pids = parse.(Int, fields[1:2])
                             @test pids[1] != pids[2]
                             push!(build_pids, pids[1])
-                            @test fields[3] == "InlineABI"
-                            bound = Enzyme.Compiler.LLVMCALL_GLOBAL_SLOTS
+                            @test fields[3] == "FFIABI"
+                            bound = Enzyme.Compiler.LLVMCALL_GLOBAL_SLOTS && abi_name == "InlineABI"
                             @test (fields[4] == "0") == bound
                             @test parse(Float64, fields[5]) ≈ 2 * 2.5 * 4.0
                             if bound

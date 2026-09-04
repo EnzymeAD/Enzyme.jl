@@ -146,6 +146,9 @@ function setup_globals()
     return jd_globals, lljit
 end
 
+# Whether each module gets a JITDylib of its own (see `dylib`).
+const HAS_MODULE_DYLIBS = VERSION >= v"1.14.0-DEV.2171"
+
 # Return the JITDylib to add one module to.
 #
 # Since Julia 1.14 (JuliaLang/julia#60988), each call creates a new JITDylib. The new JITDylib
@@ -159,7 +162,7 @@ end
 # gives names that are unique in the session.
 function dylib()
     compiler = get_instance()
-    @static if VERSION >= v"1.14.0-DEV.2171"
+    @static if HAS_MODULE_DYLIBS
         jd = JITDylib(compiler.jit, "enzyme")
         LLVM.add_to_link_order!(jd, compiler.jd)
         return jd
@@ -340,6 +343,19 @@ end
 function lookup(name)
     compiler = get_instance()
     return LLVM.lookup(compiler.jit, compiler.jd, name)
+end
+
+# The address of `name` if the JIT already defines it, else `C_NULL`. `LLVM.lookup` raises
+# on an undefined symbol, so probe through the C API and clear the error.
+function lookup_or_null(name)::Ptr{Cvoid}
+    lljit = get_jit()
+    addr = Ref{LLVM.API.LLVMOrcJITTargetAddress}()
+    err = LLVM.API.JLJITLookup(lljit, addr, name, true)
+    if err != C_NULL
+        LLVM.API.LLVMConsumeError(err)
+        return C_NULL
+    end
+    return reinterpret(Ptr{Cvoid}, addr[] % UInt)
 end
 
 function lookup(jd::JITDylib, name)

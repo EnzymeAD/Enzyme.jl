@@ -817,10 +817,9 @@ juliac --output-exe app --experimental --trim=safe --compile-ccallable --project
 
 A trimmed program has no compiler, neither Julia's nor Enzyme's. Enzyme thus generates every
 derivative while `juliac` builds the program, and Julia compiles it into the code that calls
-it: the [`InlineABI`](@ref) stands in for the default [`FFIABI`](@ref) while an image is
-generated (a system image, or the package image of a package that differentiates while it
-precompiles), because the latter calls the derivative through an address of the process that
-builds the image. The code of the derivative holds no address of that process: Julia
+it: the [`InlineABI`](@ref) stands in for the default [`FFIABI`](@ref) while a system image is
+generated, because the latter calls the derivative through an address of the process that
+builds the program. The code of the derivative holds no address of that process: Julia
 relocates the Julia values that the code refers to, and the program looks up the functions of
 the libraries that the code calls (such as BLAS) when it runs. The derivatives do not call
 into `libEnzyme`.

@@ -1,19 +1,10 @@
 using Enzyme, Test
 
-# Enzyme keeps what it compiles in globals of its own, and a thunk is held as the address of
-# the code the JIT emitted for it. Neither survives the process that produced it, so a
-# package that differentiates while it precompiles writes an image that refers to a dead
-# session (EnzymeAD/Enzyme.jl#1549, EnzymeAD/Enzyme.jl#681). What follows pins down what
-# Enzyme does about each.
-#
-# The caches its own workload fills are emptied before the image is written. The address of a
-# thunk, baked into code that was compiled during precompilation, is what no cache can help
-# with: the `InlineABI` stands in for the default ABI while an image is generated (see
-# `Enzyme.Compiler.aot_abi`), which compiles the thunk into the image along with its caller.
-# That needs code that can go into an image from Julia's code generator, which wrote the
-# addresses of Julia values into the code before 1.11: the cases are still broken there.
-const RELOCATABLE_THUNKS = Enzyme.Compiler.HAS_GPUCOMPILER_2 &&
-    Enzyme.Compiler.GPUCompiler.supports_relocatable_ir()
+# A thunk is held by its entry-point `CodeInstance` (a handle on Julia 1.10 and 1.11) rather
+# than by the address the JIT gave its code, so a package that differentiates while it
+# precompiles writes an image whose derivatives can be called again once it is loaded
+# (EnzymeAD/Enzyme.jl#1549): the thunk is linked again in the session that loads it. What
+# follows pins that down, along with the caches Enzyme's own workload leaves out of its image.
 
 # Write the packages into a directory of their own and put it first on the child's load
 # path. The depot is the one this test runs under, so the packages precompile next to the
@@ -153,19 +144,14 @@ end
             end
         end
 
-        # Differentiating again from a loaded image: the thunk the package image refers to
-        # was compiled by the process that precompiled it. Called through its address, which
-        # means nothing here, the child dies on it.
+        # Differentiating again from a loaded image: the thunks the image refers to are held
+        # by their entry instances, which link them again in this session.
         call_code = """
         using Enzyme, EnzymePrecompileAtBuild
         print(EnzymePrecompileAtBuild.rev(3.0), " ", EnzymePrecompileAtBuild.fwd(3.0))
         """
         ok, fields = run_child(load_path, call_code)
-        if RELOCATABLE_THUNKS
-            @test ok
-        else
-            @test_broken ok
-        end
+        @test ok
         if ok
             rev3, fwd3 = fields
             @test parse(Float64, rev3) ≈ rev_at_3
@@ -305,7 +291,8 @@ end
         code = """
         using Enzyme
         C = Enzyme.Compiler
-        sizes = (length(C.cache), length(C.autodiff_cache), length(Enzyme.tape_cache),
+        sizes = (length(C.cache), length(C.thunk_links), length(C.session_links),
+                 length(C.autodiff_cache), length(Enzyme.tape_cache),
                  length(C.aot_module_values), length(C.RuleAnswerCache),
                  length(C.Interpreter.SigCache), length(C.ActivityCache),
                  length(C.JIT.hnd_string_map), length(C.JIT.hnd_int_map))
@@ -322,9 +309,9 @@ end
         end
 
         # An emptied cache is not the whole of it. The workload differentiates a function
-        # that stays in Enzyme, and the thunk that call goes through was compiled while
-        # Enzyme precompiled, so Enzyme's own image holds it just as a package image does.
-        # Asking for that derivative again calls it.
+        # that stays in Enzyme, and the thunk that call goes through is held by its entry
+        # instance in Enzyme's own image, just as in a package image. Asking for that
+        # derivative again links it in this session.
         workload_code = """
         using Enzyme
         mods = [getfield(Enzyme, n) for n in names(Enzyme; all = true) if
@@ -340,11 +327,9 @@ end
         ok, fields = run_child(load_path, workload_code)
         if ok && fields == ["none"]
             @test_skip ok
-        elseif RELOCATABLE_THUNKS
-            @test ok
-            @test parse(Float64, only(fields)) ≈ 2 * 2.0
         else
-            @test_broken ok
+            @test ok
+            ok && @test parse(Float64, only(fields)) ≈ 4.0
         end
 
         # Custom `EnzymeRules` handlers sit behind `RuleTrampolines` (`infer = false`) and
