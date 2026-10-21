@@ -662,6 +662,8 @@ function materialize_native_invokes!(mode::API.CDerivativeMode, mod::LLVM.Module
     for fn in collect(mod.functions)
         isdeclaration(fn) || continue
         haskey(fn.function_attributes, "enzymejl_native_invoke") || continue
+        # A callee Enzyme never differentiates needs no body (see `bind_native_callees!`).
+        haskey(fn.function_attributes, "enzymejl_native_inactive") && continue
         mi, RT = enzyme_custom_extract_mi(fn)
         llvmf = nested_codegen!(mode, mod, mi, true)
         check_specsig(llvmf, mi, enzyme_custom_extract_mi(llvmf)[2])
