@@ -196,6 +196,29 @@ function rewrite_ccalls!(B::IRBuilder, mod::LLVM.Module)
 end
 
 """
+    restore_call_debug_locations!(mod::LLVM.Module)
+
+Give a line-0 location in its function's scope to every call to a function with debug
+info that has lost its location, as the verifier requires. With LLVM 23 the early
+pipeline can drop the location of a call it speculates into a `select`.
+"""
+function restore_call_debug_locations!(mod::LLVM.Module)
+    for f in LLVM.functions(mod)
+        sp = f.subprogram
+        sp === nothing && continue
+        for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
+            inst isa LLVM.CallInst || continue
+            inst.debug_location === nothing || continue
+            callee = inst.called_operand
+            if callee isa LLVM.Function && callee.subprogram !== nothing
+                inst.debug_location = DILocation(0, 0, sp)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
     fixup_1p12_sret!(f::LLVM.Function)
 
 Rewrite the untyped store of a return value that needs both an `sret` buffer and a

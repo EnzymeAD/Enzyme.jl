@@ -6988,6 +6988,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if process_module
         GPUCompiler.optimize_module!(primal_job, mod)
     end
+    restore_call_debug_locations!(mod)
 
     # The Julia pipeline above folds a phi of loaded roots into a load through a
     # phi of the root arrays; undo that before Enzyme promotes the allocas among
