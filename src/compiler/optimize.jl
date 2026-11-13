@@ -632,6 +632,8 @@ function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
             end
         end
     end
+    # The post-AD pipeline can speculate a call into a select and drop its location again.
+    restore_call_debug_locations!(mod)
     verifier_msg = verification_error(mod)
     if verifier_msg !== nothing
         throw(
