@@ -1772,7 +1772,6 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
             llvmfn,
             name,
             LLVM.Attribute[
-                EnumAttribute(:speculatable),
                 EnumAttribute(:willreturn),
                 EnumAttribute(:nosync),
                 EnumAttribute(:nofree),
