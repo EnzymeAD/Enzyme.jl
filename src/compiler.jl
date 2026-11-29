@@ -23,6 +23,7 @@ import Enzyme:
     TypeTree,
     typetree,
     typetree_in_world,
+    typetree_suffix,
     TypeTreeTable,
     only!,
     shift!,
@@ -6404,6 +6405,33 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
 end
 
 """
+    interior_pointer_typetree(world, gep, ctx, dl, seen, enzyme_ctx)
+
+The typetree of `gep`, if it is at a nonzero constant offset into a Julia object of
+known concrete type that an instruction allocates, loads or returns, and whose bytes
+from that offset on have a type, and `nothing` otherwise.
+"""
+function interior_pointer_typetree(world::UInt, gep::LLVM.GetElementPtrInst, ctx, dl, seen::TypeTreeTable, enzyme_ctx::EnzymeContext)
+    base, offset = get_base_and_offset(gep)
+    offset > 0 || return nothing
+    # Only for the bases that the annotation loop types with the plain typetree of
+    # their Julia type. An argument can be typed differently, e.g. when its pointer
+    # fields are passed separately as roots.
+    if !(base isa LLVM.AllocaInst || base isa LLVM.CallInst || base isa LLVM.LoadInst)
+        return nothing
+    end
+    legal, jTy, byref = abs_typeof(base, enzyme_ctx)
+    legal || return nothing
+    (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) || return nothing
+    (jTy isa DataType && Base.isconcretetype(jTy)) || return nothing
+    ec = Core._call_in_world_total(world, typetree_suffix, jTy, offset, ctx, dl, seen)::Union{Nothing, TypeTree}
+    ec === nothing && return nothing
+    merge!(ec, TypeTree(API.DT_Pointer, ctx))
+    only!(ec, -1)
+    return ec
+end
+
+"""
     memtransfer_truetype(world, ptr, sz, enzyme_ctx)
 
 The `enzyme_truetype` metadata for a memcpy/memmove/memset of `sz` bytes at
@@ -7057,6 +7085,16 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     inst.metadata["enzyme_type"] =
                         to_md(typetree_in_world(job.world, Ptr{Cvoid}, ctx, dl, seen), ctx)
                 end
+            end
+        end
+
+        # Type an interior pointer of a Julia object from the layout at its offset. The
+        # type it inherits from its base is cut at `maxtypeoffset` bytes into the object.
+        if isa(inst, LLVM.GetElementPtrInst) && !haskey(inst.metadata, "enzyme_type")
+            ec = interior_pointer_typetree(job.world, inst, ctx, dl, seen, enzyme_ctx)
+            if ec !== nothing
+                inst.metadata["enzyme_type"] = to_md(ec, ctx)
+                LLVM.dispose(ec)
             end
         end
 
