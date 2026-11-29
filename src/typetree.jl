@@ -145,6 +145,26 @@ function get_offsets(@nospecialize(T::Type))
     return results
 end
 
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    T <: Array && return true
+    @static if VERSION >= v"1.11-"
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
+end
+
 function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
     if sT == API.DT_Pointer
         push!(mds, LLVM.MDString("Pointer"))
@@ -558,6 +578,98 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
     end
 
     canonicalize!(tt, sizeof(T), dl)
+    return tt
+end
+
+"""
+    typetree_suffix(T, start, ctx, dl, seen=TypeTreeTable())
+
+The typetree of the bytes of a `T` from byte `start` on, with offsets relative to
+`start`, or `nothing` if `T` is not a plain struct or `start` is inside a field that
+cannot be split (a float, a pointer, a `Union`).
+
+This is what [`typetree`](@ref) gives for those bytes, built field by field so that
+it is not cut at `maxtypeoffset` bytes from the start of `T`. It types an interior
+pointer.
+"""
+function typetree_suffix(@nospecialize(T::Type), start::Int, ctx, dl, seen::TypeTreeTable = TypeTreeTable())
+    start == 0 && return copy(typetree(T, ctx, dl, seen))
+    if T <: Integer || T <: Enum
+        (isconcretetype(T) && start < sizeof(T)) || return nothing
+        tt = TypeTree()
+        for i in 0:(sizeof(T) - start - 1)
+            merge!(tt, TypeTree(API.DT_Integer, i, ctx))
+        end
+        return tt
+    end
+    (T isa DataType && isconcretetype(T) && !is_reference_typetree(T)) || return nothing
+    (T <: AbstractFloat || T <: AbstractChar || T <: Ptr || T <: Core.LLVMPtr) && return nothing
+    @static if VERSION >= v"1.11-"
+        T <: GenericMemoryRef && return nothing
+    end
+    (0 < start < sizeof(T) && fieldcount(T) > 0) || return nothing
+
+    tt = TypeTree()
+    desc = Base.DataTypeFieldDesc(T)
+    for f in 1:fieldcount(T)
+        offset = Int(fieldoffset(T, f))
+        subT = typed_fieldtype(T, f)
+
+        endbytes = offset + Int(desc[f].size)
+        nextbytes = f == fieldcount(T) ? Int(sizeof(T)) : Int(fieldoffset(T, f + 1))
+        nextbytes <= start && continue
+
+        # the padding and fields below are handled as in `typetree_inner`
+        padding_T = (subT <: Integer || subT <: Enum) ? API.DT_Integer : API.DT_Anything
+        for i in max(endbytes, start):(nextbytes - 1)
+            merge!(tt, TypeTree(padding_T, i - start, ctx))
+        end
+        endbytes <= start && continue
+
+        if offset < start
+            if desc[f].isptr || subT isa Union || subT isa UnionAll
+                LLVM.dispose(tt)
+                return nothing
+            end
+            subtree = typetree_suffix(subT, start - offset, ctx, dl, seen)
+            if subtree === nothing
+                LLVM.dispose(tt)
+                return nothing
+            end
+            merge!(tt, subtree)
+            continue
+        end
+        offset -= start
+
+        if !desc[f].isptr && subT isa Union
+            rmT = remove_nothing_from_union_type(subT)
+            if !(rmT isa Union)
+                subtree = copy(typetree(rmT, ctx, dl, seen))
+                shift!(subtree, dl, 0, sizeof(rmT), offset)
+                merge!(tt, subtree)
+            end
+            subtree = copy(typetree(UInt8, ctx, dl, seen))
+            shift!(subtree, dl, 0, 1, offset + desc[f].size - 1)
+            merge!(tt, subtree)
+            continue
+        end
+
+        if subT isa UnionAll || subT isa Union || subT == Union{}
+            if desc[f].isptr
+                merge!(tt, TypeTree(API.DT_Pointer, offset, ctx))
+            end
+            continue
+        end
+
+        subtree = copy(typetree(subT, ctx, dl, seen))
+        if !desc[f].isptr
+            shift!(subtree, dl, 0, sizeof(subT), offset)
+        else
+            merge!(subtree, TypeTree(API.DT_Pointer, ctx))
+            only!(subtree, offset)
+        end
+        merge!(tt, subtree)
+    end
     return tt
 end
 
