@@ -154,7 +154,7 @@ function setup_macro_wraps(
                         @assert $(primtypes[i]) !== DataType
                         $dupexpr
                     else
-                        map(Const, $(primargs[i]))
+                        map(Const, ($(primargs[i])...,))
                     end
                 )
             else
@@ -209,7 +209,7 @@ function setup_macro_wraps(
                             $dupexpr
                         end
                     else
-                        map(Const, $(primargs[i]))
+                        map(Const, ($(primargs[i])...,))
                     end
                 )
             end

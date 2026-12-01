@@ -540,3 +540,15 @@ end
 @testset "Invoke within apply iterate" begin
     autodiff(set_runtime_activity(Reverse), invokeiter, Active, Active(1.0), Const(34))
 end
+
+const SPLAT_SET_DICT = Dict(:a => 1, :b => 2, :c => 3, :d => 4)
+
+function splat_set(p)
+    s = Symbol[setdiff(keys(SPLAT_SET_DICT), (:a, :b))...]
+    return length(s) * p[1]^2
+end
+
+@testset "Splat a Set of unknown length" begin
+    @test Enzyme.gradient(Reverse, Const(splat_set), [3.0]) == ([12.0],)
+    @test Enzyme.gradient(Forward, Const(splat_set), [3.0]) == ([12.0],)
+end
