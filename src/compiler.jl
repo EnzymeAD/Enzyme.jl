@@ -32,6 +32,7 @@ import Enzyme:
     to_fullmd,
     fullmd_entries,
     fullmd_entries_to_md,
+    is_reference_typetree,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -6451,6 +6452,11 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             jTy == Union{} ||
             jTy === Tuple ||
             (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
+        return nothing
+    end
+    # `get_offsets` describes these as the reference they are when stored in a field,
+    # not the memory of the object itself.
+    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
         return nothing
     end
     size = Compiler.datatype_layoutsize(jTy)

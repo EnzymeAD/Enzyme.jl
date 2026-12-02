@@ -158,6 +158,38 @@ end
     end
 end
 
+# The `enzyme_truetype` of a copy of the whole memory of an object of type `T`.
+function object_truetype(@nospecialize(T::Type))
+    world = Base.get_world_counter()
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+    n = Enzyme.Compiler.datatype_layoutsize(T)
+    mod = LLVM.Module("truetype")
+    fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+    slot = LLVM.IRBuilder() do B
+        LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+        slot = LLVM.alloca!(B, LLVM.ArrayType(LLVM.Int8Type(), n))
+        addr = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(T)))
+        slot.metadata["enzymejl_allocart"] = LLVM.MDNode(LLVM.Metadata[LLVM.MDString(addr)])
+        LLVM.ret!(B)
+        slot
+    end
+    len = LLVM.ConstantInt(LLVM.Int64Type(), n)
+    md = Enzyme.Compiler.memtransfer_truetype(world, slot, len, enzyme_ctx)
+    res = md === nothing ? nothing : replace(string(md), r"^.*= " => "")
+    LLVM.dispose(mod)
+    return res
+end
+
+@testset "enzyme_truetype of the memory of an object" begin
+    LLVM.Context() do ctx
+        @test object_truetype(Base.RefValue{Float64}) == "!{!\"Float@double\", i64 0}"
+        # `get_offsets` describes these as a reference, which says nothing of their
+        # own memory (the size of an array is not a pointer)
+        @test object_truetype(Vector{Float64}) === nothing
+        @test object_truetype(DataType) === nothing
+    end
+end
+
 @testset "from_tape_type" begin
     LLVM.Context() do ctx
         @test Enzyme.Compiler.from_tape_type(NTuple{8, VecElement{Float32}}) == LLVM.VectorType(LLVM.FloatType(), 8)
