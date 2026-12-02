@@ -1850,9 +1850,11 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         push!(state.fnsToInject, toinject)
     end
 
-    # If sret, force lower of primitive math fn
+    # If sret, force lower of primitive math fn. Complex arguments are passed
+    # by reference, but the complex math rules take them by value, so also
+    # lower those (Complex{Float32} is returned by value, without an sret).
     sret = get_return_info(rettype)[2] !== nothing
-    if sret
+    if sret || T <: Complex
         cur = llvmfn == state.primalf
         llvmfn, _, state.boxedArgs, state.loweredArgs, state.removedRoots = lower_convention(
             mi.specTypes,
