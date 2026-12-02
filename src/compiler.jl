@@ -6461,8 +6461,8 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
-    if offset < size && nbytes !== nothing && size - offset >= nbytes
-        @assert byref == GPUCompiler.BITS_REF || byref == GPUCompiler.MUT_REF
+    # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
+    if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
         return fullmd_entries(world, jTy, offset, nbytes)
     elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
