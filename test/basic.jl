@@ -645,6 +645,19 @@ end
     end
 end
 
+@testset "hvcat_fill complex and batched" begin
+    hv(x, z) = sum(abs2, [x z; 2.0 3.0])
+    vc(x, z) = sum(abs2, [x, z, 2.0, 3.0])
+    x, z = 1.5, 1.0 + 2.0im
+    @test autodiff(Reverse, hv, Active, Active(x), Active(z))[1] == autodiff(Reverse, vc, Active, Active(x), Active(z))[1]
+    @test autodiff(Reverse, hv, Active, Active(z), Active(x))[1] == autodiff(Reverse, vc, Active, Active(z), Active(x))[1]
+
+    g!(out, x, y) = (out[1] = sum(abs2, [x y; 2.0 3.0]); nothing)
+    res = autodiff(Reverse, g!, Const, BatchDuplicated(zeros(1), ([1.0], [10.0])), Active(1.5), Active(2.0))[1]
+    @test res[2] == (3.0, 30.0)
+    @test res[3] == (4.0, 40.0)
+end
+
 function named_deepcopy(x, nt)
     nt2 = deepcopy(nt)
     return nt2.a + x[1]

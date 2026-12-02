@@ -522,15 +522,15 @@ if isdefined(Base, :hvcat_fill!)
             inp::Annotation{BT},
         ) where {RT, AT <: Array, BT <: Tuple}
         nr, nc = size(out.val, 1), size(out.val, 2)
-        for b in 1:EnzymeRules.width(config)
-            da = if EnzymeRules.width(config) == 1
-                out.dval
-            else
-                out.dval[b]
-            end
-            i = 1
-            j = 1
-            if (typeof(inp) <: Active)
+        if (typeof(inp) <: Active)
+            dinps = ntuple(Val(EnzymeRules.width(config))) do b
+                da = if EnzymeRules.width(config) == 1
+                    out.dval
+                else
+                    out.dval[b]
+                end
+                i = 1
+                j = 1
                 dinp = ntuple(Val(length(inp.val))) do k
                     Base.@_inline_meta
                     res = da[i, j]
@@ -542,13 +542,16 @@ if isdefined(Base, :hvcat_fill!)
                     end
                     T = BT.parameters[k]
                     if T <: AbstractFloat
+                        T(real(res))
+                    elseif T <: Complex{<:AbstractFloat}
                         T(res)
                     else
                         T(0)
                     end
                 end
-                return (nothing, dinp)::Tuple{Nothing, BT}
+                return dinp::BT
             end
+            return (nothing, EnzymeRules.width(config) == 1 ? dinps[1] : dinps)
         end
         return (nothing, nothing)
     end
