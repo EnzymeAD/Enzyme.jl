@@ -19,7 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
-- Splatting a `Set` or another iterable of unknown length inside a differentiated function threw `map is not defined on sets` in forward and reverse mode [#4109].
+- Splatting a `Set` or another iterable of unknown length inside a differentiated function threw `map is not defined on sets` in forward and reverse mode [#4149].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].
 - Julia 1.14: a `CallingConventionMismatchError` for custom rules [#4080].
 - Julia 1.14: the errors `duplicate definition of symbol` and `Symbols not found` from the JIT. Each thunk now has its own JITDylib [#4078].
@@ -48,5 +48,5 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
-[#4109]: https://github.com/EnzymeAD/Enzyme.jl/issues/4109
+[#4149]: https://github.com/EnzymeAD/Enzyme.jl/issues/4149
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
