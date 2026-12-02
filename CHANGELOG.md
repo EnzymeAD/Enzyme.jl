@@ -28,6 +28,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
+- Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
 - LLVM 22: the new form of the lifetime intrinsics [#4077].
 
 
@@ -46,3 +47,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151

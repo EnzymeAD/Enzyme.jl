@@ -231,6 +231,19 @@ include("analyses/type.jl")
 include("typetree.jl")
 include("gradientutils.jl")
 include("utils.jl")
+# Called from the body of a generated function in compiler.jl, which runs in the
+# world of its definition (Julia 1.12+), so this must be defined before it.
+@inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
+    return Tuple{
+        (
+            ntuple(Val(length(Ty.parameters))) do i
+                Base.@_inline_meta
+                eltype(Ty.parameters[i])
+            end
+        )...
+    }
+end
+
 include("compiler.jl")
 include("internal_rules/core.jl")
 include("internal_rules/inactive.jl")
@@ -285,17 +298,6 @@ end
             ntuple(Val(N)) do i
                 Base.@_inline_meta
                 eltype(Core.Typeof(args[i]))
-            end
-        )...
-    }
-end
-
-@inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
-    return Tuple{
-        (
-            ntuple(Val(length(Ty.parameters))) do i
-                Base.@_inline_meta
-                eltype(Ty.parameters[i])
             end
         )...
     }
