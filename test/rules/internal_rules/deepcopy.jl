@@ -140,6 +140,39 @@ const U0_test = [2.0]
         @test all(d -> d ≈ [0.0, 0.0], bdupnn)
     end
 
+    @testset "deepcopy with a Const argument and a Const result" begin
+        mutable struct ConstCopyCounter
+            counts::Vector{Int}
+        end
+        c = ConstCopyCounter([1, 2])
+
+        res = Enzyme.autodiff(Enzyme.ForwardWithPrimal, Enzyme.Const(deepcopy), Enzyme.Const, Enzyme.Const(c))
+        @test res[1].counts == c.counts
+        @test res[1] !== c
+        @test Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(deepcopy), Enzyme.Const, Enzyme.Const(c)) == ()
+
+        # Width 2, as in `Enzyme.gradient(Forward, f, x)` with a two-element `x`.
+        fc = Enzyme.Const(Base.deepcopy)
+        copied = EnzymeRules.forward(EnzymeRules.FwdConfig{true, false, 2, false, false}(), fc, Enzyme.Const{ConstCopyCounter}, Enzyme.Const(c))
+        @test copied.counts == c.counts
+        @test copied !== c
+        @test EnzymeRules.forward(EnzymeRules.FwdConfig{false, false, 2, false, false}(), fc, Enzyme.Const{ConstCopyCounter}, Enzyme.Const(c)) === nothing
+
+        # The call is dynamic, so the copied vector has a Const argument and a
+        # Duplicated result in reverse mode.
+        function make_const_counts(values)
+            counts = zeros(Int, length(values))
+            return values, counts, deepcopy(counts)
+        end
+        function const_copy_vector(x)
+            _, _, copied_counts = make_const_counts(Base.inferencebarrier([x[1]^2]))
+            return x[1]^2 + length(copied_counts)::Int
+        end
+        for mode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+            @test only(Enzyme.gradient(mode, const_copy_vector, [0.3, 0.2])) ≈ [0.6, 0.0]
+        end
+    end
+
     @testset "captured constant array deepcopy" begin
         function loss_captured(p)
             copied = deepcopy((u0 = U0_test, p = p))

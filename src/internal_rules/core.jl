@@ -179,6 +179,15 @@ function EnzymeRules.forward(
     )
 end
 
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base.deepcopy)},
+        ::Type{<:Const},
+        x::Annotation,
+    )
+    return EnzymeRules.needs_primal(config) ? func.val(x.val) : nothing
+end
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
@@ -364,6 +373,16 @@ function EnzymeRules.reverse(
         end
     end
 
+    return (nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        ::Type{RT},
+        shadow,
+        x::Const,
+    ) where {RT}
     return (nothing,)
 end
 
