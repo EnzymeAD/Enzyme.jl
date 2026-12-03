@@ -114,7 +114,7 @@ function get_offsets(@nospecialize(T::Type))
     @static if VERSION < v"1.11-"
         TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array)
     else
-        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array, GenericMemory)
+        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, GenericMemory)
     end
     for sT in TypeTreePtrs
         if T <: sT
@@ -143,6 +143,27 @@ function get_offsets(@nospecialize(T::Type))
         end
     end
     return results
+end
+
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    @static if VERSION < v"1.11-"
+        T <: Array && return true
+    else
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
 end
 
 function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
