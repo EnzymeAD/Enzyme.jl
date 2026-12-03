@@ -114,7 +114,8 @@ function get_offsets(@nospecialize(T::Type))
     @static if VERSION < v"1.11-"
         TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array)
     else
-        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array, GenericMemory)
+        # An `Array` is an ordinary mutable struct there, described by its fields.
+        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, GenericMemory)
     end
     for sT in TypeTreePtrs
         if T <: sT
@@ -155,8 +156,9 @@ function is_reference_typetree(@nospecialize(T::Type))
     T <: DataType && return true
     T <: AbstractString && return true
     T <: Core.SimpleVector && return true
-    T <: Array && return true
-    @static if VERSION >= v"1.11-"
+    @static if VERSION < v"1.11-"
+        T <: Array && return true
+    else
         T <: GenericMemory && return true
     end
     for sT in TypeTreeEmptyPointers

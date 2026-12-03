@@ -148,7 +148,14 @@ end
     @test Enzyme.get_offsets(Ptr) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Ptr{Char}) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Ptr{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
-    @test Enzyme.get_offsets(Vector{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    @static if VERSION < v"1.11-"
+        @test Enzyme.get_offsets(Vector{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    else
+        # a `MemoryRef` (two pointers) and the size
+        P = sizeof(Int)
+        @test Enzyme.get_offsets(Vector{Float32}) == [(Enzyme.API.DT_Pointer, 0), (Enzyme.API.DT_Pointer, P), (Enzyme.API.DT_Integer, 2P)]
+        @test Enzyme.get_offsets(Memory{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    end
     @test Enzyme.get_offsets(Tuple{Float64, Int}) == [(Enzyme.API.DT_Double, 0), (Enzyme.API.DT_Integer, 8)]
 
     if Sys.WORD_SIZE == 64
@@ -184,9 +191,16 @@ end
     LLVM.Context() do ctx
         @test object_truetype(Base.RefValue{Float64}) == "!{!\"Float@double\", i64 0}"
         # `get_offsets` describes these as a reference, which says nothing of their
-        # own memory (the size of an array is not a pointer)
-        @test object_truetype(Vector{Float64}) === nothing
+        # own memory (the length of a `Memory` is not a pointer)
         @test object_truetype(DataType) === nothing
+        @static if VERSION < v"1.11-"
+            @test object_truetype(Vector{Float64}) === nothing
+        else
+            @test object_truetype(Memory{Float64}) === nothing
+            # an `Array` is a struct: a `MemoryRef` (two pointers) and its size
+            @test object_truetype(Vector{Float64}) ==
+                "!{!\"Pointer\", i64 0, !\"Pointer\", i64 8, !\"Integer\", i64 16}"
+        end
     end
 end
 
