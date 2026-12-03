@@ -148,6 +148,36 @@ function Base.showerror(io::IO, ece::NonConstantKeywordArgException)
     return Base.println(io, Base.unsafe_string(ece.backtrace))
 end
 
+"""
+    TypeArgumentRuleError
+
+A custom rule has a `Const{Type{T}}` argument for a type argument `T`. On Julia 1.14 and
+later, the annotation of a type argument is `Const{Core.TypeEgal{T}}`, and the rule does
+not accept it. See `EnzymeCore.TypeEgal`.
+"""
+struct TypeArgumentRuleError <: CustomRuleError
+    method::Method
+    sig::Type
+end
+
+function Base.showerror(io::IO, ece::TypeArgumentRuleError)
+    if isdefined(Base.Experimental, :show_error_hints)
+        Base.Experimental.show_error_hints(io, ece)
+    end
+    print(io, "TypeArgumentRuleError: the custom rule has a `Const{Type{T}}` argument for a type argument `T`.\n")
+    print(io, "On Julia 1.14 and later, the annotation of a type argument is `Const{Core.TypeEgal{T}}`. The rule does not accept this annotation.\n")
+    printstyled(io, "Hint"; bold = true, color = :cyan)
+    printstyled(
+        io,
+        ": In the rule, write `Const{EnzymeCore.TypeEgal{T}}` for a fixed type `T`. Write `Const{<:Type{T}}` if `T` is a type variable.";
+        color = :cyan,
+    )
+    println(io)
+    println(io)
+    println(io, " rule: ", ece.method)
+    return println(io, " call: ", ece.sig)
+end
+
 struct CallingConventionMismatchError{ST} <: CustomRuleError
     backtrace::ST
     mi::Core.MethodInstance
