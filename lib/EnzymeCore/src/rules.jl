@@ -360,7 +360,8 @@ end
 # `_annotation_query(W, T)` is the type that finds the rules for the two forms:
 # `Union{W{TypeEgal{S}}, W{Type{S}}}` if `T` is `TypeEgal{S}`, and `W{T}` for all other `T`.
 # The rule check (`_rule_query`) and the rule call (`_relax_rule_signature`) use this one
-# function, so that they agree.
+# function, so that they agree. The rule check finds a rule with `Const{Type{S}}`, so that
+# Enzyme gets to the rule call. Enzyme then throws an error for that rule.
 #
 # Do not use `W{<:Type{S}}` for the query. `Union{}` is a subtype of `Type{S}`, thus
 # `W{<:Type{S}}` contains `W{Union{}}`. A rule for `Annotation{<:F}` also contains

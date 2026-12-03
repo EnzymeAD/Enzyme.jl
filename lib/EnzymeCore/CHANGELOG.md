@@ -13,7 +13,7 @@ For releases up to and including v0.8.28, see the [GitHub releases](https://gith
 
 ### Changed
 
-- Julia 1.14: `EnzymeRules.has_frule_from_sig` and `EnzymeRules.has_rrule_from_sig` also find a rule that has a `::Const{Type{T}}` argument for a type argument `T` [#4126].
+- Julia 1.14: `EnzymeRules.has_frule_from_sig` and `EnzymeRules.has_rrule_from_sig` also find a rule that has a `::Const{Type{T}}` argument for a type argument `T`. Enzyme throws an error when it gets to the call of such a rule [#4126].
 
 ### Fixed
 
