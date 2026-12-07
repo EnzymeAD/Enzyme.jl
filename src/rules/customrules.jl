@@ -1264,7 +1264,7 @@ end
 
 Return the `{ptr, i8}` value of type `uty` that returns `boxed`, a value of the
 split union `UT`, boxed: field 0 is `boxed`, and the selector is the index of
-its type in `UT` with the box bit `0x80` set. As Julia 1.14 does (julia#55045),
+its type in `UT` as a boxed value has it (see `union_box_selector`). As Julia 1.14 does (julia#55045),
 store the GC pointers of `boxed` in the return roots `roots` too: a caller reads
 the pointers of a member from the roots even if the member is boxed. `roots` is
 `nothing` if the call has no return roots.
@@ -1307,11 +1307,11 @@ function boxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM.V
                     move_sret_tofrom_roots!(B2, llty, val, convert(LLVMType, AnyArray(nroots)), rootsp, SRetValueToRootPointer)
                 end
                 v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-                ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, 0x80 | k), 1))
+                ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(k)), 1))
                 position!(B2, LLVM.at_end(next))
             end
             v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, 0x80), 1))
+            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(0)), 1))
         end
     end
 
@@ -1385,7 +1385,7 @@ function unboxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM
                 position!(B2, LLVM.at_end(next))
             end
             v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, 0x80), 1))
+            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(0)), 1))
         end
     end
 
@@ -2182,7 +2182,7 @@ the selector `idxv` names:
 - A tape stored inline is copied into `tape`, a new object of the tape type, and
   `tape` is returned.
 - A tape stored as a pointer is loaded from `roots` and returned.
-- For a boxed member (selector bit `0x80`) or a singleton tape, `tape` is
+- For a boxed member (see `union_unboxed_selector!`) or a singleton tape, `tape` is
   returned unchanged.
 
 The selection is in a separate internal function, one for each union type and
@@ -2933,7 +2933,7 @@ function enzyme_custom_common_rev(
 
         counter = 1
 
-        idxv = extract_value!(B, res, 1)
+        idxv = union_unboxed_selector!(B, res)
 
         function inner(@nospecialize(aug_RT::Type))
             jlrettype = EnzymeRules.tape_type(aug_RT)
@@ -2976,7 +2976,7 @@ function enzyme_custom_common_rev(
         end
         for_each_uniontype_small(inner, miRT)
 
-        isboxed = icmp!(B, LLVM.IntPredicate.EQ, and!(B, idxv, LLVM.ConstantInt(idxv.value_type, 128)), LLVM.ConstantInt(idxv.value_type, 128))
+        isboxed = union_return_isboxed!(B, res)
         cur = select!(B, isboxed, unsafe_to_llvm(B, UInt8), cur)
         cur_size = select!(B, isboxed, LLVM.ConstantInt(sizeof(UInt8)), cur_size)
 

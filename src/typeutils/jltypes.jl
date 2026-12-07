@@ -435,6 +435,49 @@ end
 # the union bytes. Before, only pointer-free members were held unboxed.
 const UNION_INLINE_ROOTS = VERSION >= v"1.14.0-DEV.165"
 
+# Since julia#64927 (1.15.0-DEV.846, backported to 1.14.0-beta2) the pointer of a split
+# union return is non-null if and only if the value is boxed. The selector is the index of
+# the type for a boxed value also, or 0 if the type has no index. Before, the selector of
+# a boxed value had the box bit `0x80`, and the pointer of an unboxed value had no meaning.
+const UNION_BOX_IS_NONNULL = v"1.14.0-beta2" <= VERSION < v"1.15-" || VERSION >= v"1.15.0-DEV.846"
+
+"""
+    union_box_selector(k::Integer) -> UInt8
+
+The selector of a boxed value of a split union return. `k` is the 1-based index of the
+type of the value in the union, or 0 if the type has no index.
+"""
+union_box_selector(k::Integer) = UNION_BOX_IS_NONNULL ? UInt8(k) : (0x80 | UInt8(k))
+
+"""
+    union_return_isboxed!(B, res) -> LLVM.Value
+
+Return an `i1` that is true if `res`, a `{ptr, i8}` split union return, holds a boxed
+value.
+"""
+function union_return_isboxed!(B::LLVM.IRBuilder, res::LLVM.Value)::LLVM.Value
+    if UNION_BOX_IS_NONNULL
+        box = extract_value!(B, res, 0)
+        return icmp!(B, LLVM.IntPredicate.NE, box, LLVM.null(LLVM.value_type(box)))
+    end
+    sel = extract_value!(B, res, 1)
+    bit = LLVM.ConstantInt(LLVM.value_type(sel), 0x80)
+    return icmp!(B, LLVM.IntPredicate.EQ, and!(B, sel, bit), bit)
+end
+
+"""
+    union_unboxed_selector!(B, res) -> LLVM.Value
+
+Return the selector of `res`, a `{ptr, i8}` split union return, for a comparison with the
+1-based indices of the unboxed members. If the value is boxed, the result is not equal to
+an index.
+"""
+function union_unboxed_selector!(B::LLVM.IRBuilder, res::LLVM.Value)::LLVM.Value
+    sel = extract_value!(B, res, 1)
+    UNION_BOX_IS_NONNULL || return sel
+    return select!(B, union_return_isboxed!(B, res), LLVM.ConstantInt(LLVM.value_type(sel), 0), sel)
+end
+
 @inline function is_union_member_unboxed(@nospecialize(ty))::Bool
     @static if UNION_INLINE_ROOTS
         ty isa DataType || return false
