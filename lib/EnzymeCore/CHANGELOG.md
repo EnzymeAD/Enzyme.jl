@@ -7,6 +7,8 @@ For releases up to and including v0.8.28, see the [GitHub releases](https://gith
 
 ## Unreleased
 
+## v0.8.29 - 2026-12-07
+
 ### Added
 
 - `EnzymeCore.TypeEgal{T}`, the type parameter of `Const(T)` for a type `T`. It is `Core.TypeEgal{T}` on Julia 1.14 and later, and `Type{T}` on earlier versions. In a custom rule, write `::Const{EnzymeCore.TypeEgal{T}}` for a fixed type `T`, and `::Const{<:Type{T}}` if `T` is a type variable [#4124].
