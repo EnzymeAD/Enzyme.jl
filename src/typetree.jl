@@ -95,6 +95,20 @@ end
 
 const TypeTreeEmptyPointers = (BigFloat, Any, Symbol, Union{})
 
+"""
+    get_offsets(T)
+
+Return the description of a value of type `T` for the type analysis of Enzyme.
+The result is a collection of `(type, offset)` pairs. Each pair tells that the data at the
+byte `offset` has the concrete type `type`, an `API.CConcreteType`. Examples are
+`API.DT_Pointer` and `API.DT_Double`.
+
+For a struct, the result has the pairs of each field. A field that Julia does not store
+inline is a pointer.
+
+For some types the result is one pointer at offset 0, and `get_offsets` does not look at
+the fields. Examples are `String` and `DataType`. See [`is_reference_typetree`](@ref).
+"""
 function get_offsets(@nospecialize(T::Type))
     for sT in (Integer, Enum, TypeTreePrimitives...)
         if T <: sT
