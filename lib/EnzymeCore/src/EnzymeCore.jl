@@ -73,7 +73,9 @@ function EnzymeRules.forward(config, func::Const{typeof(f)}, RT, ty::Const{Enzym
 ```
 
 On Julia 1.14 and later, `Const{Type{BigFloat}}` is a different type, because `Const` is
-invariant and `Core.TypeEgal{T}` is a strict subtype of `Type{T}`.
+invariant and `Core.TypeEgal{T}` is a strict subtype of `Type{T}`. A rule with
+`ty::Const{Type{BigFloat}}` does not accept the argument, and Enzyme throws an error when
+such a rule is the rule for a call.
 
 !!! warning
     `T` must be a fixed type. On Julia 1.14 and later, `Core.TypeEgal` does not accept
