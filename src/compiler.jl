@@ -1170,17 +1170,68 @@ function julia_value_table(ctx::EnzymeContext, mod::LLVM.Module)::JuliaValueTabl
 end
 
 """
-    merge_julia_value_table!(ctx, table::JuliaValueTable)
+    merge_julia_value_table!(ctx, mod, table::JuliaValueTable)
 
-Take the values of a module compiled earlier, which is being linked into this compilation's,
-up into the tables of `ctx`.
+Take the values of the module `mod`, which was compiled earlier, up into the tables of `ctx`.
+Call this before `mod` is linked into the module of this compilation, because it can rename
+the `ejl_` globals of `mod` (see [`merge_inserted_values!`](@ref)). `table` does not change.
 """
-function merge_julia_value_table!(ctx::EnzymeContext, table::JuliaValueTable)
+function merge_julia_value_table!(ctx::EnzymeContext, mod::LLVM.Module, table::JuliaValueTable)
     for (name, (val, ptr)) in table.slots
         record_julia_value!(ctx, name, val, ptr)
     end
-    Base.merge!(ctx.inserted_values, table.inserted)
+    merge_inserted_values!(ctx, mod, table.inserted)
     return nothing
+end
+
+"""
+    merge_inserted_values!(ctx, mod, inserted)::Dict{String, Any}
+
+Take the values that an earlier compilation inserted into the module `mod` (`inserted`, see
+`insert_julia_value!`) up into the table of `ctx`. Call this before `mod` is linked into the
+module of this compilation.
+
+The keys of `inserted` have a meaning only together with `mod`. This function makes them agree
+with the keys of `ctx`, and renames the `ejl_<key>` globals of `mod` where necessary:
+
+- If `ctx` already has a key for the value, the global gets that key. One object then has one
+  name after the link.
+- If `ctx` has the key for a different value, the global gets a new key. One name then stands
+  for one object after the link.
+
+`inserted` does not change. The result is the table of `mod` with the keys that `mod` now uses.
+"""
+function merge_inserted_values!(ctx::EnzymeContext, mod::LLVM.Module, inserted::Dict{String, Any})::Dict{String, Any}
+    merged = Dict{String, Any}()
+    renamed = Tuple{LLVM.GlobalVariable, String}[]
+    globs = mod.globals
+    for (key, val) in inserted
+        final = get(ctx.inserted_names, val, nothing)
+        if final === nothing
+            final = haskey(ctx.inserted_values, key) ? Enzyme.fresh_inserted_key(ctx, inserted) : key
+            ctx.inserted_values[final] = val
+            ctx.inserted_names[val] = final
+        end
+        merged[final] = val
+        if final != key && haskey(globs, "ejl_" * key)
+            push!(renamed, (globs["ejl_" * key], final))
+        end
+    end
+    # Remove all the old names first. A new name can be the old name of a different global.
+    for (gv, _) in renamed
+        LLVM.name!(gv, "")
+    end
+    for (gv, final) in renamed
+        name = "ejl_" * final
+        if haskey(globs, name)
+            # `mod` already refers to the same value with this name.
+            replace_uses!(gv, globs[name])
+            LLVM.erase!(gv)
+        else
+            LLVM.name!(gv, name)
+        end
+    end
+    return merged
 end
 
 """
@@ -6396,7 +6447,10 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     inserted = meta.value_table.inserted
     if !job.config.toplevel && !isempty(inserted)
         if isassigned(ENZYME_CONTEXT)
-            Base.merge!(ENZYME_CONTEXT[].inserted_values, inserted)
+            # The merge can rename globals of `mod`. Keep the table of `mod` in step.
+            merged = merge_inserted_values!(ENZYME_CONTEXT[], mod, inserted)
+            empty!(inserted)
+            Base.merge!(inserted, merged)
         else
             bake_inserted_values!(mod, inserted)
         end

@@ -609,9 +609,9 @@ const SLOT_RECORDED = Ref{Any}(("slot-recorded",))
     end
 end
 
-# Enzyme names a Julia value it inserts by the value's `objectid`, not by its address, and
-# records it in the table of the compilation, not in a global map: nothing session-specific is
-# in the name, and the module takes the value along.
+# Enzyme gives a Julia value that it inserts a name that says nothing about the value, and
+# records the value in the table of the compilation, not in a global map. The module takes the
+# table along.
 @testset "inserted Julia values are named, not addressed" begin
     val = SlotConst{Float64}(2.5)
     enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
@@ -637,8 +637,58 @@ end
         table = Enzyme.Compiler.julia_value_table(enzyme_ctx, mod)
         @test table.inserted == Dict(key => val)
         later_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
-        Enzyme.Compiler.merge_julia_value_table!(later_ctx, table)
+        Enzyme.Compiler.merge_julia_value_table!(later_ctx, mod, table)
         @test Enzyme.Compiler.absint(gv, later_ctx) == (true, val)
+        LLVM.dispose(mod)
+    end
+end
+
+# Two compilations give names independently. Before a module is linked into a different
+# compilation, its names must agree with the names of that compilation: one name for one
+# object, and one object for one name.
+@testset "merging a table renames the globals of its module" begin
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        world = Base.get_world_counter()
+        a = SlotConst{Float64}(11.5)
+        b = SlotConst{Float64}(12.5)
+        c = SlotConst{Float64}(13.5)
+
+        # The module uses the key of `a` for `b`, and a different key for `a`.
+        outer = Enzyme.Compiler.EnzymeContext(world)
+        ka = Enzyme.insert_julia_value!(outer, a)
+        inserted = Dict{String, Any}(ka => b, "inserted\$other" => a, "inserted\$new" => c)
+        mod = LLVM.Module("incoming")
+        gb = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * ka, Enzyme.Compiler.Tracked)
+        ga = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$other", Enzyme.Compiler.Tracked)
+        gc = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$new", Enzyme.Compiler.Tracked)
+        merged = Enzyme.Compiler.merge_inserted_values!(outer, mod, inserted)
+        @test LLVM.name(ga) == "ejl_" * ka
+        @test LLVM.name(gc) == "ejl_inserted\$new"
+        kb = LLVM.name(gb)[(ncodeunits("ejl_") + 1):end]
+        @test kb != ka
+        @test !haskey(inserted, kb)
+        @test outer.inserted_values[ka] === a
+        @test outer.inserted_values[kb] === b
+        @test outer.inserted_values["inserted\$new"] === c
+        @test merged == Dict{String, Any}(ka => a, kb => b, "inserted\$new" => c)
+        @test inserted == Dict{String, Any}(ka => b, "inserted\$other" => a, "inserted\$new" => c)
+        @test Enzyme.insert_julia_value!(outer, b) == kb
+        @test Enzyme.Compiler.absint(gb, outer) == (true, b)
+        LLVM.dispose(mod)
+
+        # The module uses the two keys of the compilation the other way round.
+        outer = Enzyme.Compiler.EnzymeContext(world)
+        ka = Enzyme.insert_julia_value!(outer, a)
+        kb = Enzyme.insert_julia_value!(outer, b)
+        mod = LLVM.Module("swapped")
+        gb = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * ka, Enzyme.Compiler.Tracked)
+        ga = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * kb, Enzyme.Compiler.Tracked)
+        merged = Enzyme.Compiler.merge_inserted_values!(outer, mod, Dict{String, Any}(ka => b, kb => a))
+        @test LLVM.name(ga) == "ejl_" * ka
+        @test LLVM.name(gb) == "ejl_" * kb
+        @test merged == Dict{String, Any}(ka => a, kb => b)
+        @test length(outer.inserted_values) == 2
         LLVM.dispose(mod)
     end
 end
@@ -718,7 +768,7 @@ end
             later_ctx = Enzyme.Compiler.EnzymeContext(world)
             nslots, nresolved = count_slot_loads(mod, julia_values, later_ctx)
             @test nresolved == 0
-            Enzyme.Compiler.merge_julia_value_table!(later_ctx, value_table)
+            Enzyme.Compiler.merge_julia_value_table!(later_ctx, mod, value_table)
             nslots, nresolved = count_slot_loads(mod, julia_values, later_ctx)
             @test nresolved == nslots
 

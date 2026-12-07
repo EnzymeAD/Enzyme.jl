@@ -328,8 +328,8 @@ end
 
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
 
+            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             LLVM.link!(mod, cmod)
-            merge_julia_value_table!(enzyme_ctx, value_table)
 
             push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
             push!(
@@ -389,8 +389,8 @@ end
 
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
 
+            merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             LLVM.link!(mod, cmod)
-            merge_julia_value_table!(enzyme_ctx, value_table)
 
             push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
             push!(

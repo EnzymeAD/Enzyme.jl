@@ -72,34 +72,40 @@ function unsafe_to_ptr(@nospecialize(val))
 end
 export unsafe_to_ptr
 
-# Record `val` in the table of the compilation `ctx` and return its key, `inserted$<id>`;
-# the global `ejl_<key>` then stands for `val`. The table leaves the compilation with the module
-# (`julia_value_table`), and whoever links the module resolves the name: `_thunk` as it hands the
-# module to the JIT, the compilation a host derivative is linked into, or the job a device
-# derivative is handed to. The key names the object by its `objectid` rather than by its
-# address, so it is the same in every session and leaves the address to the resolver. The
-# context roots the values, which keeps their `objectid` unique; should two values still hash
-# alike, the later one gets a suffix.
-#
-# The key must depend only on `val`. LLVM can fold a comparison of the addresses of two
-# different globals to `false`. Thus one object must have one name in all modules that are
-# linked together, or `===` on the object gives a wrong result.
-function insert_julia_value!(ctx::EnzymeContext, @nospecialize(val))::String
-    inserted = ctx.inserted_values
-    base = "inserted\$" * string(objectid(val); base = 16)
-    k = base
-    n = 1
+# The number of the last key that `fresh_inserted_key` made in this session.
+const inserted_value_counter = Threads.Atomic{Int}(0)
+
+# Return a key `inserted$<n>` that is not in the table of `ctx` and not in `reserved`.
+# The key says nothing about the value. The table that goes with a module gives the key its
+# meaning. The session-wide counter makes two contexts of one session use different keys.
+function fresh_inserted_key(ctx::EnzymeContext, reserved::Union{Dict{String, Any}, Nothing} = nothing)::String
     while true
-        if !haskey(inserted, k)
-            inserted[k] = val
-            return k
-        elseif inserted[k] === val
-            return k
-        end
-        n += 1
-        k = base * "\$" * string(n)
+        k = "inserted\$" * string(Threads.atomic_add!(inserted_value_counter, 1) + 1)
+        haskey(ctx.inserted_values, k) && continue
+        reserved !== nothing && haskey(reserved, k) && continue
+        return k
     end
     return
+end
+
+# Record `val` in the table of the compilation `ctx` and return its key, `inserted$<n>`.
+# The global `ejl_<key>` then stands for `val`. The table leaves the compilation with the module
+# (`julia_value_table`), and whoever links the module resolves the name: `_thunk` as it hands the
+# module to the JIT, the compilation a host derivative is linked into, or the job a device
+# derivative is handed to. The key does not contain the address of the object.
+#
+# One object must have one name in all modules that are linked together, and one name must
+# stand for one object. LLVM can fold a comparison of the addresses of two different globals to
+# `false`, so a second name makes `===` on the object give a wrong result. In one context,
+# `inserted_names` finds the key that an object already has. When a module from a different
+# context is linked in, `merge_inserted_values!` renames its globals.
+function insert_julia_value!(ctx::EnzymeContext, @nospecialize(val))::String
+    k = get(ctx.inserted_names, val, nothing)
+    k === nothing || return k
+    k = fresh_inserted_key(ctx)
+    ctx.inserted_values[k] = val
+    ctx.inserted_names[val] = k
+    return k
 end
 
 # Create (or fetch) the `ejl_<k>` global that stands for the Julia object `val` in the module
