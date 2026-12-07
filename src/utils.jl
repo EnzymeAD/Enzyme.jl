@@ -72,15 +72,14 @@ function unsafe_to_ptr(@nospecialize(val))
 end
 export unsafe_to_ptr
 
-# The number of the last key that `fresh_inserted_key` made in this session.
-const inserted_value_counter = Threads.Atomic{Int}(0)
-
 # Return a key `inserted$<n>` that is not in the table of `ctx` and not in `reserved`.
 # The key says nothing about the value. The table that goes with a module gives the key its
-# meaning. The session-wide counter makes two contexts of one session use different keys.
+# meaning. Two compilations can use the same key for different values.
 function fresh_inserted_key(ctx::EnzymeContext, reserved::Union{Dict{String, Any}, Nothing} = nothing)::String
+    n = length(ctx.inserted_values)
     while true
-        k = "inserted\$" * string(Threads.atomic_add!(inserted_value_counter, 1) + 1)
+        n += 1
+        k = "inserted\$" * string(n)
         haskey(ctx.inserted_values, k) && continue
         reserved !== nothing && haskey(reserved, k) && continue
         return k
