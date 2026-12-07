@@ -20,6 +20,7 @@ Earlier releases: up to and including v0.13.221.
 
 #### Fixed
 
+- Julia 1.14: a failure to differentiate code that starts a task (`@spawn`, `@async`, `Threads.@threads`). The inliner of Julia adds a `CodeInstance` to the `Core._task` call, which the runtime cannot invoke for a function that Enzyme made [#4118].
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].
@@ -62,4 +63,5 @@ Earlier releases: up to and including v0.2.9.
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4118]: https://github.com/EnzymeAD/Enzyme.jl/issues/4118
 [#4121]: https://github.com/EnzymeAD/Enzyme.jl/issues/4121

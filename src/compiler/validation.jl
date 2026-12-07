@@ -618,6 +618,54 @@ function try_replace_constant_load!(@nospecialize(inst::LLVM.Instruction), enzym
     return inst
 end
 
+"""
+    remove_task_invoked!(inst::LLVM.CallInst)
+
+Remove the `invoked` operand from a call to the Julia 1.14 builtin `Core._task`, and return
+the call that replaces `inst`. Return `inst` if it is not such a call.
+
+The call is `julia.call(@jl_f__task, null, fn, ssize[, invoked])`. Julia's inliner can add
+`invoked`, the `CodeInstance` of the task function. The task then starts through this
+`CodeInstance`. The owner of a `CodeInstance` from the Enzyme interpreter is the Enzyme
+cache, and the Julia runtime cannot invoke it. The task fails with the error
+`Failed to invoke or compile external codeinst`. Without `invoked`, the task calls `fn`
+through dynamic dispatch, as on Julia 1.13 and earlier.
+"""
+function remove_task_invoked!(inst::LLVM.CallInst)
+    callee = LLVM.called_operand(inst)
+    isa(callee, LLVM.Function) || return inst
+    LLVM.name(callee) == "julia.call" || return inst
+    args = collect(LLVM.Value, inst.arguments)
+    length(args) == 5 || return inst
+    dest = args[1]
+    isa(dest, LLVM.Function) || return inst
+    in(LLVM.name(dest), ("ijl_f__task", "jl_f__task")) || return inst
+
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(inst))
+    prevname = LLVM.name(inst)
+    LLVM.name!(inst, "")
+    newinst = call!(
+        B,
+        inst.called_type,
+        callee,
+        args[1:4],
+        collect(inst.operand_bundles),
+        prevname,
+    )
+    append!(newinst.function_attributes, inst.function_attributes)
+    append!(newinst.return_attributes, inst.return_attributes)
+    for i in 1:4
+        append!(newinst.argument_attributes[i], inst.argument_attributes[i])
+    end
+    API.EnzymeCopyMetadata(newinst, inst)
+    newinst.callconv = inst.callconv
+    LLVM.replace_uses!(inst, newinst)
+    LLVM.erase!(inst)
+    LLVM.dispose(B)
+    return newinst
+end
+
 function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRError}, imported::Set{String}, f::LLVM.Function, deletedfns::Vector{LLVM.Function}, mod::LLVM.Module, gots::Dict{String, PLTGot}, enzyme_ctx::EnzymeContext)
     calls = LLVM.CallInst[]
     isInline = API.EnzymeGetCLBool(cglobal((:EnzymeInline, API.libEnzyme))) != 0
@@ -630,6 +678,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                 continue
             end
             if isa(inst, LLVM.CallInst)
+                inst = remove_task_invoked!(inst)
                 push!(calls, inst)
                 # remove illegal invariant.load and jtbaa_const invariants
             elseif isa(inst, LLVM.LoadInst)
