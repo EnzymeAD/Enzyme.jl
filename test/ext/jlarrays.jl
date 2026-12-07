@@ -123,6 +123,27 @@ output and doesn't happen on CUDA.
         @test all(collect(dA) .≈ 7.0)
     end
 
+    # The rule keeps copies of its operands in the tape. The copies must stay
+    # alive if the garbage collector runs between the forward pass and the
+    # reverse pass. A freed copy gives "Attempt to use a freed reference".
+    @testset "tape survives a garbage collection" begin
+        X0 = randn(6, 3)
+        β0 = randn(3)
+        function gcollect!(y, z, X, β)
+            mul!(z, X, β)
+            GC.gc(true)
+            mul!(y, transpose(X), z)
+            return nothing
+        end
+        dβ = jl(zero(β0))
+        Enzyme.autodiff(
+            Reverse, gcollect!, Const,
+            Duplicated(jl(zeros(3)), jl(ones(3))), Duplicated(jl(zeros(6)), jl(zeros(6))),
+            Duplicated(jl(X0), jl(zero(X0))), Duplicated(jl(β0), dβ),
+        )
+        @test collect(dβ) ≈ transpose(X0) * (X0 * ones(3)) rtol = 1.0e-8
+    end
+
     # The same operand plain and transposed, both products matrix-vector: two
     # passes through the matvec entry point, tA = 'N' then 'T'.
     @testset "matvec reverse with transpose" begin
