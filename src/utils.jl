@@ -98,13 +98,30 @@ end
 # `false`, so a second name makes `===` on the object give a wrong result. In one context,
 # `inserted_names` finds the key that an object already has. When a module from a different
 # context is linked in, `merge_inserted_values!` renames its globals.
+#
+# The name of a `Core.Binding` resolves to the address of the value of the binding
+# (`Compiler.unbind`). Thus a binding and its value are one object here, and get one key.
 function insert_julia_value!(ctx::EnzymeContext, @nospecialize(val))::String
-    k = get(ctx.inserted_names, val, nothing)
-    k === nothing || return k
+    k = get(ctx.inserted_names, Compiler.unbind(val), nothing)
+    if k !== nothing
+        record_inserted_value!(ctx, k, val)
+        return k
+    end
     k = fresh_inserted_key(ctx)
-    ctx.inserted_values[k] = val
-    ctx.inserted_names[val] = k
+    record_inserted_value!(ctx, k, val)
     return k
+end
+
+# Put `val` in the table of `ctx` with the key `k`. If the table has the binding of a value and
+# the value itself for one key, it keeps the value. Code that asked for the value does not
+# expect a binding.
+function record_inserted_value!(ctx::EnzymeContext, k::String, @nospecialize(val))
+    inserted = ctx.inserted_values
+    if !haskey(inserted, k) || (inserted[k] isa Core.Binding && !(val isa Core.Binding))
+        inserted[k] = val
+    end
+    ctx.inserted_names[Compiler.unbind(val)] = k
+    return nothing
 end
 
 # Create (or fetch) the `ejl_<k>` global that stands for the Julia object `val` in the module
@@ -174,15 +191,19 @@ function unsafe_to_llvm(B::LLVM.IRBuilder, @nospecialize(val); insert_name_if_no
     # Since the legacy behavior was to force inactive for global constants, we retain that here (for now)
     force_inactive = insert_name_if_not_exists !== nothing
 
+    # A name resolves to the address of the value of a binding (see `insert_julia_value!`).
+    # Without a name, the code gets the address of `val` itself.
+    named = force_inactive ? Compiler.unbind(val) : val
+
     for (k, v) in Compiler.JuliaGlobalNameMap
-        if v === val
-            return setup_global(B, T_jlvalue, world, k, force_inactive, val, enzyme_ctx)
+        if v === named
+            return setup_global(B, T_jlvalue, world, k, force_inactive, named, enzyme_ctx)
         end
     end
 
     for (k, v) in Compiler.JuliaEnzymeNameMap
-        if v === val
-            return setup_global(B, T_jlvalue, world, k, force_inactive, val, enzyme_ctx)
+        if v === named
+            return setup_global(B, T_jlvalue, world, k, force_inactive, named, enzyme_ctx)
         end
     end
 

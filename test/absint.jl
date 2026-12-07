@@ -690,6 +690,68 @@ end
         @test merged == Dict{String, Any}(ka => a, kb => b)
         @test length(outer.inserted_values) == 2
         LLVM.dispose(mod)
+
+        # The module does not refer to `c`, thus the compilation does not take `c` up.
+        outer = Enzyme.Compiler.EnzymeContext(world)
+        mod = LLVM.Module("unused")
+        ga = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$1", Enzyme.Compiler.Tracked)
+        merged = Enzyme.Compiler.merge_inserted_values!(outer, mod, Dict{String, Any}("inserted\$1" => a, "inserted\$2" => c))
+        @test merged == Dict{String, Any}("inserted\$1" => a)
+        @test outer.inserted_values == Dict{String, Any}("inserted\$1" => a)
+        LLVM.dispose(mod)
+
+        # The module has a global with the new name that is not in its table. The value of
+        # that global is not known, thus the merge stops.
+        outer = Enzyme.Compiler.EnzymeContext(world)
+        ka = Enzyme.insert_julia_value!(outer, a)
+        mod = LLVM.Module("stray")
+        LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * ka, Enzyme.Compiler.Tracked)
+        LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$other", Enzyme.Compiler.Tracked)
+        @test_throws ErrorException Enzyme.Compiler.merge_inserted_values!(outer, mod, Dict{String, Any}("inserted\$other" => a))
+        LLVM.dispose(mod)
+    end
+end
+
+# The name of a binding resolves to the address of the value of the binding. Thus a binding and
+# its value get one name. Only Julia 1.10 and 1.11 keep the value in the binding.
+const BOUND_SLOT_CONST = SlotConst{Float64}(21.5)
+@testset "a binding and its value have one name" begin
+    binding = GlobalRef(@__MODULE__, :BOUND_SLOT_CONST).binding
+    if isdefined(binding, :value)
+        world = Base.get_world_counter()
+        # The binding comes first, then the value: the table keeps the value.
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+        key = Enzyme.insert_julia_value!(enzyme_ctx, binding)
+        @test enzyme_ctx.inserted_values[key] === binding
+        @test Enzyme.insert_julia_value!(enzyme_ctx, BOUND_SLOT_CONST) == key
+        @test enzyme_ctx.inserted_values[key] === BOUND_SLOT_CONST
+        @test Enzyme.insert_julia_value!(enzyme_ctx, binding) == key
+        @test enzyme_ctx.inserted_values[key] === BOUND_SLOT_CONST
+        @test length(enzyme_ctx.inserted_values) == 1
+
+        LLVM.Context() do ctx
+            T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+            # A module that names the binding goes into a compilation that names the value.
+            outer = Enzyme.Compiler.EnzymeContext(world)
+            kv = Enzyme.insert_julia_value!(outer, BOUND_SLOT_CONST)
+            mod = LLVM.Module("binding")
+            gv = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$other", Enzyme.Compiler.Tracked)
+            merged = Enzyme.Compiler.merge_inserted_values!(outer, mod, Dict{String, Any}("inserted\$other" => binding))
+            @test LLVM.name(gv) == "ejl_" * kv
+            @test merged == Dict{String, Any}(kv => BOUND_SLOT_CONST)
+
+            # The binding of a well-known value gets the well-known name.
+            fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+            LLVM.IRBuilder() do B
+                LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+                f64 = GlobalRef(Core, :Float64).binding
+                g = Enzyme.unsafe_to_llvm(B, f64; insert_name_if_not_exists = "slot", enzyme_ctx = outer)
+                @test LLVM.name(g) == "ejl_jl_float64_type"
+                LLVM.ret!(B)
+            end
+            @test length(outer.inserted_values) == 1
+            LLVM.dispose(mod)
+        end
     end
 end
 

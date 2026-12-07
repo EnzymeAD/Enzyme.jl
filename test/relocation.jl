@@ -122,10 +122,10 @@ end
 
         @static if Enzyme.Compiler.HAS_GPUCOMPILER_2
             relocs = GPUCompiler.Relocations()
-            Enzyme.Compiler.relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values)
+            Enzyme.Compiler.relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, "job")
             @test LLVM.verify(mod) === nothing
             @test !haskey(mod.globals, "ejl_" * key)
-            slot_name = "ejl_slot_" * GPUCompiler.safe_name(key)
+            slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_job"
             @test haskey(mod.globals, slot_name)
             @test (mod.globals[slot_name]).initializer === nothing
             rec = only(relocs.records)
@@ -137,6 +137,48 @@ end
             @test !occursin(addr, string(mod))
         end
         LLVM.dispose(mod)
+    end
+end
+
+# Each compilation counts its inserted values from one, so two derivatives can use one key for
+# two different values. A kernel links the device modules of all the derivatives that it
+# requested. The namespace of the job in the name of the slot keeps the slots apart.
+function reloc_device_module(name::String, @nospecialize(val), namespace::String)
+    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Enzyme.Compiler.Tracked)
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+    key = Enzyme.insert_julia_value!(enzyme_ctx, val)
+    mod = LLVM.Module(name)
+    gv = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * key, Enzyme.Compiler.Tracked)
+    fn = LLVM.Function(mod, name, LLVM.FunctionType(LLVM.Int1Type(), [T_prjlvalue]))
+    LLVM.IRBuilder() do B
+        LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+        LLVM.ret!(B, LLVM.icmp!(B, LLVM.API.LLVMIntEQ, fn.parameters[1], gv))
+    end
+    relocs = GPUCompiler.Relocations()
+    Enzyme.Compiler.relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, namespace)
+    return key, mod, relocs
+end
+
+@static if Enzyme.Compiler.HAS_GPUCOMPILER_2
+    @testset "Julia-value slots of two derivatives in one kernel" begin
+        LLVM.Context() do ctx
+            key1, mod1, relocs1 = reloc_device_module("f1", RelocConst{Float64}, "job1")
+            key2, mod2, relocs2 = reloc_device_module("f2", RelocConst{Float32}, "job2")
+            @test key1 == key2
+            kernel = LLVM.Module("kernel")
+            kernel_relocs = GPUCompiler.Relocations()
+            GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod1, relocs1)
+            GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod2, relocs2)
+            @test LLVM.verify(kernel) === nothing
+            targets = Dict(rec.name => rec.target.value for rec in kernel_relocs.records)
+            slot1 = "ejl_slot_" * GPUCompiler.safe_name(key1) * "_job1"
+            slot2 = "ejl_slot_" * GPUCompiler.safe_name(key2) * "_job2"
+            @test targets == Dict(slot1 => RelocConst{Float64}, slot2 => RelocConst{Float32})
+            @test haskey(kernel.globals, slot1)
+            @test haskey(kernel.globals, slot2)
+            LLVM.dispose(kernel)
+        end
     end
 end
 

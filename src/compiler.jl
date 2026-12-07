@@ -1199,6 +1199,7 @@ with the keys of `ctx`, and renames the `ejl_<key>` globals of `mod` where neces
 - If `ctx` has the key for a different value, the global gets a new key. One name then stands
   for one object after the link.
 
+The function ignores a key that has no global in `mod`: `mod` does not refer to that value.
 `inserted` does not change. The result is the table of `mod` with the keys that `mod` now uses.
 """
 function merge_inserted_values!(ctx::EnzymeContext, mod::LLVM.Module, inserted::Dict{String, Any})::Dict{String, Any}
@@ -1206,14 +1207,14 @@ function merge_inserted_values!(ctx::EnzymeContext, mod::LLVM.Module, inserted::
     renamed = Tuple{LLVM.GlobalVariable, String}[]
     globs = mod.globals
     for (key, val) in inserted
-        final = get(ctx.inserted_names, val, nothing)
+        haskey(globs, "ejl_" * key) || continue
+        final = get(ctx.inserted_names, unbind(val), nothing)
         if final === nothing
             final = haskey(ctx.inserted_values, key) ? Enzyme.fresh_inserted_key(ctx, inserted) : key
-            ctx.inserted_values[final] = val
-            ctx.inserted_names[val] = final
         end
-        merged[final] = val
-        if final != key && haskey(globs, "ejl_" * key)
+        Enzyme.record_inserted_value!(ctx, final, val)
+        merged[final] = ctx.inserted_values[final]
+        if final != key
             push!(renamed, (globs["ejl_" * key], final))
         end
     end
@@ -1223,13 +1224,9 @@ function merge_inserted_values!(ctx::EnzymeContext, mod::LLVM.Module, inserted::
     end
     for (gv, final) in renamed
         name = "ejl_" * final
-        if haskey(globs, name)
-            # `mod` already refers to the same value with this name.
-            replace_uses!(gv, globs[name])
-            LLVM.erase!(gv)
-        else
-            LLVM.name!(gv, name)
-        end
+        # A global with the new name is not in `inserted`, thus its value is not known.
+        haskey(globs, name) && error("Enzyme internal error: the module has the global $name, which is not in its table of inserted Julia values")
+        LLVM.name!(gv, name)
     end
     return merged
 end
@@ -1428,10 +1425,11 @@ function rebuild_without!(B::LLVM.IRBuilder, @nospecialize(c::LLVM.Value), g::LL
 end
 
 """
-    relocate_julia_value_globals!(mod, relocs, inserted)
+    relocate_julia_value_globals!(mod, relocs, inserted, namespace)
 
 Hand the Julia values Enzyme refers to in the device module `mod` to GPUCompiler 2.x's
-relocation machinery.
+relocation machinery. `namespace` is the `GPUCompiler.relocation_namespace` of the job that
+compiled `mod`.
 
 Enzyme refers to a Julia value through a global `ejl_<key>` whose address is the value
 (`JuliaGlobalNameMap[key]`, `JuliaEnzymeNameMap[key]`, or `inserted[key]` for the values the
@@ -1439,11 +1437,15 @@ compilation inserted, see `unsafe_to_llvm`). On the host the JIT resolves the we
 the module gets the addresses of the inserted ones when it is linked (`bake_inserted_values!`);
 nothing does in device code. Replace the global
 with what codegen emits for a Julia value: a load of a word-sized slot, here
-`ejl_slot_<key>`, with a relocation record for the value. The job that requested the
+`ejl_slot_<key>_<namespace>`, with a relocation record for the value. The job that requested the
 derivative then lowers it with its own strategy, as it does Julia's own slots: bakes the
 address in, or leaves it for its loader.
+
+A key has a meaning only in its compilation, and the requesting job links the modules of more
+than one compilation. The namespace keeps the slots of two compilations apart, as it does for
+the slots of GPUCompiler.
 """
-function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{String, Any})
+function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{String, Any}, namespace::String)
     T_slot = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]))
     for g in collect(mod.globals)
         name = g.name
@@ -1471,7 +1473,7 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
         end
         isempty(users) && continue
 
-        slot_name = "ejl_slot_" * GPUCompiler.safe_name(key)
+        slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_" * namespace
         slot = if haskey(mod.globals, slot_name)
             mod.globals[slot_name]
         else
@@ -7560,7 +7562,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         relocs = meta.relocations
         record_symbolic_slots!(mod, relocs, enzyme_ctx)
         # Nothing resolves the names of Julia values in device code: they become relocations.
-        device_module && relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values)
+        device_module && relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, GPUCompiler.relocation_namespace(job))
         relocs
     else
         nothing
