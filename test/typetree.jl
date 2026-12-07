@@ -148,13 +148,59 @@ end
     @test Enzyme.get_offsets(Ptr) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Ptr{Char}) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Ptr{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
-    @test Enzyme.get_offsets(Vector{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    @static if VERSION < v"1.11-"
+        @test Enzyme.get_offsets(Vector{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    else
+        # a `MemoryRef` (two pointers) and the size
+        P = sizeof(Int)
+        @test Enzyme.get_offsets(Vector{Float32}) == [(Enzyme.API.DT_Pointer, 0), (Enzyme.API.DT_Pointer, P), (Enzyme.API.DT_Integer, 2P)]
+        @test Enzyme.get_offsets(Memory{Float32}) == ((Enzyme.API.DT_Pointer, 0),)
+    end
     @test Enzyme.get_offsets(Tuple{Float64, Int}) == [(Enzyme.API.DT_Double, 0), (Enzyme.API.DT_Integer, 8)]
 
     if Sys.WORD_SIZE == 64
         @test Enzyme.get_offsets(UnionMember) == [(Enzyme.API.DT_Float, 0), (Enzyme.API.DT_Pointer, 8), (Enzyme.API.DT_Integer, 16)]
     else
         @test Enzyme.get_offsets(UnionMember) == [(Enzyme.API.DT_Float, 0), (Enzyme.API.DT_Pointer, 4), (Enzyme.API.DT_Integer, 8)]
+    end
+end
+
+# The `enzyme_truetype` of a copy of the whole memory of an object of type `T`.
+function object_truetype(@nospecialize(T::Type))
+    world = Base.get_world_counter()
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+    n = Enzyme.Compiler.datatype_layoutsize(T)
+    mod = LLVM.Module("truetype")
+    fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+    slot = LLVM.IRBuilder() do B
+        LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+        slot = LLVM.alloca!(B, LLVM.ArrayType(LLVM.Int8Type(), n))
+        addr = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(T)))
+        slot.metadata["enzymejl_allocart"] = LLVM.MDNode(LLVM.Metadata[LLVM.MDString(addr)])
+        LLVM.ret!(B)
+        slot
+    end
+    len = LLVM.ConstantInt(LLVM.Int64Type(), n)
+    md = Enzyme.Compiler.memtransfer_truetype(world, slot, len, enzyme_ctx)
+    res = md === nothing ? nothing : replace(string(md), r"^.*= " => "")
+    LLVM.dispose(mod)
+    return res
+end
+
+@testset "enzyme_truetype of the memory of an object" begin
+    LLVM.Context() do ctx
+        @test object_truetype(Base.RefValue{Float64}) == "!{!\"Float@double\", i64 0}"
+        # `get_offsets` describes these as a reference, which says nothing of their
+        # own memory (the length of a `Memory` is not a pointer)
+        @test object_truetype(DataType) === nothing
+        @static if VERSION < v"1.11-"
+            @test object_truetype(Vector{Float64}) === nothing
+        else
+            @test object_truetype(Memory{Float64}) === nothing
+            # an `Array` is a struct: a `MemoryRef` (two pointers) and its size
+            @test object_truetype(Vector{Float64}) ==
+                "!{!\"Pointer\", i64 0, !\"Pointer\", i64 8, !\"Integer\", i64 16}"
+        end
     end
 end
 
