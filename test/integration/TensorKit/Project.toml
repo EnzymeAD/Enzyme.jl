@@ -14,5 +14,5 @@ EnzymeCore = {path = "../../../lib/EnzymeCore"}
 [compat]
 FiniteDifferences = "0.12.32"
 StableRNGs = "1.0.2"
-TensorKit = "=0.17.2"
+TensorKit = "=0.17.4"
 TupleTools = "1.6"
