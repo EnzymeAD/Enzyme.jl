@@ -7,6 +7,11 @@ For releases up to and including v0.8.28, see the [GitHub releases](https://gith
 
 ## Unreleased
 
+### Fixed
+
+- Julia 1.14.0-beta2: rules made with `@easy_rule` failed with `MethodError: no method matching iterate(::Nothing)`. The generated functions referred to their arguments `config` and `RTA` without `esc`.
+
+
 ## v0.8.29 - 2026-12-07
 
 ### Added
