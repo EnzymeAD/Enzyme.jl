@@ -49,6 +49,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root [#4178].
 - Zero derivatives and wrong primals for `inv`, `1/z` and `sqrt` of a `Complex{Float32}`, in forward and reverse mode [#4150].
 - Julia 1.14: a segmentation fault or wrong results in loops over array elements, for example `zip` of views. The offset of a `MemoryRef` got the `nuw` flag when it was negative.
+- Julia 1.11 and later: no type for some loads of the elements of a `Memory` at a dynamic index. The type of the memory now gives the element type of its data pointer (`julia.gc_loaded`), and a dynamic index with trailing constant indices selects the right field of the element.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].

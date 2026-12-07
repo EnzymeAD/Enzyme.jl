@@ -597,6 +597,33 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     return (false, nothing, nothing, 0)
 end
 
+"""
+    abs_typeof_memory_data(mem, enzyme_ctx, partial, seenphis)
+
+If `mem` is a `GenericMemory` of known concrete type, return `(true, Ptr{T}, BITS_VALUE)`
+for a pointer to the start of an element of `mem`, where `T` is the element type.
+Otherwise `(false, nothing, nothing)`.
+
+Only non-atomic memory is accepted. The elements of an `AtomicMemory` can carry a lock,
+thus the size of `T` is not the distance between elements. A memory of an inline `Union`
+is not accepted either, since its selector bytes follow the elements.
+"""
+function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+    @static if VERSION < v"1.11-"
+        return (false, nothing, nothing)
+    else
+        legal, MT, _ = abs_typeof(mem, enzyme_ctx, partial, seenphis)
+        (
+            legal && MT isa DataType && MT <: GenericMemory && Base.isconcretetype(MT) &&
+                MT.parameters[1] === :not_atomic
+        ) || return (false, nothing, nothing)
+        ET = eltype(MT)
+        # The selector bytes of an inline `Union` follow all the elements.
+        (Base.isconcretetype(ET) || !Base.allocatedinline(ET)) || return (false, nothing, nothing)
+        return (true, Ptr{ET}, GPUCompiler.BITS_VALUE)
+    end
+end
+
 const TypesNotToDisect = Set{Type}([BigFloat])
 
 function abs_typeof(
@@ -664,6 +691,11 @@ function abs_typeof(
 
         if nm == "julia.gc_loaded"
             legal, res, byref = abs_typeof(arg.operands[2], enzyme_ctx, partial, seenphis)
+            if !legal
+                # The data pointer of a memory reference points to the start of an
+                # element of the memory (the first operand).
+                legal, res, byref = abs_typeof_memory_data(arg.operands[1], enzyme_ctx, partial, seenphis)
+            end
             return legal, res, byref
         end
 
