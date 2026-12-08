@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].

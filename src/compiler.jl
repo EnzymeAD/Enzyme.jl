@@ -2799,7 +2799,9 @@ function fixup_return(B::LLVM.API.LLVMBuilderRef, retval::LLVM.API.LLVMValueRef)
     # Special case the union return { {} addr(10)*, i8 }
     #   which can be [ null, 1 ], to not have null in the ptr
     #   field, but nothing
-    if isa(ty, LLVM.StructType)
+    # With `UNION_BOX_IS_NONNULL`, a null pointer tells the caller that the value is not
+    # boxed. Thus the pointer must stay null.
+    if !UNION_BOX_IS_NONNULL && isa(ty, LLVM.StructType)
         elems = ty.elements
         if length(elems) == 2 && elems[1] == T_prjlvalue
             fill_val = unsafe_to_llvm(B, nothing)
@@ -5888,7 +5890,8 @@ function lower_convention(
                 ret!(builder)
             else
                 def = BasicBlock(wrapper_f, "defaultBB")
-                scase = extract_value!(builder, res, 1)
+                # The default case returns the box of a boxed value.
+                scase = union_unboxed_selector!(builder, res)
                 sw = switch!(builder, scase, def)
                 counter = 1
                 T_int8 = LLVM.Int8Type()
@@ -5907,15 +5910,30 @@ function lower_convention(
                         nobj = if sretPtr !== nothing
                             obj = emit_allocobj!(builder, jlrettype, "boxunion")
                             llty = convert(LLVMType, jlrettype)
-                            ld = load!(
-                                builder,
-                                llty,
-                                bitcast!(
+                            nroots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
+                            ld = if nroots != 0
+                                # julia#55045: a member with GC pointers is split, its data in
+                                # the union buffer and its pointers in the return roots.
+                                @assert retRootPtr !== nothing
+                                move_sret_tofrom_roots!(
                                     builder,
+                                    llty,
                                     sretPtr,
-                                    LLVM.PointerType(llty, sretPtr.value_type.addrspace),
-                                ),
-                            )
+                                    convert(LLVMType, AnyArray(nroots)),
+                                    retRootPtr,
+                                    RootAndSRetPointerToValue,
+                                )
+                            else
+                                load!(
+                                    builder,
+                                    llty,
+                                    bitcast!(
+                                        builder,
+                                        sretPtr,
+                                        LLVM.PointerType(llty, sretPtr.value_type.addrspace),
+                                    ),
+                                )
+                            end
                             store!(
                                 builder,
                                 ld,
