@@ -221,7 +221,7 @@ function scalar_frule_expr(__source__, f, call, setup_stmts, inputs, input_names
             genexprs = Expr[$(exprs...,)...]
             gensetup = Expr[$(setup_stmts...,)...]
 
-            has_omega = needs_primal(config)
+            has_omega = needs_primal($(esc(:config)))
             for expr in gensetup
                 if uses_symbol(expr, :Ω)
                     has_omega = true
@@ -231,11 +231,11 @@ function scalar_frule_expr(__source__, f, call, setup_stmts, inputs, input_names
             tosum0 = $tosum0
 
             N = $N
-            W = width(config)
+            W = width($(esc(:config)))
 
             actives = Union{Nothing, Expr}[$(actives...)]
 
-            if needs_shadow(config)
+            if needs_shadow($(esc(:config)))
                 outsyms = Matrix{Symbol}(undef, length(tosum0), W)
                 visited = zeros(Bool, length(tosum0), N)
                 for (o, tosum) in enumerate(tosum0)
@@ -315,9 +315,9 @@ function scalar_frule_expr(__source__, f, call, setup_stmts, inputs, input_names
                 end
             end
 
-            genres = if needs_primal(config)
-                if needs_shadow(config)
-                    if width(config) == 1
+            genres = if needs_primal($(esc(:config)))
+                if needs_shadow($(esc(:config)))
+                    if width($(esc(:config))) == 1
                         Expr(:call, Duplicated, :Ω, :dΩ)
                     else
                         Expr(:call, BatchDuplicated, :Ω, :dΩ)
@@ -326,7 +326,7 @@ function scalar_frule_expr(__source__, f, call, setup_stmts, inputs, input_names
                     :Ω
                 end
             else
-                if needs_shadow(config)
+                if needs_shadow($(esc(:config)))
                     :dΩ
                 else
                     nothing
@@ -405,13 +405,13 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
             genexprs = Expr[$(exprs...,)...]
             gensetup = Expr[]
 
-            has_omega = needs_primal(config)
+            has_omega = needs_primal($(esc(:config)))
 
             inp_types = ($(map(esc, ann_names)...),)
             tosum0 = $tosum0
 
             N = $N
-            W = width(config)
+            W = width($(esc(:config)))
 
             actives = Union{Nothing, Expr}[$(actives...)]
 
@@ -420,7 +420,7 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
             cache_inputs = Vector{Bool}(undef, N)
             fill!(cache_inputs, false)
 
-            if needs_shadow(config)
+            if needs_shadow($(esc(:config)))
                 outsyms = Matrix{Symbol}(undef, length(tosum0), W)
                 for (o, tosum) in enumerate(tosum0)
                     for w in 1:W
@@ -470,7 +470,7 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
                     continue
                 end
 
-                if !EnzymeRules.overwritten(config)[inum + 1]
+                if !EnzymeRules.overwritten($(esc(:config)))[inum + 1]
                     push!(caches, nothing)
                     continue
                 end
@@ -502,18 +502,18 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
                     push!(caches, nothing)
                 end
             end
-            if needs_shadow(config)
+            if needs_shadow($(esc(:config)))
                 push!(caches, :dΩ)
             end
             push!(gensetup, Expr(:(=), :cache, Expr(:tuple, caches...)))
 
-            PT = EnzymeRules.primal_type(config, ($(esc(:RTA))).parameters[1])
-            ST = EnzymeRules.shadow_type(config, ($(esc(:RTA))).parameters[1])
+            PT = EnzymeRules.primal_type($(esc(:config)), ($(esc(:RTA))).parameters[1])
+            ST = EnzymeRules.shadow_type($(esc(:config)), ($(esc(:RTA))).parameters[1])
             AugmentedReturnType = :($(EnzymeRules.AugmentedReturn){$PT, $ST, typeof(cache)})
 
-            genres = if needs_primal(config)
-                if needs_shadow(config)
-                    if width(config) == 1
+            genres = if needs_primal($(esc(:config)))
+                if needs_shadow($(esc(:config)))
+                    if width($(esc(:config))) == 1
                         Expr(:call, AugmentedReturnType, :Ω, :dΩ, :cache)
                     else
                         Expr(:call, AugmentedReturnType, :Ω, :dΩ, :cache)
@@ -522,7 +522,7 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
                     Expr(:call, AugmentedReturnType, :Ω, nothing, :cache)
                 end
             else
-                if needs_shadow(config)
+                if needs_shadow($(esc(:config)))
                     Expr(:call, AugmentedReturnType, nothing, :dΩ, :cache)
                 else
                     Expr(:call, AugmentedReturnType, nothing, nothing, :cache)
@@ -563,17 +563,17 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
             tosum0 = $tosum0
 
             N = $N
-            W = width(config)
+            W = width($(esc(:config)))
 
-            RT = if RTA <: Active
-                eltype(RTA)
-            elseif (RTA <: Tuple && RTA.parameters[1] <: Active)
-                eltype(RTA.parameters[1])
+            RT = if $(esc(:RTA)) <: Active
+                eltype($(esc(:RTA)))
+            elseif ($(esc(:RTA)) <: Tuple && $(esc(:RTA)).parameters[1] <: Active)
+                eltype($(esc(:RTA)).parameters[1])
             else
-                eltype(RTA)
+                eltype($(esc(:RTA)))
             end
 
-            if RTA <: Active || (RTA <: Tuple && RTA.parameters[1] <: Active)
+            if $(esc(:RTA)) <: Active || ($(esc(:RTA)) <: Tuple && $(esc(:RTA)).parameters[1] <: Active)
                 if W == 1
                     push!(genexprs, Expr(:(=), :dΩ, Expr(:call, getfield, Symbol("RTA"), 1)))
                 else
@@ -586,9 +586,9 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
                 #if eltype(RTA) <: Complex
                 #    push!(genexprs, Expr(:(=), :dΩ, Expr(:call, Base.conj, :dΩ)))
                 #end
-            elseif RTA <: Type{<:Union{EnzymeCore.DuplicatedNoNeed, EnzymeCore.Duplicated, EnzymeCore.BatchDuplicated, EnzymeCore.BatchDuplicatedNoNeed}}
+            elseif $(esc(:RTA)) <: Type{<:Union{EnzymeCore.DuplicatedNoNeed, EnzymeCore.Duplicated, EnzymeCore.BatchDuplicated, EnzymeCore.BatchDuplicatedNoNeed}}
                 push!(genexprs, Expr(:(=), :dΩ, :(cache[end])))
-            elseif !(RTA <: Type{<:EnzymeCore.Const})
+            elseif !($(esc(:RTA)) <: Type{<:EnzymeCore.Const})
                 push!(genexprs, Expr(:call, Base.throw, AssertionError("Easy Rule should never be provided a constant reverse seed")))
             end
 
@@ -602,7 +602,7 @@ function scalar_rrule_expr(__source__, f, call, setup_stmts, inputs, input_names
 
             for (inum, sym_name) in enumerate(inp_names)
                 # A constant return propagates no derivative into the inputs.
-                if RTA <: EnzymeCore.Const || RTA <: Type{<:EnzymeCore.Const}
+                if $(esc(:RTA)) <: EnzymeCore.Const || $(esc(:RTA)) <: Type{<:EnzymeCore.Const}
                     push!(results, nothing)
                     continue
                 end
