@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].

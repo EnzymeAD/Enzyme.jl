@@ -953,3 +953,23 @@ f3868(a, b) = (p = Base.inferencebarrier(make3868)((a, b))::Prob3868; p.tspan[1]
     @test autodiff(Forward, f3868, Duplicated, Duplicated(2.0f0, 1.0f0), Const(3.0f0))[1] ≈ 3.0f0
     @test autodiff(Forward, f3868, Duplicated, Const(2.0f0), Duplicated(3.0f0, 1.0f0))[1] ≈ 2.0f0
 end
+
+const ARITH_CONST_MATRIX = [1.0 2.0 3.0; 4.0 5.0 6.0]
+const ARITH_CONST_COLUMN = reshape([1.0, 2.0], 2, 1)
+arith_add_const(x) = sum(x + ARITH_CONST_MATRIX)
+arith_sub_const(x) = sum(ARITH_CONST_MATRIX - x)
+arith_add3_const(x) = sum(x + ARITH_CONST_MATRIX + ARITH_CONST_MATRIX)
+arith_sub_reshape(v) = sum(ARITH_CONST_COLUMN - v)
+
+# Since Julia 1.14, `+` and `-` of two `Array`s use `map`. That gave an
+# EnzymeRuntimeActivityError if one array was active and one was constant.
+@testset "Array arithmetic with a constant array" begin
+    x = [0.5 1.5 2.5; 3.5 4.5 5.5]
+    v = [0.5, 1.5]
+    for mode in (Forward, Reverse)
+        @test Enzyme.gradient(mode, arith_add_const, x)[1] == fill(1.0, 2, 3)
+        @test Enzyme.gradient(mode, arith_sub_const, x)[1] == fill(-1.0, 2, 3)
+        @test Enzyme.gradient(mode, arith_add3_const, x)[1] == fill(1.0, 2, 3)
+        @test Enzyme.gradient(mode, arith_sub_reshape, v)[1] == fill(-1.0, 2)
+    end
+end
