@@ -279,3 +279,41 @@ end
     @test out ≈ Float32[6.0, 14.0]
     @test dout ≈ Float32[-1.0, 4.5]
 end
+
+struct PtrFieldTT{T}
+    p::Ptr{T}
+end
+
+# The `enzyme_truetype` of a copy of `n` bytes through the `Ptr{T}` held by a stack slot.
+function byvalue_ptr_truetype(@nospecialize(T::Type), n::Int)
+    world = Base.get_world_counter()
+    enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+    mod = LLVM.Module("truetype")
+    fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+    i8ptr = LLVM.PointerType(LLVM.Int8Type())
+    ptr = LLVM.IRBuilder() do B
+        LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+        slot = LLVM.alloca!(B, i8ptr)
+        addr = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(PtrFieldTT{T})))
+        slot.metadata["enzymejl_allocart"] = LLVM.MDNode(LLVM.Metadata[LLVM.MDString(addr)])
+        ptr = LLVM.load!(B, i8ptr, slot)
+        LLVM.ret!(B)
+        ptr
+    end
+    len = LLVM.ConstantInt(LLVM.Int64Type(), n)
+    md = Enzyme.Compiler.memtransfer_truetype(world, ptr, len, enzyme_ctx)
+    res = md === nothing ? nothing : replace(string(md), r"^.*= " => "")
+    LLVM.dispose(mod)
+    return res
+end
+
+@testset "enzyme_truetype of a copy through a by-value Ptr" begin
+    LLVM.Context() do ctx
+        # the memory behind a `Ptr{Any}` holds references
+        @test byvalue_ptr_truetype(Any, 8) == "!{!\"Pointer\", i64 0}"
+        @test byvalue_ptr_truetype(Any, 16) == "!{!\"Pointer\", i64 0}"
+        # nothing is known of the memory behind a pointer to an abstract type
+        @test byvalue_ptr_truetype(Integer, 8) === nothing
+        @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", i64 0}"
+    end
+end
