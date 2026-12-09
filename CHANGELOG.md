@@ -31,6 +31,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: a segmentation fault in `Enzyme.Compiler.enzyme_code_llvm` [#4097].
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
 - Julia 1.14: the rules for the `BigFloat` constructor did not apply, because the annotation of a type argument is `Const{Core.TypeEgal{T}}`. The rules now have `::Const{EnzymeCore.TypeEgal{BigFloat}}` arguments [#4126].
+- Julia 1.14: `===` on a type gave `false` in a custom rule, when one type came from the differentiated code and the rule named the other [#4125].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
 - LLVM 21 and later: an assertion failure when Enzyme imports a cached autodiff thunk [#4079].
 - Julia 1.12 and later: `UndefVarError: vaEltypes not defined` when Enzyme is loaded without a package image, for example under `--compiled-modules=no` [#4151].
@@ -52,5 +53,6 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4125]: https://github.com/EnzymeAD/Enzyme.jl/issues/4125
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
