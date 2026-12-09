@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- On Julia 1.12 and later, Enzyme no longer fails with "Cannot deduce type of memset" when it differentiates a call that passes a struct with pointer fields on the stack. ([#4120], [#4049])
 - Julia 1.14: a failure to differentiate code that starts a task (`@spawn`, `@async`, `Threads.@threads`). The inliner of Julia adds a `CodeInstance` to the `Core._task` call, which the runtime cannot invoke for a function that Enzyme made [#4118].
 - Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13.
 - Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root.
@@ -44,6 +45,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 [#3344]: https://github.com/EnzymeAD/Enzyme.jl/issues/3344
 [#3765]: https://github.com/EnzymeAD/Enzyme.jl/issues/3765
+[#4049]: https://github.com/EnzymeAD/Enzyme.jl/issues/4049
 [#4050]: https://github.com/EnzymeAD/Enzyme.jl/issues/4050
 [#4069]: https://github.com/EnzymeAD/Enzyme.jl/issues/4069
 [#4075]: https://github.com/EnzymeAD/Enzyme.jl/issues/4075
@@ -56,6 +58,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
 [#4118]: https://github.com/EnzymeAD/Enzyme.jl/issues/4118
+[#4120]: https://github.com/EnzymeAD/Enzyme.jl/issues/4120
 [#4121]: https://github.com/EnzymeAD/Enzyme.jl/issues/4121
 [#4125]: https://github.com/EnzymeAD/Enzyme.jl/issues/4125
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
