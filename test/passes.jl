@@ -579,7 +579,7 @@ end
 # The byte offset of a GEP can be negative. Julia 1.14 emits `getelementptr i8, ptr %p, i64 -8`
 # for the next element of an iteration. An `add nuw` of such an offset is poison.
 @testset "nodecayed_phis! negative GEP offset has no nuw flag" begin
-    ir = LLVM.Context() do ctx
+    ir = LLVM.Context(; opaque_pointers = true) do ctx
         mod = parse(
             LLVM.Module, """
             source_filename = "start"
