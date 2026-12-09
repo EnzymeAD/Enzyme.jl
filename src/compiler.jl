@@ -6461,6 +6461,37 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
 end
 
 """
+    loadstore_entries(world, inst, dl, enzyme_ctx)
+
+The `(type, offset)` entries for the bytes read by the load or written by the store
+`inst`, or `nothing` if its LLVM type already says what they are (a float or a
+pointer), if its pointer cannot be traced back to a Julia object of known concrete
+type, or if the Julia layout has no float or pointer there.
+
+Type analysis otherwise takes the type of those bytes from that of the memory behind
+the base pointer, which it only keeps up to `maxtypeoffset`. An integer load or store
+past it (e.g. of the bits of a `Float64` literal, as SROA leaves them) would have no
+type at all.
+"""
+function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreInst}, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+    ops = LLVM.operands(inst)
+    ty = inst isa LLVM.LoadInst ? LLVM.value_type(inst) : LLVM.value_type(ops[1])
+    ptr = inst isa LLVM.LoadInst ? ops[1] : ops[2]
+    if ty isa LLVM.FloatingPointType || ty isa LLVM.PointerType
+        return nothing
+    end
+    size = Int(LLVM.storage_size(dl, ty))
+    entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0)
+    entries === nothing && return nothing
+    for (ct, _) in entries
+        if ct != API.DT_Integer && ct != API.DT_Anything && ct != API.DT_Unknown
+            return entries
+        end
+    end
+    return nothing
+end
+
+"""
     memtransfer_truetype(world, ptr, sz, enzyme_ctx)
 
 The `enzyme_truetype` metadata for a memcpy/memmove/memset of `sz` bytes at
@@ -7119,6 +7150,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     inst.metadata["enzyme_type"] =
                         to_md(typetree_in_world(job.world, Ptr{Cvoid}, ctx, dl, seen), ctx)
                 end
+            end
+        end
+
+        # Give integer loads and stores the type of the Julia memory they access.
+        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
+            found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
+            if found !== nothing
+                inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(found)
             end
         end
 
