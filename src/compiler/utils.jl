@@ -219,8 +219,8 @@ function declare_pgcstack!(mod::LLVM.Module)
 end
 
 function emit_pgcstack(B::LLVM.IRBuilder, name::String = "")
-    curent_bb = B.insert_block
-    fn = curent_bb.parent
+    current_bb = B.insert_block
+    fn = current_bb.parent
     mod = fn.parent
     func, fty = declare_pgcstack!(mod)
     return call!(B, fty, func, LLVM.Value[], name)
