@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.14: a failure to differentiate code that starts a task (`@spawn`, `@async`, `Threads.@threads`). The inliner of Julia adds a `CodeInstance` to the `Core._task` call, which the runtime cannot invoke for a function that Enzyme made [#4118].
 - Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13.
 - Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
@@ -30,6 +31,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: support for the field-aware write barriers [#3765].
 - Julia 1.14: a segmentation fault in `Enzyme.Compiler.enzyme_code_llvm` [#4097].
 - Julia 1.14: the lookup of the CHOLMOD struct types of SparseArrays [#4075].
+- Julia 1.14: differentiation of code that makes a `Task` with the builtin `Core._task` (`jl_f__task`) [#4121].
 - Julia 1.14: the rules for the `BigFloat` constructor did not apply, because the annotation of a type argument is `Const{Core.TypeEgal{T}}`. The rules now have `::Const{EnzymeCore.TypeEgal{BigFloat}}` arguments [#4126].
 - Julia 1.14: `===` on a type gave `false` in a custom rule, when one type came from the differentiated code and the rule named the other [#4125].
 - LLVM 21 and later: the error `Unknown attribute kind: nocapture` [#4076].
@@ -53,6 +55,8 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
+[#4118]: https://github.com/EnzymeAD/Enzyme.jl/issues/4118
+[#4121]: https://github.com/EnzymeAD/Enzyme.jl/issues/4121
 [#4125]: https://github.com/EnzymeAD/Enzyme.jl/issues/4125
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151

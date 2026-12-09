@@ -317,6 +317,21 @@ end
 
 Core.Compiler.method_table(@nospecialize(interp::EnzymeInterpreter)) = interp.method_table
 
+@static if isdefined(Core.Compiler, :handle_task_call!)
+    # On Julia 1.14, the inliner can add a third argument to a `Core._task` call: the
+    # `CodeInstance` that the task invokes. The owner of that `CodeInstance` is the Enzyme
+    # cache. Enzyme does not add its code to the JIT of Julia, thus the runtime cannot invoke
+    # it, and the task fails with `Failed to invoke or compile external codeinst`.
+    # Do not add the argument. The task then calls its function by dynamic dispatch.
+    Core.Compiler.handle_task_call!(
+        ::Core.Compiler.IRCode,
+        ::Int,
+        ::Expr,
+        ::Core.Compiler.TaskCallInfo,
+        ::Core.Compiler.InliningState{<:EnzymeInterpreter},
+    ) = nothing
+end
+
 function is_alwaysinline_func(@nospecialize(TT))::Bool
     isa(TT, DataType) || return false
     @static if VERSION ≥ v"1.11-"
