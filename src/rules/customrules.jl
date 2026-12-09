@@ -2195,15 +2195,22 @@ function enzyme_custom_common_rev(
                     emit_error(B, orig, (msg2, final_mi, world), CallingConventionMismatchError{Cstring})
                     return tapeV
                 end
-                @assert !is_constant_value(gutils, orig.operands[1 + !isghostty(funcTy) + orig_swiftself]) "Handle constant RT, but active roots"
-                ptr_val = invert_pointer(gutils, orig.operands[1 + !isghostty(funcTy) + orig_swiftself], B)
+                # The return value is in the `sret` operand. Julia does not pass a function
+                # of type `Type{T}` as an argument, but `isghostty` is false for this type.
+                # Thus find the operand through its attribute.
+                sret_idx = sret_operand_index(orig)
+                if sret_idx === nothing
+                    sret_idx = 1 + !isghostty(funcTy) + orig_swiftself
+                end
+                @assert !is_constant_value(gutils, orig.operands[sret_idx]) "Handle constant RT, but active roots"
+                ptr_val = invert_pointer(gutils, orig.operands[sret_idx], B)
 
                 if active_roots != 0
                     ptr_val = nullify_rooted_values!(ptr_val, B) # TODO this should be fwdB
-                    @assert !is_constant_value(gutils, orig.operands[1 + !isghostty(funcTy) + orig_swiftself + 1])
+                    @assert !is_constant_value(gutils, orig.operands[sret_idx + 1])
                     roots_ty = convert(LLVMType, AnyArray(width * active_roots))
                     ral = create_rooted_array(alloctx, width * active_roots)
-                    rptr_val = invert_pointer(gutils, orig.operands[1 + !isghostty(funcTy) + orig_swiftself + 1], B)
+                    rptr_val = invert_pointer(gutils, orig.operands[sret_idx + 1], B)
                     rptr_val = lookup_value(gutils, rptr_val, B)
                     # TODO actually cache the roots in the forward for use in the reverse here
                     for idx in 1:width

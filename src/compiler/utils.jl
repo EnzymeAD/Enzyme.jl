@@ -371,6 +371,24 @@ Base.@assume_effects :removable :foldable :nothrow function has_swiftself(fn::LL
 end
 
 """
+    sret_operand_index(call::LLVM.CallBase) -> Union{Int, Nothing}
+
+The index of the operand of `call` that has the `sret` attribute. Return `nothing` if no
+operand has this attribute.
+"""
+function sret_operand_index(call::LLVM.CallBase)::Union{Int, Nothing}
+    sretkind = LLVM.kind(LLVM.TypeAttribute("sret", LLVM.Int8Type()))
+    for i in 1:length(LLVM.arguments(call))
+        for attr in collect(call.argument_attributes[i])
+            if attr isa LLVM.TypeAttribute && attr.kind == sretkind
+                return i
+            end
+        end
+    end
+    return nothing
+end
+
+"""
     gcstack_arg_index(fn::LLVM.Function) -> Int
 
 Give the index of the `pgcstack` parameter of `fn`, or `0` when `fn` has none.

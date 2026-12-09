@@ -133,6 +133,42 @@ end
     end
 end
 
+# Julia returns a struct of this size through an `sret` argument on all platforms.
+struct TypeArgBigCtor
+    a::Float64
+    b::Float64
+    c::Float64
+    d::Float64
+    e::Float64
+end
+TypeArgBigCtor(x::Float64) = TypeArgBigCtor(x, 2x, 3x, 4x, 5x)
+
+@noinline function big_ctor_use(x)
+    s = TypeArgBigCtor(x)
+    return s.a + s.e
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{Type{TypeArgBigCtor}},
+        RT::Type{<:Active}, x::Active{Float64}
+    )
+    primal = EnzymeRules.needs_primal(config) ? TypeArgBigCtor(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{Type{TypeArgBigCtor}},
+        dret::Active, tape, x::Active{Float64}
+    )
+    return (CTOR_FACTOR * (dret.val.a + dret.val.e),)
+end
+
+@testset "Rule with Const{Type{T}} for a type that returns through sret" begin
+    test_type_rule(2 * CTOR_FACTOR) do
+        autodiff(Reverse, big_ctor_use, Active, Active(3.0))[1][1]
+    end
+end
+
 @testset "Rule with Const{Type{T}} for a later type argument" begin
     wrap_by(x) = scale_by(Float64, x)
     wrap_after(x) = scale_after(x, Float64)
