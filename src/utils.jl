@@ -72,30 +72,56 @@ function unsafe_to_ptr(@nospecialize(val))
 end
 export unsafe_to_ptr
 
-# Record `val` in the table of the compilation `ctx` and return its key, `inserted$<hint>$<id>`;
-# the global `ejl_<key>` then stands for `val`. The table leaves the compilation with the module
-# (`julia_value_table`), and whoever links the module resolves the name: `_thunk` as it hands the
-# module to the JIT, the compilation a host derivative is linked into, or the job a device
-# derivative is handed to. The key names the object by its `objectid` rather than by its
-# address, so it is the same in every session and leaves the address to the resolver. The
-# context roots the values, which keeps their `objectid` unique; should two values still hash
-# alike, the later one gets a suffix.
-function insert_julia_value!(ctx::EnzymeContext, hint::String, @nospecialize(val))::String
-    inserted = ctx.inserted_values
-    base = "inserted\$" * hint * "\$" * string(objectid(val); base = 16)
-    k = base
-    n = 1
+# Return a key `inserted$<n>` that is not in the table of `ctx` and not in `reserved`.
+# The key says nothing about the value. The table that goes with a module gives the key its
+# meaning. Two compilations can use the same key for different values.
+function fresh_inserted_key(ctx::EnzymeContext, reserved::Union{Dict{String, Any}, Nothing} = nothing)::String
+    n = length(ctx.inserted_values)
     while true
-        if !haskey(inserted, k)
-            inserted[k] = val
-            return k
-        elseif inserted[k] === val
-            return k
-        end
         n += 1
-        k = base * "\$" * string(n)
+        k = "inserted\$" * string(n)
+        haskey(ctx.inserted_values, k) && continue
+        reserved !== nothing && haskey(reserved, k) && continue
+        return k
     end
     return
+end
+
+# Record `val` in the table of the compilation `ctx` and return its key, `inserted$<n>`.
+# The global `ejl_<key>` then stands for `val`. The table leaves the compilation with the module
+# (`julia_value_table`), and whoever links the module resolves the name: `_thunk` as it hands the
+# module to the JIT, the compilation a host derivative is linked into, or the job a device
+# derivative is handed to. The key does not contain the address of the object.
+#
+# One object must have one name in all modules that are linked together, and one name must
+# stand for one object. LLVM can fold a comparison of the addresses of two different globals to
+# `false`, so a second name makes `===` on the object give a wrong result. In one context,
+# `inserted_names` finds the key that an object already has. When a module from a different
+# context is linked in, `merge_inserted_values!` renames its globals.
+#
+# The name of a `Core.Binding` resolves to the address of the value of the binding
+# (`Compiler.unbind`). Thus a binding and its value are one object here, and get one key.
+function insert_julia_value!(ctx::EnzymeContext, @nospecialize(val))::String
+    k = get(ctx.inserted_names, Compiler.unbind(val), nothing)
+    if k !== nothing
+        record_inserted_value!(ctx, k, val)
+        return k
+    end
+    k = fresh_inserted_key(ctx)
+    record_inserted_value!(ctx, k, val)
+    return k
+end
+
+# Put `val` in the table of `ctx` with the key `k`. If the table has the binding of a value and
+# the value itself for one key, it keeps the value. Code that asked for the value does not
+# expect a binding.
+function record_inserted_value!(ctx::EnzymeContext, k::String, @nospecialize(val))
+    inserted = ctx.inserted_values
+    if !haskey(inserted, k) || (inserted[k] isa Core.Binding && !(val isa Core.Binding))
+        inserted[k] = val
+    end
+    ctx.inserted_names[Compiler.unbind(val)] = k
+    return nothing
 end
 
 # Create (or fetch) the `ejl_<k>` global that stands for the Julia object `val` in the module
@@ -106,24 +132,18 @@ function setup_global(
         B::LLVM.IRBuilder,
         T_jlvalue::LLVM.StructType,
         world::Union{UInt, Nothing},
-        insert_name_if_not_exists::Union{String, Nothing},
-        k::String,
+        k::Union{String, Nothing},
+        force_inactive::Bool,
         @nospecialize(val),
         enzyme_ctx::Union{EnzymeContext, Nothing},
     )::LLVM.Value
     mod = B.insert_block.parent.parent
     globs = mod.globals
-    if Base.haskey(globs, "ejl_" * k)
-        return globs["ejl_" * k]
-    end
 
-    force_inactive = false
-    if insert_name_if_not_exists isa String
+    if k === nothing
         # The value goes in the table of the compilation the module belongs to.
         enzyme_ctx === nothing && throw(AssertionError("Inserting the Julia value $val needs the context of the compilation"))
-        k = insert_julia_value!(enzyme_ctx, insert_name_if_not_exists, val)
-        # Since the legacy behavior was to force inactive for global constants, we retain that here (for now)
-        force_inactive = true
+        k = insert_julia_value!(enzyme_ctx, val)
     end
 
     if Base.haskey(globs, "ejl_" * k)
@@ -157,8 +177,10 @@ function setup_global(
 end
 
 # This mimicks literal_pointer_val / literal_pointer_val_slot
-# `insert_name_if_not_exists` puts `val` in the table of the compilation `enzyme_ctx` under a
-# name, which the code then refers to (see `insert_julia_value!`).
+# If `insert_name_if_not_exists` is not `nothing`, `val` goes in the table of the compilation
+# `enzyme_ctx` under a name, and the code then refers to that name (see `insert_julia_value!`).
+# A well-known value (`JuliaGlobalNameMap`, `JuliaEnzymeNameMap`) always keeps its well-known
+# name, so that it has only one name.
 function unsafe_to_llvm(B::LLVM.IRBuilder, @nospecialize(val); insert_name_if_not_exists::Union{String, Nothing} = nothing, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing)::LLVM.Value
     T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -166,20 +188,27 @@ function unsafe_to_llvm(B::LLVM.IRBuilder, @nospecialize(val); insert_name_if_no
 
     world = enzyme_world_if_active()
 
+    # Since the legacy behavior was to force inactive for global constants, we retain that here (for now)
+    force_inactive = insert_name_if_not_exists !== nothing
+
+    # A name resolves to the address of the value of a binding (see `insert_julia_value!`).
+    # Without a name, the code gets the address of `val` itself.
+    named = force_inactive ? Compiler.unbind(val) : val
+
     for (k, v) in Compiler.JuliaGlobalNameMap
-        if v === val
-            return setup_global(B, T_jlvalue, world, insert_name_if_not_exists, k, val, enzyme_ctx)
+        if v === named
+            return setup_global(B, T_jlvalue, world, k, force_inactive, named, enzyme_ctx)
         end
     end
 
     for (k, v) in Compiler.JuliaEnzymeNameMap
-        if v === val
-            return setup_global(B, T_jlvalue, world, insert_name_if_not_exists, k, val, enzyme_ctx)
+        if v === named
+            return setup_global(B, T_jlvalue, world, k, force_inactive, named, enzyme_ctx)
         end
     end
 
     if insert_name_if_not_exists !== nothing
-        return setup_global(B, T_jlvalue, world, insert_name_if_not_exists, insert_name_if_not_exists, val, enzyme_ctx)
+        return setup_global(B, T_jlvalue, world, nothing, force_inactive, val, enzyme_ctx)
     end
 
     # XXX: This prevents code from being runtime relocatable

@@ -993,9 +993,10 @@ function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr{Cvoid}, FT::LLVM.Fun
         end
     end
 
-    LLVM.link!(mod, pmod)
     # The blob refers to Julia values by name; this compilation resolves them along with its own.
-    merge_julia_value_table!(enzyme_ctx, cached.value_table)
+    # The merge can rename globals of the blob, thus it comes before the link.
+    merge_julia_value_table!(enzyme_ctx, pmod, cached.value_table)
+    LLVM.link!(mod, pmod)
 
     replaceWith = mod.functions[pname]
     push!(replaceWith.function_attributes, EnumAttribute(:alwaysinline))

@@ -32,6 +32,7 @@ import Enzyme:
     to_fullmd,
     fullmd_entries,
     fullmd_entries_to_md,
+    is_reference_typetree,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -1169,17 +1170,65 @@ function julia_value_table(ctx::EnzymeContext, mod::LLVM.Module)::JuliaValueTabl
 end
 
 """
-    merge_julia_value_table!(ctx, table::JuliaValueTable)
+    merge_julia_value_table!(ctx, mod, table::JuliaValueTable)
 
-Take the values of a module compiled earlier, which is being linked into this compilation's,
-up into the tables of `ctx`.
+Take the values of the module `mod`, which was compiled earlier, up into the tables of `ctx`.
+Call this before `mod` is linked into the module of this compilation, because it can rename
+the `ejl_` globals of `mod` (see [`merge_inserted_values!`](@ref)). `table` does not change.
 """
-function merge_julia_value_table!(ctx::EnzymeContext, table::JuliaValueTable)
+function merge_julia_value_table!(ctx::EnzymeContext, mod::LLVM.Module, table::JuliaValueTable)
     for (name, (val, ptr)) in table.slots
         record_julia_value!(ctx, name, val, ptr)
     end
-    Base.merge!(ctx.inserted_values, table.inserted)
+    merge_inserted_values!(ctx, mod, table.inserted)
     return nothing
+end
+
+"""
+    merge_inserted_values!(ctx, mod, inserted)::Dict{String, Any}
+
+Take the values that an earlier compilation inserted into the module `mod` (`inserted`, see
+`insert_julia_value!`) up into the table of `ctx`. Call this before `mod` is linked into the
+module of this compilation.
+
+The keys of `inserted` have a meaning only together with `mod`. This function makes them agree
+with the keys of `ctx`, and renames the `ejl_<key>` globals of `mod` where necessary:
+
+- If `ctx` already has a key for the value, the global gets that key. One object then has one
+  name after the link.
+- If `ctx` has the key for a different value, the global gets a new key. One name then stands
+  for one object after the link.
+
+The function ignores a key that has no global in `mod`: `mod` does not refer to that value.
+`inserted` does not change. The result is the table of `mod` with the keys that `mod` now uses.
+"""
+function merge_inserted_values!(ctx::EnzymeContext, mod::LLVM.Module, inserted::Dict{String, Any})::Dict{String, Any}
+    merged = Dict{String, Any}()
+    renamed = Tuple{LLVM.GlobalVariable, String}[]
+    globs = mod.globals
+    for (key, val) in inserted
+        haskey(globs, "ejl_" * key) || continue
+        final = get(ctx.inserted_names, unbind(val), nothing)
+        if final === nothing
+            final = haskey(ctx.inserted_values, key) ? Enzyme.fresh_inserted_key(ctx, inserted) : key
+        end
+        Enzyme.record_inserted_value!(ctx, final, val)
+        merged[final] = ctx.inserted_values[final]
+        if final != key
+            push!(renamed, (globs["ejl_" * key], final))
+        end
+    end
+    # Remove all the old names first. A new name can be the old name of a different global.
+    for (gv, _) in renamed
+        LLVM.name!(gv, "")
+    end
+    for (gv, final) in renamed
+        name = "ejl_" * final
+        # A global with the new name is not in `inserted`, thus its value is not known.
+        haskey(globs, name) && error("Enzyme internal error: the module has the global $name, which is not in its table of inserted Julia values")
+        LLVM.name!(gv, name)
+    end
+    return merged
 end
 
 """
@@ -1376,10 +1425,11 @@ function rebuild_without!(B::LLVM.IRBuilder, @nospecialize(c::LLVM.Value), g::LL
 end
 
 """
-    relocate_julia_value_globals!(mod, relocs, inserted)
+    relocate_julia_value_globals!(mod, relocs, inserted, namespace)
 
 Hand the Julia values Enzyme refers to in the device module `mod` to GPUCompiler 2.x's
-relocation machinery.
+relocation machinery. `namespace` is the `GPUCompiler.relocation_namespace` of the job that
+compiled `mod`.
 
 Enzyme refers to a Julia value through a global `ejl_<key>` whose address is the value
 (`JuliaGlobalNameMap[key]`, `JuliaEnzymeNameMap[key]`, or `inserted[key]` for the values the
@@ -1387,11 +1437,15 @@ compilation inserted, see `unsafe_to_llvm`). On the host the JIT resolves the we
 the module gets the addresses of the inserted ones when it is linked (`bake_inserted_values!`);
 nothing does in device code. Replace the global
 with what codegen emits for a Julia value: a load of a word-sized slot, here
-`ejl_slot_<key>`, with a relocation record for the value. The job that requested the
+`ejl_slot_<key>_<namespace>`, with a relocation record for the value. The job that requested the
 derivative then lowers it with its own strategy, as it does Julia's own slots: bakes the
 address in, or leaves it for its loader.
+
+A key has a meaning only in its compilation, and the requesting job links the modules of more
+than one compilation. The namespace keeps the slots of two compilations apart, as it does for
+the slots of GPUCompiler.
 """
-function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{String, Any})
+function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{String, Any}, namespace::String)
     T_slot = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]))
     for g in collect(mod.globals)
         name = g.name
@@ -1419,7 +1473,7 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
         end
         isempty(users) && continue
 
-        slot_name = "ejl_slot_" * GPUCompiler.safe_name(key)
+        slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_" * namespace
         slot = if haskey(mod.globals, slot_name)
             mod.globals[slot_name]
         else
@@ -6395,12 +6449,46 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     inserted = meta.value_table.inserted
     if !job.config.toplevel && !isempty(inserted)
         if isassigned(ENZYME_CONTEXT)
-            Base.merge!(ENZYME_CONTEXT[].inserted_values, inserted)
+            # The merge can rename globals of `mod`. Keep the table of `mod` in step.
+            merged = merge_inserted_values!(ENZYME_CONTEXT[], mod, inserted)
+            empty!(inserted)
+            Base.merge!(inserted, merged)
         else
             bake_inserted_values!(mod, inserted)
         end
     end
     return mod, meta
+end
+
+"""
+    loadstore_entries(world, inst, dl, enzyme_ctx)
+
+The `(type, offset)` entries for the bytes read by the load or written by the store
+`inst`, or `nothing` if its LLVM type already says what they are (a float or a
+pointer), if its pointer cannot be traced back to a Julia object of known concrete
+type, or if the Julia layout has no float or pointer there.
+
+Type analysis otherwise takes the type of those bytes from that of the memory behind
+the base pointer, which it only keeps up to `maxtypeoffset`. An integer load or store
+past it (e.g. of the bits of a `Float64` literal, as SROA leaves them) would have no
+type at all.
+"""
+function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreInst}, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+    ops = LLVM.operands(inst)
+    ty = inst isa LLVM.LoadInst ? LLVM.value_type(inst) : LLVM.value_type(ops[1])
+    ptr = inst isa LLVM.LoadInst ? ops[1] : ops[2]
+    if ty isa LLVM.FloatingPointType || ty isa LLVM.PointerType
+        return nothing
+    end
+    size = Int(LLVM.storage_size(dl, ty))
+    entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0)
+    entries === nothing && return nothing
+    for (ct, _) in entries
+        if ct != API.DT_Integer && ct != API.DT_Anything && ct != API.DT_Unknown
+            return entries
+        end
+    end
+    return nothing
 end
 
 """
@@ -6453,10 +6541,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
             (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
         return nothing
     end
+    # `get_offsets` describes these as the reference they are when stored in a field,
+    # not the memory of the object itself.
+    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
+        return nothing
+    end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
-    if offset < size && nbytes !== nothing && size - offset >= nbytes
-        @assert byref == GPUCompiler.BITS_REF || byref == GPUCompiler.MUT_REF
+    # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
+    if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
         return fullmd_entries(world, jTy, offset, nbytes)
     elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
@@ -7060,6 +7153,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             end
         end
 
+        # Give integer loads and stores the type of the Julia memory they access.
+        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
+            found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
+            if found !== nothing
+                inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(found)
+            end
+        end
+
         if isa(inst, LLVM.CallInst)
             if !isa(fn, LLVM.Function)
                 continue
@@ -7434,8 +7535,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     adjointf = mod.functions[adjointf_name]
 
-    # API.EnzymeRemoveTrivialAtomicIncrements(adjointf)
-
     push!(adjointf.function_attributes, EnumAttribute(:alwaysinline))
     if augmented_primalf !== nothing
         augmented_primalf = mod.functions[augmented_primalf_name]
@@ -7502,7 +7601,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         relocs = meta.relocations
         record_symbolic_slots!(mod, relocs, enzyme_ctx)
         # Nothing resolves the names of Julia values in device code: they become relocations.
-        device_module && relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values)
+        device_module && relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, GPUCompiler.relocation_namespace(job))
         relocs
     else
         nothing

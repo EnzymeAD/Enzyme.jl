@@ -95,6 +95,20 @@ end
 
 const TypeTreeEmptyPointers = (BigFloat, Any, Symbol, Union{})
 
+"""
+    get_offsets(T)
+
+Return the description of a value of type `T` for the type analysis of Enzyme.
+The result is a collection of `(type, offset)` pairs. Each pair tells that the data at the
+byte `offset` has the concrete type `type`, an `API.CConcreteType`. Examples are
+`API.DT_Pointer` and `API.DT_Double`.
+
+For a struct, the result has the pairs of each field. A field that Julia does not store
+inline is a pointer.
+
+For some types the result is one pointer at offset 0, and `get_offsets` does not look at
+the fields. Examples are `String` and `DataType`. See [`is_reference_typetree`](@ref).
+"""
 function get_offsets(@nospecialize(T::Type))
     for sT in (Integer, Enum, TypeTreePrimitives...)
         if T <: sT
@@ -114,7 +128,7 @@ function get_offsets(@nospecialize(T::Type))
     @static if VERSION < v"1.11-"
         TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array)
     else
-        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, Array, GenericMemory)
+        TypeTreePtrs = (Core.SimpleVector, Ptr, Core.LLVMPtr, GenericMemory)
     end
     for sT in TypeTreePtrs
         if T <: sT
@@ -133,6 +147,21 @@ function get_offsets(@nospecialize(T::Type))
         offset = fieldoffset(T, f)
         subT = typed_fieldtype(T, f)
 
+        if subT isa Union && allocatedinline(subT)
+            # The bytes of whichever member is live, then a selector byte.
+            fsize = Int(Base.DataTypeFieldDesc(T)[f].size)
+            rmT = remove_nothing_from_union_type(subT)
+            if !(rmT isa Union)
+                for (sT, sO) in get_offsets(rmT)
+                    push!(results, (sT, sO + offset))
+                end
+            elseif fsize > 1
+                push!(results, (API.DT_Unknown, offset))
+            end
+            push!(results, (API.DT_Integer, offset + fsize - 1))
+            continue
+        end
+
         if !allocatedinline(subT) || subT isa UnionAll || subT isa Union || subT == Union{}
             push!(results, (API.DT_Pointer, offset))
             continue
@@ -145,11 +174,34 @@ function get_offsets(@nospecialize(T::Type))
     return results
 end
 
+"""
+    is_reference_typetree(T)
+
+Whether [`get_offsets`](@ref) describes a `T` as a single pointer without looking at
+its fields, i.e. as a reference to the object rather than as its contents.
+"""
+function is_reference_typetree(@nospecialize(T::Type))
+    T <: DataType && return true
+    T <: AbstractString && return true
+    T <: Core.SimpleVector && return true
+    @static if VERSION < v"1.11-"
+        T <: Array && return true
+    else
+        T <: GenericMemory && return true
+    end
+    for sT in TypeTreeEmptyPointers
+        T == sT && return true
+    end
+    return false
+end
+
 function push_offset_md!(mds::Vector{LLVM.Metadata}, sT::API.CConcreteType, rel_off::Int)
     if sT == API.DT_Pointer
         push!(mds, LLVM.MDString("Pointer"))
     elseif sT == API.DT_Integer
         push!(mds, LLVM.MDString("Integer"))
+    elseif sT == API.DT_Unknown
+        push!(mds, LLVM.MDString("Unknown"))
     elseif sT == API.DT_Half
         push!(mds, LLVM.MDString("Float@half"))
     elseif sT == API.DT_Float

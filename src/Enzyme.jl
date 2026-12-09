@@ -144,7 +144,8 @@ the Julia values the module's global slots refer to and their addresses
 (`julia_values` and `julia_slot_addrs`, keyed by the name of the slot; see
 `Compiler.record_julia_values!`), and the Julia values Enzyme refers to by name
 from the code it generates (`inserted_values`, keyed by the name of the `ejl_`
-global without the prefix; see `insert_julia_value!`). On GPUCompiler 2.x the
+global without the prefix; see `insert_julia_value!`). `inserted_names` is the
+inverse of `inserted_values` and compares the values with `===`. On GPUCompiler 2.x the
 values of the slots are read straight from the relocation records of the
 modules the compilation emitted (`relocations`), and `bakes` says whether the
 back-end lets their host addresses into the code.
@@ -167,6 +168,7 @@ mutable struct EnzymeContext
     julia_values::Dict{String, Any}
     julia_slot_addrs::Dict{String, Ptr{Cvoid}}
     inserted_values::Dict{String, Any}
+    inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
     EnzymeContext(world::Integer) = new(
@@ -178,6 +180,7 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         Dict{String, Ptr{Cvoid}}(),
         Dict{String, Any}(),
+        IdDict{Any, String}(),
         Any[],
         true
     )
@@ -231,6 +234,19 @@ include("analyses/type.jl")
 include("typetree.jl")
 include("gradientutils.jl")
 include("utils.jl")
+# Called from the body of a generated function in compiler.jl, which runs in the
+# world of its definition (Julia 1.12+), so this must be defined before it.
+@inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
+    return Tuple{
+        (
+            ntuple(Val(length(Ty.parameters))) do i
+                Base.@_inline_meta
+                eltype(Ty.parameters[i])
+            end
+        )...
+    }
+end
+
 include("compiler.jl")
 include("internal_rules/core.jl")
 include("internal_rules/inactive.jl")
@@ -285,17 +301,6 @@ end
             ntuple(Val(N)) do i
                 Base.@_inline_meta
                 eltype(Core.Typeof(args[i]))
-            end
-        )...
-    }
-end
-
-@inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
-    return Tuple{
-        (
-            ntuple(Val(length(Ty.parameters))) do i
-                Base.@_inline_meta
-                eltype(Ty.parameters[i])
             end
         )...
     }

@@ -433,6 +433,85 @@ function addMachinePasses!(mpm::LLVM.PassManager)
     end
 end
 
+# Since julia#55045 (1.14.0-DEV.165), LateLowerGCFrame roots the memory of a return only if
+# the call argument has the attribute `julia.return_roots`. Before, it used the `sret`
+# attribute of the call.
+const RETURN_ROOTS_ATTRIBUTE = VERSION >= v"1.14.0-DEV.165"
+
+"""
+    return_roots_count(call, callee, i) -> Int
+
+The number of GC roots that argument `i` of `call` holds for the return value of the call,
+or 0 if the argument holds none:
+
+- the count of the attribute `enzymejl_returnRoots`, for a return roots argument.
+- the number of pointers of the `sret` type, if all its elements are GC pointers. Julia
+  uses such an `sret` memory as the return roots.
+"""
+function return_roots_count(call::LLVM.CallBase, @nospecialize(callee::LLVM.Value), i::Int)::Int
+    sretkind = LLVM.kind(TypeAttribute("sret", LLVM.Int8Type()))
+    count = 0
+    for attr in collect(call.argument_attributes[i])
+        if attr isa StringAttribute && attr.kind == "enzymejl_returnRoots"
+            return parse(Int, attr.value)
+        elseif attr isa TypeAttribute && attr.kind == sretkind
+            tracked = CountTrackedPointers(attr.value)
+            if tracked.all && !tracked.derived
+                count = Int(tracked.count)
+            end
+        end
+    end
+    if callee isa LLVM.Function && i <= length(callee.parameters)
+        for attr in collect(callee.parameter_attributes[i])
+            if attr isa StringAttribute && attr.kind == "enzymejl_returnRoots"
+                return parse(Int, attr.value)
+            elseif attr isa TypeAttribute && attr.kind == sretkind
+                tracked = CountTrackedPointers(attr.value)
+                if tracked.all && !tracked.derived
+                    count = Int(tracked.count)
+                end
+            end
+        end
+    end
+    return count
+end
+
+"""
+    mark_return_roots!(f::LLVM.Function) -> Bool
+
+Add the attribute `julia.return_roots` to the call arguments of `f` that hold the GC roots
+of a return value. Enzyme makes calls to augmented functions, derivative functions and
+custom rules. These calls do not have the attribute that Julia codegen gives its calls.
+Without the attribute, LateLowerGCFrame does not root the returned pointers before the
+caller loads them, and a garbage collection in that interval frees the objects.
+
+LateLowerGCFrame stops the process if it does not find the stack slot of such an argument.
+Thus only an argument that is a stack slot gets the attribute.
+"""
+function mark_return_roots!(f::LLVM.Function)
+    changed = false
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallBase) || continue
+        callee = LLVM.called_operand(inst)
+        isa(callee, LLVM.Function) && LLVM.isintrinsic(callee) && continue
+        for (i, arg) in enumerate(collect(LLVM.arguments(inst)))
+            isa(LLVM.value_type(arg), LLVM.PointerType) || continue
+            haskey(inst.argument_attributes[i], "julia.return_roots") && continue
+            n = return_roots_count(inst, callee, i)
+            n == 0 && continue
+            # LateLowerGCFrame roots the first `n` pointers of the stack slot. Thus the
+            # argument must point to the start of the stack slot.
+            base, offset = get_base_and_offset(arg; offsetAllowed = true, inttoptr = false)
+            (isa(base, LLVM.AllocaInst) && offset == 0) || continue
+            push!(inst.argument_attributes[i], StringAttribute("julia.return_roots", string(n)))
+            changed = true
+        end
+    end
+    return changed
+end
+
+MarkReturnRootsPass() = FunctionPass("mark_return_roots", mark_return_roots!)
+
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
         add!(mpm, FunctionPassManager()) do fpm
@@ -446,6 +525,9 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         add!(mpm, VerifierPass())
         add!(mpm, RemoveNIPass())
         add!(mpm, FunctionPassManager()) do fpm
+            if RETURN_ROOTS_ATTRIBUTE
+                add!(fpm, MarkReturnRootsPass())
+            end
             add!(fpm, LateLowerGCPass())
             if VERSION >= v"1.11.0-DEV.208"
                 add!(fpm, FinalLowerGCPass())
@@ -596,6 +678,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, ReinsertGCMarkerPass())
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, RestoreAllocaType())
+        register!(pb, MarkReturnRootsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())

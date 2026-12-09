@@ -1153,6 +1153,14 @@ end
 
 Base.@propagate_inbounds @inline overload_broadcast_getindex(A, I) = @inbounds A[I]
 
+# Return true if each of `argtypes[first:end]` is a subtype of `Array`.
+function all_array_types(argtypes::Vector{Any}, first::Int)::Bool
+    for i in first:length(argtypes)
+        widenconst(argtypes[i]) <: Array || return false
+    end
+    return true
+end
+
 macro simdloop()
     return Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
 end
@@ -1590,6 +1598,23 @@ function enzyme_abstract_call_known(
     end
 
     if interp.broadcast_rewrite
+        @static if isdefined(Base, :_broadcast_preserving_zero_d)
+            # Since Julia 1.14, `+` and `-` of `Array`s call `map`. The iterator of `map` holds
+            # all the arrays. If one array is active and one is constant, Enzyme then
+            # reports an EnzymeRuntimeActivityError. Use the broadcast implementation, as
+            # Julia 1.13 does. Enzyme replaces that broadcast with its own loop.
+            if f === Base._broadcast_preserving_zero_d && length(argtypes) >= 4 &&
+                    all_array_types(argtypes, 3)
+
+                arginfo2 = ArgInfo(
+                    fargs isa Nothing ? nothing :
+                        [:(Base.broadcast_preserving_zero_d), fargs[2:end]...],
+                    [Core.Const(Base.broadcast_preserving_zero_d), argtypes[2:end]...],
+                )
+
+                return invoke_abstract_call_known(interp, Base.broadcast_preserving_zero_d, arginfo2, si, vtypes, sv, max_methods)
+            end
+        end
         if f === Base.copyto! && length(argtypes) == 3
             # Ideally we just override uses of the AbstractArray base class, but
             # I don't know how to override the method in base, without accidentally overridding
