@@ -5831,6 +5831,12 @@ function lower_convention(
                 end
 
                 ptr = alloca!(builder, elty_foralloca, parm.name * ".innerparm")
+                if Base.isconcretetype(arg.typ)
+                    ptr.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(arg.typ))))])
+                    if EmitTypeNames[]
+                        ptr.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(arg.typ))])
+                    end
+                end
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
                     ptr.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
                 end

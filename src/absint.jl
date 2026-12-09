@@ -599,6 +599,348 @@ end
 
 const TypesNotToDisect = Set{Type}([BigFloat])
 
+function swap_icmp_predicate(op::LLVM.API.LLVMIntPredicate)::LLVM.API.LLVMIntPredicate
+    op == LLVM.IntPredicate.ULT && return LLVM.IntPredicate.UGT
+    op == LLVM.IntPredicate.UGT && return LLVM.IntPredicate.ULT
+    op == LLVM.IntPredicate.ULE && return LLVM.IntPredicate.UGE
+    op == LLVM.IntPredicate.UGE && return LLVM.IntPredicate.ULE
+    op == LLVM.IntPredicate.SLT && return LLVM.IntPredicate.SGT
+    op == LLVM.IntPredicate.SGT && return LLVM.IntPredicate.SLT
+    op == LLVM.IntPredicate.SLE && return LLVM.IntPredicate.SGE
+    op == LLVM.IntPredicate.SGE && return LLVM.IntPredicate.SLE
+    return op
+end
+
+function unsigned_upper_bound(op::LLVM.API.LLVMIntPredicate, is_true::Bool, rhs::LLVM.ConstantInt)::Union{Int, Nothing}
+    u = convert(UInt64, rhs)
+    if (op == LLVM.IntPredicate.ULT && is_true) || (op == LLVM.IntPredicate.UGE && !is_true)
+        return (u > 0 && u <= UInt64(typemax(Int))) ? Int(u) : nothing
+    elseif (op == LLVM.IntPredicate.ULE && is_true) || (op == LLVM.IntPredicate.UGT && !is_true)
+        return u < UInt64(typemax(Int)) ? Int(u) + 1 : nothing
+    end
+    return nothing
+end
+
+function unwrap_gep_index_scale(@nospecialize(idx::LLVM.Value))::Tuple{LLVM.Value, Int}
+    scale = 1
+    max_shift = 8 * sizeof(Int) - 2
+    while idx isa LLVM.Instruction
+        opc = idx.opcode
+        (opc == LLVM.Opcode.Shl || opc == LLVM.Opcode.Mul) || break
+        op1, op2 = idx.operands[1], idx.operands[2]
+        factor = 0
+        next_idx = idx
+        if opc == LLVM.Opcode.Shl && op2 isa LLVM.ConstantInt && LLVM.width(op2.value_type) <= 64
+            sh = convert(Int64, op2)
+            if 0 <= sh < max_shift
+                factor = 1 << Int(sh)
+                next_idx = op1
+            end
+        elseif opc == LLVM.Opcode.Mul
+            if op2 isa LLVM.ConstantInt && LLVM.width(op2.value_type) <= 64
+                c = convert(Int64, op2)
+                if 0 < c <= typemax(Int)
+                    factor = Int(c)
+                    next_idx = op1
+                end
+            elseif op1 isa LLVM.ConstantInt && LLVM.width(op1.value_type) <= 64
+                c = convert(Int64, op1)
+                if 0 < c <= typemax(Int)
+                    factor = Int(c)
+                    next_idx = op2
+                end
+            end
+        end
+        factor > 0 || break
+        scale, ovf = Base.mul_with_overflow(scale, factor)
+        ovf && return (idx, 0)
+        idx = next_idx
+    end
+    return (idx, scale)
+end
+
+function field_index_count(
+        @nospecialize(val::LLVM.Value),
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Tuple{Union{Int, Nothing}, Bool}
+    val isa LLVM.CallInst || return (nothing, false)
+    fn = val.called_operand
+    fn isa LLVM.Function || return (nothing, false)
+    (fn.name == "jl_field_index" || fn.name == "ijl_field_index") || return (nothing, false)
+    length(val.operands) >= 3 || return (nothing, false)
+    legal, T = absint(val.operands[1], enzyme_ctx)
+    legal || return (nothing, false)
+    T = unbind(T)
+    (T isa DataType && Base.isconcretetype(T)) || return (nothing, false)
+    err_arg = val.operands[3]
+    throws_on_err = err_arg isa LLVM.ConstantInt &&
+        LLVM.width(err_arg.value_type) <= 64 && convert(Int64, err_arg) != 0
+    return (fieldcount(T), throws_on_err)
+end
+
+"""
+    bounded_gep_index(idx, bb, enzyme_ctx)
+
+Return `n` if `idx` is proven to satisfy `0 <= idx < n` at `bb`, either from a
+`jl_field_index(T, sym, err)` call (throwing on error or guarded against `-1`)
+or from a dominating single-predecessor unsigned bounds check (`icmp ult`/`ule`).
+"""
+function bounded_gep_index(
+        @nospecialize(idx::LLVM.Value),
+        bb::LLVM.BasicBlock,
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Union{Int, Nothing}
+    raw_idx = idx
+    has_sext = false
+    while raw_idx isa LLVM.ZExtInst || raw_idx isa LLVM.SExtInst
+        has_sext |= raw_idx isa LLVM.SExtInst
+        raw_idx = raw_idx.operands[1]
+    end
+
+    fi_count, throws_on_err = field_index_count(raw_idx, enzyme_ctx)
+    if fi_count !== nothing && throws_on_err
+        return fi_count
+    end
+
+    cur = bb
+    for _ in 1:4
+        preds = LLVM.predecessors(cur)
+        length(preds) == 1 || break
+        pred = first(preds)
+        term = pred.terminator
+        if term isa LLVM.BrInst && LLVM.isconditional(term)
+            succs = term.successors
+            if succs[1] != succs[2] && term.condition isa LLVM.ICmpInst
+                is_true = (succs[1] == cur)
+                cmp = term.condition
+                op = cmp.predicate
+                lhs, rhs = cmp.operands[1], cmp.operands[2]
+                if lhs isa LLVM.ConstantInt && !(rhs isa LLVM.ConstantInt)
+                    lhs, rhs = rhs, lhs
+                    op = swap_icmp_predicate(op)
+                end
+                if rhs isa LLVM.ConstantInt && LLVM.width(rhs.value_type) <= 64
+                    if lhs == idx || lhs == raw_idx
+                        bound = unsigned_upper_bound(op, is_true, rhs)
+                        if bound !== nothing
+                            if lhs == idx || !has_sext ||
+                                    UInt64(bound) <= (UInt64(1) << (LLVM.width(rhs.value_type) - 1))
+                                return bound
+                            end
+                        end
+                    end
+                    if fi_count !== nothing && (lhs == raw_idx || (has_sext && lhs == idx))
+                        c = convert(Int64, rhs)
+                        if (op == LLVM.IntPredicate.EQ && !is_true && c == -1) ||
+                                (op == LLVM.IntPredicate.NE && is_true && c == -1) ||
+                                (op == LLVM.IntPredicate.SLT && !is_true && c == 0) ||
+                                (op == LLVM.IntPredicate.SGE && is_true && c == 0) ||
+                                (op == LLVM.IntPredicate.SGT && is_true && c == -1) ||
+                                (op == LLVM.IntPredicate.SLE && !is_true && c == -1)
+                            return fi_count
+                        end
+                    end
+                end
+            end
+        end
+        cur = pred
+    end
+    return nothing
+end
+
+"""
+    step_aggregate_range(typ, off, stride, count, elem_sz)
+
+Given a concrete Julia type `typ` and byte offsets `off + k * stride` for
+`k in 0:(count - 1)` (each spanning `elem_sz` bytes), return `(true, elem_typ, rel)`
+if every candidate offset lands on the same concrete field type `elem_typ` at the
+same relative byte offset `rel`. Non-inline field types `FT` are returned as
+`Tuple{FT}` so callers preserve `MUT_REF` indirection.
+"""
+function step_aggregate_range(
+        @nospecialize(typ::Type),
+        off::Int,
+        stride::Int,
+        count::Int,
+        elem_sz::Int,
+    )::Tuple{Bool, Union{Type, Nothing}, Int}
+    (count >= 1 && stride > 0 && elem_sz > 0 && off >= 0) || return (false, nothing, 0)
+    (Base.isconcretetype(typ) && !in(typ, TypesNotToDisect) && typed_fieldcount(typ) > 0) ||
+        return (false, nothing, 0)
+
+    typ_sz = actual_size(typ)
+    (elem_sz <= typ_sz - off && (count - 1) <= (typ_sz - off - elem_sz) ÷ stride) ||
+        return (false, nothing, 0)
+
+    span = (count - 1) * stride + elem_sz
+
+    while true
+        fc = typed_fieldcount(typ)
+        fc == 0 && break
+        descended = false
+        for i in 1:fc
+            fo = typed_fieldoffset(typ, i)
+            fo > off && break
+            next_fo = i == fc ? actual_size(typ) : typed_fieldoffset(typ, i + 1)
+            fo == next_fo && continue
+            ft = typed_fieldtype(typ, i)
+            if Base.isconcretetype(ft) && Base.allocatedinline(ft) &&
+                    !in(ft, TypesNotToDisect) && off + span <= fo + actual_size(ft)
+                typ = ft
+                off -= fo
+                descended = true
+                break
+            end
+        end
+        descended || break
+    end
+
+    if count == 1
+        return (true, typ, off)
+    end
+
+    fc = typed_fieldcount(typ)
+    fc == 0 && return (false, nothing, 0)
+
+    fi = 1
+    elem_typ = nothing
+    elem_rel = -1
+    for k in 0:(count - 1)
+        cur_off = off + k * stride
+        while fi < fc && typed_fieldoffset(typ, fi + 1) <= cur_off
+            fi += 1
+        end
+        fo = typed_fieldoffset(typ, fi)
+        ft = typed_fieldtype(typ, fi)
+        rel = cur_off - fo
+        (rel >= 0 && Base.isconcretetype(ft)) || return (false, nothing, 0)
+        cand_typ = if !Base.allocatedinline(ft)
+            (rel == 0 && elem_sz <= sizeof(Int)) || return (false, nothing, 0)
+            Tuple{ft}
+        else
+            (rel + elem_sz <= actual_size(ft)) || return (false, nothing, 0)
+            ft
+        end
+        if elem_typ === nothing
+            elem_typ = cand_typ
+            elem_rel = rel
+        elseif elem_typ != cand_typ || elem_rel != rel
+            return (false, nothing, 0)
+        end
+    end
+    return (true, elem_typ::Type, elem_rel)
+end
+
+"""
+    abs_typeof_aggregate_gep(arg, enzyme_ctx, seenphis)
+
+For a GEP `arg` with non-constant index(es) into a concrete Julia aggregate
+(such as `emit_getfield_unknownidx` for `getfield` with a non-constant symbol
+or integer index), bound each variable index and return
+`(true, elem_typ, BITS_REF, inner)` if every reachable offset resolves to the
+same concrete element type `elem_typ` at relative offset `inner`.
+
+Bounds come from `jl_field_index` or a dominating unsigned range check, or
+(for `inbounds` multi-index GEPs) the static length of an LLVM array/vector.
+"""
+function abs_typeof_aggregate_gep(
+        arg::LLVM.GetElementPtrInst,
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+        seenphis,
+    )::Union{Tuple{Bool, Type, GPUCompiler.ArgumentCC, Int}, Tuple{Bool, Nothing, Nothing, Int}}
+    indices = arg.operands[2:end]
+    isempty(indices) && return (false, nothing, nothing, 0)
+    all(Base.Fix2(isa, LLVM.ConstantInt), indices) && return (false, nothing, nothing, 0)
+    inbounds = LLVM.API.LLVMIsInBounds(arg) != 0
+
+    base, off = get_base_and_offset(arg.operands[1])
+    legal, typ, byref = abs_typeof(base, enzyme_ctx, false, seenphis)
+    if legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)
+        etyp = eltype(typ)
+        if Base.isconcretetype(etyp) && Base.allocatedinline(etyp) && actual_size(etyp) > 0
+            typ = etyp
+            byref = GPUCompiler.MUT_REF
+            off = Base.mod(off, actual_size(etyp))
+        end
+    end
+    (legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) && Base.isconcretetype(typ)) ||
+        return (false, nothing, nothing, 0)
+
+    dl = arg.parent.parent.parent.datalayout
+    cur = arg.source_element_type
+    raw_elem_sz = LLVM.abi_size(dl, cur)
+    raw_elem_sz <= typemax(Int) || return (false, nothing, nothing, 0)
+    elem_sz = Int(raw_elem_sz)
+    idx1 = indices[1]
+    if isa(idx1, LLVM.ConstantInt)
+        LLVM.width(idx1.value_type) <= 64 || return (false, nothing, nothing, 0)
+        c = convert(Int64, idx1)
+        (typemin(Int) <= c <= typemax(Int)) || return (false, nothing, nothing, 0)
+        delta, ovf1 = Base.mul_with_overflow(Int(c), elem_sz)
+        off, ovf2 = Base.add_with_overflow(off, delta)
+        (ovf1 || ovf2) && return (false, nothing, nothing, 0)
+    else
+        (elem_sz > 0 && idx1.value_type isa LLVM.IntegerType) || return (false, nothing, nothing, 0)
+        raw_idx, scale = unwrap_gep_index_scale(idx1)
+        scale > 0 || return (false, nothing, nothing, 0)
+        stride, ovf = Base.mul_with_overflow(elem_sz, scale)
+        ovf && return (false, nothing, nothing, 0)
+        n = bounded_gep_index(raw_idx, arg.parent, enzyme_ctx)
+        n === nothing && return (false, nothing, nothing, 0)
+        if scale > 1
+            idx_w = LLVM.width(idx1.value_type)
+            (idx_w <= 128 && UInt128(n - 1) * UInt128(scale) < (UInt128(1) << idx_w)) ||
+                return (false, nothing, nothing, 0)
+        end
+        step_elem_sz = (length(indices) == 1 && elem_sz == 1) ? stride : elem_sz
+        ok, typ, off = step_aggregate_range(typ, off, stride, n, step_elem_sz)
+        ok || return (false, nothing, nothing, 0)
+    end
+
+    for i in 2:length(indices)
+        idx = indices[i]
+        if isa(cur, LLVM.StructType)
+            (isa(idx, LLVM.ConstantInt) && LLVM.width(idx.value_type) <= 64) ||
+                return (false, nothing, nothing, 0)
+            eidx = convert(Int64, idx)
+            (0 <= eidx < length(cur.elements)) || return (false, nothing, nothing, 0)
+            raw_field_off = LLVM.offsetof(dl, cur, Int(eidx) + 1)
+            raw_field_off <= typemax(Int) || return (false, nothing, nothing, 0)
+            off, ovf = Base.add_with_overflow(off, Int(raw_field_off))
+            ovf && return (false, nothing, nothing, 0)
+            cur = cur.elements[Int(eidx) + 1]
+        elseif isa(cur, LLVM.ArrayType) ||
+                (isa(cur, LLVM.VectorType) && LLVM.API.LLVMGetTypeKind(cur) == LLVM.API.LLVMVectorTypeKind)
+            elem = cur.element_type
+            raw_stride = LLVM.abi_size(dl, elem)
+            raw_stride <= typemax(Int) || return (false, nothing, nothing, 0)
+            stride = Int(raw_stride)
+            if isa(idx, LLVM.ConstantInt)
+                LLVM.width(idx.value_type) <= 64 || return (false, nothing, nothing, 0)
+                c = convert(Int64, idx)
+                (typemin(Int) <= c <= typemax(Int)) || return (false, nothing, nothing, 0)
+                delta, ovf1 = Base.mul_with_overflow(Int(c), stride)
+                off, ovf2 = Base.add_with_overflow(off, delta)
+                (ovf1 || ovf2) && return (false, nothing, nothing, 0)
+            else
+                n = bounded_gep_index(idx, arg.parent, enzyme_ctx)
+                if n === nothing
+                    (inbounds && 0 <= cur.length <= typemax(Int)) ||
+                        return (false, nothing, nothing, 0)
+                    n = Int(cur.length)
+                end
+                ok, typ, off = step_aggregate_range(typ, off, stride, n, stride)
+                ok || return (false, nothing, nothing, 0)
+            end
+            cur = elem
+        else
+            return (false, nothing, nothing, 0)
+        end
+    end
+
+    return (true, typ, GPUCompiler.BITS_REF, off)
+end
+
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
         partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
@@ -867,6 +1209,14 @@ function abs_typeof(
             # e.g. `gep {ptr, i64}, %arrayptr, i64 %i, i32 1`: a field of an
             # array element, at an offset `inner` into the element.
             legal, typ, byref, inner = abs_typeof_variable_gep(larg, enzyme_ctx, false, seenphis)
+            if legal
+                offset += inner
+            end
+        end
+        if !legal && isa(larg, LLVM.GetElementPtrInst)
+            # e.g. `getfield` with a non-constant symbol/index into a homogeneous
+            # tuple/NamedTuple embedded in a heterogeneous struct.
+            legal, typ, byref, inner = abs_typeof_aggregate_gep(larg, enzyme_ctx, seenphis)
             if legal
                 offset += inner
             end
