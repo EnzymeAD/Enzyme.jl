@@ -1601,21 +1601,62 @@ function handleCustom(state::HandlerState, custom, k_name::String, llvmfn::LLVM.
     return nothing
 end
 
-function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, mode::API.CDerivativeMode, world::UInt, method_table, custom::Dict{String, LLVM.Linkage.T}, mod::LLVM.Module, mi::Core.MethodInstance, k_name::String, @nospecialize(rettype::Type), enzyme_ctx::EnzymeContext)::Nothing
-    has_custom_rule = false
+# Whether Enzyme differentiates calls of `mi` with a custom rule in `mode`.
+function has_custom_rule(mi::Core.MethodInstance, mode::API.CDerivativeMode, world::UInt, method_table)::Bool
+    specTypes = Interpreter.simplify_kw(mi.specTypes)
+    if mode == API.DEM_ForwardMode
+        return cached_has_frule(specTypes, world, method_table)
+    else
+        return cached_has_rrule(specTypes, world, method_table)
+    end
+end
 
+# Whether `fn` is called, possibly indirectly, from code that Enzyme differentiates, i.e., not
+# only from functions that Enzyme replaces with custom rules.
+function called_outside_custom_rules(
+        fn::LLVM.Function, mode::API.CDerivativeMode, world::UInt, method_table,
+        seen::Set{LLVM.Function} = Set{LLVM.Function}()
+    )::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    if isempty(fn.uses)
+        return true
+    else
+        for u in fn.uses
+            used_outside_custom_rules(u.user, mode, world, method_table, seen) && return true
+        end
+        return false
+    end
+end
+
+# Whether `user`, which uses a function, is in code that Enzyme differentiates. Constant
+# expressions are looked through, such as the bitcasts of called functions with typed pointers
+# (Julia < 1.12).
+function used_outside_custom_rules(
+        user::LLVM.Value, mode::API.CDerivativeMode, world::UInt, method_table,
+        seen::Set{LLVM.Function}
+    )::Bool
+    if user isa LLVM.ConstantExpr
+        for u in user.uses
+            used_outside_custom_rules(u.user, mode, world, method_table, seen) && return true
+        end
+        return false
+    end
+    user isa LLVM.Instruction || return true
+    caller = user.parent.parent
+    mi, _ = enzyme_custom_extract_mi(caller, false)
+    if mi !== nothing && has_custom_rule(mi, mode, world, method_table)
+        return false
+    end
+    return called_outside_custom_rules(caller, mode, world, method_table, seen)
+end
+
+function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, mode::API.CDerivativeMode, world::UInt, method_table, custom::Dict{String, LLVM.Linkage.T}, mod::LLVM.Module, mi::Core.MethodInstance, k_name::String, @nospecialize(rettype::Type), enzyme_ctx::EnzymeContext)::Nothing
     specTypes = Interpreter.simplify_kw(mi.specTypes)
 
-    if mode == API.DEM_ForwardMode
-        has_custom_rule = cached_has_frule(specTypes, world, method_table)
-        if has_custom_rule
-            @safe_debug "Found frule for" mi.specTypes
-        end
-    else
-        has_custom_rule = cached_has_rrule(specTypes, world, method_table)
-        if has_custom_rule
-            @safe_debug "Found rrule for" mi.specTypes
-        end
+    custom_rule = has_custom_rule(mi, mode, world, method_table)
+    if custom_rule
+        @safe_debug "Found $(mode == API.DEM_ForwardMode ? "frule" : "rrule") for" mi.specTypes
     end
 
     if !haskey(mod.functions, k_name)
@@ -1657,7 +1698,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
     jlmod = meth.module
 
     julia_activity_rule(llvmfn, method_table)
-    if has_custom_rule
+    if custom_rule
         handleCustom(
             state,
             custom,
@@ -6716,7 +6757,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # natively called rules need bodies too.
     materialize_native_invokes!(mode, mod)
 
-    disableFallback = String[]
+    nativeBlas = String[]
 
     ForwardModeDerivatives =
         ("nrm2", "dot", "gemm", "gemv", "axpy", "copy", "scal", "symv", "symm", "syrk", "potrf")
@@ -6738,24 +6779,49 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     )
     ForwardModeTypes = ("s", "d", "c", "z")
     ReverseModeTypes = ("s", "d")
-    # Tablegen BLAS does not support forward mode yet
-    if !(mode == API.DEM_ForwardMode && params.runtimeActivity)
-        for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-            for func in (
-                    mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                        ReverseModeDerivatives
-                )
-                for prefix in ("", "cblas_")
-                    for ending in ("", "_", "64_", "_64_")
-                        push!(disableFallback, prefix * ty * func * ending)
-                    end
+    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
+        for func in (
+                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
+                    ReverseModeDerivatives
+            )
+            for prefix in ("", "cblas_")
+                for ending in ("", "_", "64_", "_64_")
+                    push!(nativeBlas, prefix * ty * func * ending)
                 end
             end
         end
     end
+    # Tablegen BLAS does not support forward mode yet
+    disableFallback = mode == API.DEM_ForwardMode && params.runtimeActivity ? String[] : nativeBlas
     found = String[]
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
+        world = job.world
+        method_table = Core.Compiler.method_table(interp)
+        # Replaced functions that are not only called from functions with custom rules
+        warn_fallback = String[]
+        for f in mod.functions
+            math = nothing
+            for attr in collect(f.function_attributes)
+                if attr isa LLVM.StringAttribute && attr.kind == "enzyme_math"
+                    math = attr.value
+                    break
+                end
+            end
+            fname = math === nothing ? f.name : math
+            fname in found || continue
+            if !(fname in warn_fallback) &&
+                    called_outside_custom_rules(f, mode, world, method_table)
+                push!(warn_fallback, fname)
+            end
+            # Inline replaced `ejlstr$` wrappers, whose `enzyme_math` would select Enzyme's BLAS
+            # rule also for functions without one in this mode
+            if math !== nothing && !isempty(f.blocks) && !(fname in nativeBlas)
+                delete!(f.function_attributes, "enzyme_math")
+                push!(f.function_attributes, EnumAttribute(:alwaysinline))
+                f.linkage = LLVM.Linkage.Internal
+            end
+        end
         run!(InstCombinePass(), mod)
         toremove = String[]
         for f in mod.functions
@@ -6803,7 +6869,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 delete!(f.function_attributes, :returns_twice)
             end
         end
-        GPUCompiler.@safe_warn "Using fallback BLAS replacements for ($found), performance may be degraded"
+        if !isempty(warn_fallback)
+            GPUCompiler.@safe_warn "Using fallback BLAS replacements for ($warn_fallback), performance may be degraded"
+        end
         run!(GlobalOptPass(), mod)
     end
 
