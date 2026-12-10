@@ -180,7 +180,9 @@ end
 
     # A `Union` stored inline is the bytes of the live member, then a selector byte.
     # Members that disagree leave the bytes unknown; `Nothing` has none.
-    @test Enzyme.get_offsets(InlineUnionTT) == [(Enzyme.API.DT_Double, 0), (Enzyme.API.DT_Unknown, 8), (Enzyme.API.DT_Integer, 16), (Enzyme.API.DT_Double, 24)]
+    # The alignment of `Float64` is 4 on 32-bit x86. Thus the offset of the last field
+    # depends on the platform.
+    @test Enzyme.get_offsets(InlineUnionTT) == [(Enzyme.API.DT_Double, 0), (Enzyme.API.DT_Unknown, 8), (Enzyme.API.DT_Integer, 16), (Enzyme.API.DT_Double, Int(fieldoffset(InlineUnionTT, 3)))]
     @test Enzyme.get_offsets(InlineNothingFloatTT) == [(Enzyme.API.DT_Double, 0), (Enzyme.API.DT_Float, 8), (Enzyme.API.DT_Integer, 12), (Enzyme.API.DT_Double, 16)]
     @test Enzyme.get_offsets(InlineNothingPtrTT) == [(Enzyme.API.DT_Pointer, 0), (Enzyme.API.DT_Integer, sizeof(Int)), (Enzyme.API.DT_Integer, 2 * sizeof(Int))]
     @test Enzyme.get_offsets(InlineGhostUnionTT) == [(Enzyme.API.DT_Float, 0), (Enzyme.API.DT_Integer, 4), (Enzyme.API.DT_Double, 8)]
@@ -216,9 +218,12 @@ end
 
 @testset "enzyme_truetype of the memory of an object" begin
     LLVM.Context() do ctx
-        @test object_truetype(Base.RefValue{Float64}) == "!{!\"Float@double\", i64 0}"
+        # The offsets in the metadata have the type of `Int`.
+        I = "i$(Sys.WORD_SIZE)"
+        last = Int(fieldoffset(InlineUnionTT, 3))
+        @test object_truetype(Base.RefValue{Float64}) == "!{!\"Float@double\", $I 0}"
         @test object_truetype(Base.RefValue{InlineUnionTT}) ==
-            "!{!\"Float@double\", i64 0, !\"Unknown\", i64 8, !\"Integer\", i64 16, !\"Float@double\", i64 24}"
+            "!{!\"Float@double\", $I 0, !\"Unknown\", $I 8, !\"Integer\", $I 16, !\"Float@double\", $I $last}"
         # `get_offsets` describes these as a reference, which says nothing of their
         # own memory (the length of a `Memory` is not a pointer)
         @test object_truetype(DataType) === nothing
@@ -228,7 +233,7 @@ end
             @test object_truetype(Memory{Float64}) === nothing
             # an `Array` is a struct: a `MemoryRef` (two pointers) and its size
             @test object_truetype(Vector{Float64}) ==
-                "!{!\"Pointer\", i64 0, !\"Pointer\", i64 8, !\"Integer\", i64 16}"
+                "!{!\"Pointer\", $I 0, !\"Pointer\", $I $(sizeof(Int)), !\"Integer\", $I $(2 * sizeof(Int))}"
         end
     end
 end
@@ -318,6 +323,9 @@ function byvalue_ptr_truetype(@nospecialize(T::Type), n::Int)
     world = Base.get_world_counter()
     enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
     mod = LLVM.Module("truetype")
+    # Without a data layout, a pointer has 8 bytes also on a 32-bit platform. The stack
+    # slot then does not agree with the size of `PtrFieldTT`.
+    LLVM.datalayout!(mod, "e-p:$(Sys.WORD_SIZE):$(Sys.WORD_SIZE)")
     fn = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
     i8ptr = LLVM.PointerType(LLVM.Int8Type())
     ptr = LLVM.IRBuilder() do B
@@ -339,10 +347,12 @@ end
 @testset "enzyme_truetype of a copy through a by-value Ptr" begin
     LLVM.Context() do ctx
         # the memory behind a `Ptr{Any}` holds references
-        @test byvalue_ptr_truetype(Any, 8) == "!{!\"Pointer\", i64 0}"
-        @test byvalue_ptr_truetype(Any, 16) == "!{!\"Pointer\", i64 0}"
+        I = "i$(Sys.WORD_SIZE)"
+        P = sizeof(Int)
+        @test byvalue_ptr_truetype(Any, P) == "!{!\"Pointer\", $I 0}"
+        @test byvalue_ptr_truetype(Any, 2P) == "!{!\"Pointer\", $I 0}"
         # nothing is known of the memory behind a pointer to an abstract type
         @test byvalue_ptr_truetype(Integer, 8) === nothing
-        @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", i64 0}"
+        @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", $I 0}"
     end
 end
