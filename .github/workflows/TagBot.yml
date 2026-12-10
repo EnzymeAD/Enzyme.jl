@@ -27,13 +27,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        subdir:
-          - ''
-          - lib/EnzymeCore
-          - lib/EnzymeTestUtils
+        include:
+          - subdir: ''
+            changelog: CHANGELOG.md
+          - subdir: lib/EnzymeCore
+            changelog: lib/EnzymeCore/CHANGELOG.md
+          - subdir: lib/EnzymeTestUtils
+            changelog: lib/EnzymeTestUtils/CHANGELOG.md
     steps:
       - uses: JuliaRegistries/TagBot@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           ssh: ${{ secrets.DOCUMENTER_KEY }}
           subdir: ${{ matrix.subdir }}
+          # TagBot lists the pull requests of the full repository, not of one package.
+          # Thus the release shows the release notes of the registration and a link to
+          # the changelog of the package, and no list of pull requests.
+          changelog: |
+            ## {{ package }} {{ version }}
+            {% if yanked %}
+
+            :warning: **This release has been yanked from the registry.**
+            {% endif -%}
+            {% if previous_release %}
+
+            [Diff since {{ previous_release }}]({{ compare_url }})
+            {% endif %}
+
+            {% if custom %}
+            {{ custom }}
+            {% endif %}
+
+            See the [changelog](https://github.com/EnzymeAD/Enzyme.jl/blob/{{ version }}/${{ matrix.changelog }}) for all changes of this package.

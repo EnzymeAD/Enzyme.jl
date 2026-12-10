@@ -417,3 +417,47 @@ f_deleteat_3708(v) = (deleteat!(v, 4:5); msum_3708(v))
         @test res ≈ vcat(1.0:3.0, [0.0, 0.0], 4.0:73.0)
     end
 end
+
+struct InlineUnionElem
+    x::Float64
+    u::Union{Nothing, Float64}
+    y::Float64
+end
+
+inline_union_val(u::Float64) = u
+inline_union_val(::Nothing) = 0.0
+
+function inline_union_copy_loss(w, v)
+    # of constant length, which is what gets an `enzyme_truetype`
+    GC.@preserve w v unsafe_copyto!(pointer(w), pointer(v), 3)
+    s = 0.0
+    for e in w
+        s += e.x * e.y + inline_union_val(e.u)^2
+    end
+    return s
+end
+
+@testset "memmove of structs with an inline Union field" begin
+    v = [InlineUnionElem(k, 3.0, 2.0) for k in 1:3]
+    dv = [InlineUnionElem(0.0, 0.0, 0.0) for _ in 1:3]
+    w = [InlineUnionElem(0.0, 0.0, 0.0) for _ in 1:3]
+    dw = [InlineUnionElem(0.0, 0.0, 0.0) for _ in 1:3]
+    autodiff(Reverse, inline_union_copy_loss, Active, Duplicated(w, dw), Duplicated(v, dv))
+    @test [e.x for e in dv] ≈ [2.0, 2.0, 2.0]
+    @test dv[1].u == 6.0
+    @test dv[2].u == 6.0
+    @test dv[3].u == 6.0
+    @test [e.y for e in dv] ≈ [1.0, 2.0, 3.0]
+end
+
+function union_array_prod(x)
+    v = Vector{Union{Nothing, Float64}}(undef, 3)
+    v[1] = x
+    v[2] = nothing
+    v[3] = 2x
+    return (v[1]::Float64) * (v[3]::Float64)
+end
+
+@testset "Shadow of an isbits-Union array" begin
+    @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
+end

@@ -27,6 +27,13 @@ if filter_tests!(testsuite, args)
     if Sys.iswindows()
         delete!(testsuite, "ext/specialfunctions")
     end
+
+    # On a 32-bit platform, each kernel of JLArrays fails in GPUCompiler with "Invalid
+    # return type for runtime function 'unbox_int64'". The failure occurs without Enzyme.
+    # Skipped until https://github.com/JuliaGPU/GPUCompiler.jl/issues/1085 is fixed.
+    if Sys.WORD_SIZE == 32
+        delete!(testsuite, "ext/jlarrays")
+    end
 end
 
 function test_worker(name)

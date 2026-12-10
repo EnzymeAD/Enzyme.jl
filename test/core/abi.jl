@@ -5,7 +5,7 @@ retty() = Float64
 
 @testset "Const Return" begin
     res = Enzyme.autodiff(ForwardWithPrimal, retty, Const)
-    @test res === NamedTuple{(Symbol("1"),), Tuple{Type{Float64}}}((Float64,))
+    @test res === NamedTuple{(Symbol("1"),), Tuple{Core.Typeof(Float64)}}((Float64,))
     res = Enzyme.autodiff(Forward, retty, Const)
     @test res === ()
 end
@@ -697,7 +697,7 @@ import LLVM
         )
         TT = Enzyme.Compiler.tape_type(ty)
         DL = LLVM.DataLayout(LLVM.JITTargetMachine())
-        @test sizeof(TT) == LLVM.sizeof(DL, ty)
+        @test sizeof(TT) == LLVM.storage_size(DL, ty)
     end
 end
 
