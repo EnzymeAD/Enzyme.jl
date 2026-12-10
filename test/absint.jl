@@ -995,3 +995,115 @@ absint_reshape_loss(x) = (r = absint_prep_reshape(x); sum(abs2, r[1]) + sum(r[2]
     x = [1.0 2.0; 3.0 4.0]
     @test Enzyme.gradient(Reverse, absint_reshape_loss, x)[1] ≈ 2x
 end
+
+function absint_kwargs_inner(; kwargs...)
+    columns = Any[]
+    for (kw, val) in kwargs
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+absint_kwargs(x) = absint_kwargs_inner(; x = x[1], y = x[2])
+
+function absint_kwargs_1_inner(; kwargs...)
+    columns = Any[]
+    for (kw, val) in kwargs
+        push!(columns, val)
+    end
+    return (columns[1]::Float64)^2
+end
+absint_kwargs_1(x) = absint_kwargs_1_inner(; x = x[1])
+
+struct AbsintHetPairs{N, Names}
+    data::NamedTuple{Names, NTuple{N, Float64}}
+    syms::NTuple{N, Symbol}
+    n::Int
+end
+Base.iterate(p::AbsintHetPairs, i::Int = 1) =
+    i > p.n ? nothing : ((p.syms[i] => getfield(p.data, p.syms[i])), i + 1)
+@noinline function absint_het_pairs_inner(p::AbsintHetPairs)
+    columns = Any[]
+    for (kw, val) in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[end]::Float64)
+end
+function absint_het_pairs_outer(x, n)
+    syms = (:x, :y, :z, :w)
+    nt = NamedTuple{syms}((x[1], x[2], x[3], x[4]))
+    return absint_het_pairs_inner(AbsintHetPairs(nt, syms, n))
+end
+function absint_het_pairs20_outer(x)
+    syms = ntuple(i -> Symbol(:x, i), Val(20))
+    nt = NamedTuple{syms}(ntuple(i -> x[i], Val(20)))
+    return absint_het_pairs_inner(AbsintHetPairs(nt, syms, 20))
+end
+
+struct AbsintHetVecIdx
+    data::NTuple{4, Float64}
+    idxs::Vector{Int}
+end
+Base.iterate(p::AbsintHetVecIdx, i::Int = 1) =
+    i > length(p.idxs) ? nothing : (getfield(p.data, p.idxs[i]), i + 1)
+@noinline function absint_het_vec_inner(p::AbsintHetVecIdx)
+    columns = Any[]
+    for val in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+absint_het_vec_outer(x, idxs) = absint_het_vec_inner(AbsintHetVecIdx((x[1], x[2], x[3], x[4]), idxs))
+
+struct AbsintHetComplexField2
+    syms::NTuple{3, Symbol}
+    data::@NamedTuple{x::ComplexF64, y::ComplexF64, z::ComplexF64}
+end
+Base.iterate(p::AbsintHetComplexField2, i::Int = 1) =
+    i > 3 ? nothing : (getfield(p.data, p.syms[i]).im, i + 1)
+@noinline function absint_het_complex_inner(p::AbsintHetComplexField2)
+    columns = Any[]
+    for val in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+function absint_het_complex_outer(x)
+    nt = (x = Complex(x[1], x[2]), y = Complex(x[3], x[4]), z = Complex(x[5], x[6]))
+    return absint_het_complex_inner(AbsintHetComplexField2((:x, :y, :z), nt))
+end
+
+@testset "Absint gep of non-constant index" begin
+    # iterating a Base.Pairs does a getfield of the keyword NamedTuple with a
+    # non-constant symbol, which julia lowers to a gep with a non-constant index
+    # into the (heterogeneous on <= 1.11) Pairs struct. x/ref DataFrames' DataFrame(; kwargs...)
+    @test Enzyme.gradient(Reverse, absint_kwargs, [0.5, 2.0])[1] ≈ [2.0, 0.5]
+    @test Enzyme.gradient(Reverse, absint_kwargs_1, [3.0])[1] ≈ [6.0]
+
+    # Heterogeneous struct with dynamic symbol / integer getfield (exercises both
+    # typed-pointer multi-index GEPs on <= 1.11 and opaque-pointer bounded GEPs on >= 1.12).
+    @test Enzyme.gradient(Reverse, absint_het_pairs_outer, [0.5, 2.0, 3.0, 4.0], Const(4))[1] ≈ [4.0, 0.0, 0.0, 0.5]
+    @test Enzyme.gradient(Reverse, absint_het_vec_outer, [0.5, 2.0, 3.0, 4.0], Const([1, 2, 3, 4]))[1] ≈ [2.0, 0.5, 0.0, 0.0]
+    @test Enzyme.gradient(Reverse, absint_het_complex_outer, [1.0, 0.5, 3.0, 2.0, 5.0, 6.0])[1] ≈ [0.0, 2.0, 0.0, 0.5, 0.0, 0.0]
+
+    # More than 16 fields in a homogeneous NamedTuple
+    x20 = collect(1.0:20.0)
+    expected20 = zeros(20)
+    expected20[1] = 20.0
+    expected20[20] = 1.0
+    @test Enzyme.gradient(Reverse, absint_het_pairs20_outer, x20)[1] ≈ expected20
+
+    # Unit checks for step_aggregate_range (including negative / soundness cases)
+    step_range = Enzyme.Compiler.step_aggregate_range
+    HetT = AbsintHetPairs{4, (:x, :y, :z, :w)}
+    ptr_sz = sizeof(Ptr{Cvoid})
+    @test step_range(HetT, 0, 8, 4, 8) == (true, Float64, 0)
+    @test step_range(HetT, Int(fieldoffset(HetT, 2)), ptr_sz, 4, ptr_sz) == (true, Tuple{Symbol}, 0)
+    @test step_range(AbsintHetComplexField2, Int(fieldoffset(AbsintHetComplexField2, 2)), 16, 3, 16) == (true, ComplexF64, 0)
+    @test step_range(@NamedTuple{x::Float64}, 0, 8, 1, 8) == (true, Float64, 0)
+    # Mixed field types, out-of-bounds, sub-element byte stepping, fieldless/disallowed types must bail
+    @test step_range(Tuple{Float64, Int64}, 0, 8, 2, 8)[1] == false
+    @test step_range(HetT, 0, 8, 5, 8)[1] == false
+    @test step_range(Tuple{Float64, Float64}, 0, 1, 2, 1)[1] == false
+    @test step_range(String, 0, 1, 1, 1)[1] == false
+    @test step_range(BigFloat, 0, 8, 1, 8)[1] == false
+end
