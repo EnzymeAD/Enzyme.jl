@@ -6559,6 +6559,121 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
 end
 
 """
+    call_return_jltype(v)
+
+The Julia return type of `v`, if `v` is a call to a Julia function that returns a boxed
+value of a concrete type. Return `nothing` if the type is not known.
+"""
+function call_return_jltype(@nospecialize(v::LLVM.Value))
+    v isa LLVM.CallInst || return nothing
+    fn = LLVM.called_operand(v)
+    fn isa LLVM.Function || return nothing
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    LLVM.value_type(v) == T_prjlvalue || return nothing
+    for fattr in collect(fn.function_attributes)
+        fattr isa LLVM.StringAttribute || continue
+        fattr.kind == "enzymejl_rt" || continue
+        RT = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value)))
+        return (RT isa DataType && Base.isconcretetype(RT)) ? RT : nothing
+    end
+    return nothing
+end
+
+"""
+    array_memory_type(mem, enzyme_ctx)
+
+The type of the `GenericMemory` `mem`, if `mem` is the load of the memory field of an
+`Array` of known type. Return `nothing` if the type is not known.
+"""
+function array_memory_type(@nospecialize(mem::LLVM.Value), enzyme_ctx::EnzymeContext)
+    @static if VERSION < v"1.11-"
+        return nothing
+    else
+        mem isa LLVM.LoadInst || return nothing
+        base, off = get_base_and_offset(mem.operands[1])
+        legal, AT, _ = abs_typeof(base, enzyme_ctx)
+        if !legal
+            AT = call_return_jltype(base)
+        end
+        (AT isa DataType && AT <: Array && Base.isconcretetype(AT)) || return nothing
+        RefT = fieldtype(AT, :ref)
+        off == fieldoffset(AT, 1) + fieldoffset(RefT, 2) || return nothing
+        return fieldtype(RefT, :mem)
+    end
+end
+
+"""
+    memory_element_entries(world, ptr, nbytes, enzyme_ctx)
+
+The truetype entries for the `nbytes` bytes at `ptr`, if `ptr` points into the data of a
+`GenericMemory` whose elements are stored inline. Return `nothing` if `ptr` is not such a
+pointer, or if the element type is not known.
+
+A GEP with a dynamic index into the data selects an element. Thus only the constant part
+of the offset, modulo the element size, gives the position in the element.
+"""
+function memory_element_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes::Int, enzyme_ctx::EnzymeContext)
+    @static if VERSION < v"1.11-"
+        return nothing
+    else
+        offset = 0
+        cur = ptr
+        while true
+            base, off = get_base_and_offset(cur)
+            offset += off
+            if base isa LLVM.GetElementPtrInst
+                cur = base.operands[1]
+                continue
+            end
+            cur = base
+            break
+        end
+        cur isa LLVM.CallInst || return nothing
+        fn = LLVM.called_operand(cur)
+        (fn isa LLVM.Function && LLVM.name(fn) == "julia.gc_loaded") || return nothing
+        legal, MT, _ = abs_typeof(cur.operands[1], enzyme_ctx)
+        if !legal
+            MT = array_memory_type(cur.operands[1], enzyme_ctx)
+            legal = MT !== nothing
+        end
+        (legal && MT isa DataType && MT <: GenericMemory && Base.isconcretetype(MT)) || return nothing
+        ET = eltype(MT)
+        (ET isa DataType && Base.isconcretetype(ET) && allocatedinline(ET)) || return nothing
+        sz_et = Base.aligned_sizeof(ET)
+        sz_et > 0 || return nothing
+        return fullmd_entries(world, ET, Base.mod(offset, sz_et), nbytes, sz_et)
+    end
+end
+
+"""
+    annotate_integer_load!(inst, world, enzyme_ctx, ctx) -> Bool
+
+Give the load `inst` the `enzyme_type` Integer if all the bytes that it reads are integer
+data or padding in the Julia layout of the object. Return `true` if the load got the type.
+
+A load can read bytes that do not agree with the field limits. An example is the 16 bytes
+of a `Tuple{Int, Bool}` field, which Julia copies as a `[2 x i64]`. No Julia type
+describes the second word. Thus `abs_typeof` gives no result, and type analysis cannot
+deduce the type of such a load at a dynamic index.
+"""
+function annotate_integer_load!(inst::LLVM.LoadInst, world::UInt, enzyme_ctx::EnzymeContext, ctx)::Bool
+    dl = LLVM.datalayout(LLVM.parent(LLVM.parent(LLVM.parent(inst))))
+    nbytes = Int(LLVM.storage_size(dl, LLVM.value_type(inst)))
+    entries = memtransfer_entries(world, inst.operands[1], nbytes, enzyme_ctx, 0, 0)
+    if entries === nothing
+        entries = memory_element_entries(world, inst.operands[1], nbytes, enzyme_ctx)
+    end
+    (entries === nothing || isempty(entries)) && return false
+    for (sT, _) in entries
+        sT == API.DT_Integer || return false
+    end
+    tt = TypeTree(API.DT_Integer, ctx)
+    only!(tt, -1)
+    inst.metadata["enzyme_type"] = to_md(tt, ctx)
+    return true
+end
+
+"""
     alloca_memtransfer_entries(world, alloca, offset, nbytes, enzyme_ctx, depth)
 
 The truetype entries for the `nbytes` bytes at `offset` into the untyped

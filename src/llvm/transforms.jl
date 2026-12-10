@@ -722,6 +722,12 @@ function erase_memcpy_from_undef!(mod::LLVM.Module)
     return
 end
 
+# Since Julia 1.14 (LLVM 23), the SROA pass of Enzyme splits a `memcpy` into a stack slot
+# into integer loads, and the `enzyme_truetype` of the `memcpy` is lost. A stack slot that
+# holds a PHI value has one `memcpy` for each predecessor. Thus all the copies into a stack
+# slot must become a load and a store here, where the load can get its type.
+const MEMCPY_LOADSTORE_ALL_COPIES = VERSION >= v"1.14-"
+
 ## given code like
 #  % a = alloca
 #  ...
@@ -742,7 +748,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                     continue
                 end
                 todo = Tuple{LLVM.Instruction, LLVM.Value}[(alloca, alloca)]
-                copy = nothing
+                copies = LLVM.Instruction[]
                 legal = true
                 elty = alloca.allocated_type
                 lifetimestarts = LLVM.Instruction[]
@@ -771,8 +777,11 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                             if cur.operands[1] == prev &&
                                     isa(sz, LLVM.ConstantInt) &&
                                     convert(Int, sz) == LLVM.storage_size(dl, elty)
-                                if copy === nothing || copy == cur
-                                    copy = cur
+                                if cur in copies
+                                    continue
+                                end
+                                if isempty(copies) || (MEMCPY_LOADSTORE_ALL_COPIES && cur.operands[2] != prev)
+                                    push!(copies, cur)
                                     continue
                                 end
                             end
@@ -823,64 +832,11 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                     break
                 end
 
-                if legal && copy !== nothing
-                    B = LLVM.IRBuilder()
-                    position!(B, LLVM.before(copy))
-                    dst = copy.operands[1]
-                    src = copy.operands[2]
-                    dst0 = bitcast!(
-                        B,
-                        dst,
-                        LLVM.PointerType(LLVM.IntType(8), dst.value_type.addrspace),
-                    )
-
-                    dst =
-                        bitcast!(B, dst, LLVM.PointerType(elty, dst.value_type.addrspace))
-                    src =
-                        bitcast!(B, src, LLVM.PointerType(elty, src.value_type.addrspace))
-
-                    src = load!(B, elty, src)
-
-                    T_jlvalue = LLVM.StructType(LLVMType[])
-                    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-
-                    legal, source_typ, byref = abs_typeof(src, enzyme_ctx)
-                    codegen_typ = src.value_type
-                    if legal
-                        if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
-                        else
-                            @assert byref == GPUCompiler.BITS_VALUE
-                            source_typ
-                        end
-
-                        ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
-                        if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
-                            ec = copy(ec)
-                            merge!(ec, TypeTree(API.DT_Pointer, ctx))
-                            only!(ec, -1)
-                        end
-                        src.metadata["enzyme_type"] = to_md(ec, ctx)
-                        if EmitTypeNames[]
-                            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
-                        end
-                        src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
-                        mark_load_dereferenceable!(src, source_typ, byref)
-
-                        @static if VERSION < v"1.11-"
-                        else
-                            legal2, obj = absint(src, enzyme_ctx)
-                            if legal2 && is_memory_instance(unbind(obj))
-                                src.metadata["nonnull"] = MDNode(LLVM.Metadata[])
-                            end
-                        end
-
-                    elseif codegen_typ == T_prjlvalue
-                        src.metadata["enzyme_type"] =
-                            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+                if legal && !isempty(copies)
+                    for cp in copies
+                        memcpy_to_loadstore!(cp, elty, world, enzyme_ctx, seen)
+                        push!(todel, cp)
                     end
-                    LLVM.lifetime_start!(B, dst0)
-                    store!(B, src, dst)
-                    push!(todel, copy)
                 end
                 for lt in lifetimestarts
                     push!(todel, lt)
@@ -892,6 +848,79 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
         end
     end
     return
+end
+
+"""
+    memcpy_to_loadstore!(cp, elty, world, enzyme_ctx, seen)
+
+Insert a load and a store of type `elty` before `cp`, a `memcpy` of the full size of
+`elty` into a stack slot. Give the load its `enzyme_type`, if the type is known. The
+caller erases `cp`.
+"""
+function memcpy_to_loadstore!(cp::LLVM.Instruction, elty::LLVM.LLVMType, world::UInt, enzyme_ctx::EnzymeContext, seen::TypeTreeTable)
+    mod = LLVM.parent(LLVM.parent(LLVM.parent(cp)))
+    dl = mod.datalayout
+    ctx = mod.context
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(cp))
+    dst = cp.operands[1]
+    src = cp.operands[2]
+    dst0 = bitcast!(
+        B,
+        dst,
+        LLVM.PointerType(LLVM.IntType(8), dst.value_type.addrspace),
+    )
+
+    dst =
+        bitcast!(B, dst, LLVM.PointerType(elty, dst.value_type.addrspace))
+    src =
+        bitcast!(B, src, LLVM.PointerType(elty, src.value_type.addrspace))
+
+    src = load!(B, elty, src)
+
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+
+    legal, source_typ, byref = abs_typeof(src, enzyme_ctx)
+    codegen_typ = src.value_type
+    if legal
+        if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
+        else
+            @assert byref == GPUCompiler.BITS_VALUE
+            source_typ
+        end
+
+        ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
+        if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+            ec = copy(ec)
+            merge!(ec, TypeTree(API.DT_Pointer, ctx))
+            only!(ec, -1)
+        end
+        src.metadata["enzyme_type"] = to_md(ec, ctx)
+        if EmitTypeNames[]
+            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+        end
+        src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
+        mark_load_dereferenceable!(src, source_typ, byref)
+
+        @static if VERSION < v"1.11-"
+        else
+            legal2, obj = absint(src, enzyme_ctx)
+            if legal2 && is_memory_instance(unbind(obj))
+                src.metadata["nonnull"] = MDNode(LLVM.Metadata[])
+            end
+        end
+
+    elseif codegen_typ == T_prjlvalue
+        src.metadata["enzyme_type"] =
+            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+    elseif MEMCPY_LOADSTORE_ALL_COPIES
+        Compiler.annotate_integer_load!(src, world, enzyme_ctx, ctx)
+    end
+    LLVM.lifetime_start!(B, dst0)
+    store!(B, src, dst)
+    LLVM.dispose(B)
+    return nothing
 end
 
 # Split a memcpy into an sret with jlvaluet into individual load/stores
