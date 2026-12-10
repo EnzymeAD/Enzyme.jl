@@ -576,6 +576,50 @@ end # VERSION >= v"1.12"
 end
 
 
+# The byte offset of a GEP can be negative. Julia 1.14 emits `getelementptr i8, ptr %p, i64 -8`
+# for the next element of an iteration. An `add nuw` of such an offset is poison.
+@testset "nodecayed_phis! negative GEP offset has no nuw flag" begin
+    ir = LLVM.Context(; opaque_pointers = true) do ctx
+        mod = parse(
+            LLVM.Module, """
+            source_filename = "start"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+            target triple = "x86_64-linux-gnu"
+
+            define double @kernel_neg(ptr addrspace(10) %a, i64 %n) #0 {
+            top:
+              %c = addrspacecast ptr addrspace(10) %a to ptr addrspace(11)
+              %first = getelementptr inbounds i8, ptr addrspace(11) %c, i64 64
+              br label %loop
+
+            loop:
+              %i = phi i64 [ 0, %top ], [ %inext, %loop ]
+              %p = phi ptr addrspace(11) [ %first, %top ], [ %prev, %loop ]
+              %s = phi double [ 0.0, %top ], [ %snext, %loop ]
+              %v = load double, ptr addrspace(11) %p, align 8
+              %snext = fadd double %s, %v
+              %prev = getelementptr i8, ptr addrspace(11) %p, i64 -8
+              %inext = add i64 %i, 1
+              %done = icmp eq i64 %inext, %n
+              br i1 %done, label %exit, label %loop
+
+            exit:
+              ret double %snext
+            }
+
+            attributes #0 = { "enzymejl_world"="1" }
+            """
+        )
+
+        Enzyme.Compiler.nodecayed_phis!(mod)
+        string(mod)
+    end
+    @test occursin("nodecayedoff.p = phi i64", ir)
+    @test occursin(", -8", ir)
+    @test !occursin("add nuw", ir)
+end
+
+
 # --- fix_decayaddr! -----------------------------------------------------------
 
 struct DecayBig
