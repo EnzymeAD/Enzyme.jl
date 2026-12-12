@@ -448,6 +448,30 @@ const cmplx_known_ops =
     Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.inv) => (:cmplx_inv, 1, nothing),
     typeof(Base.sqrt) => (:cmplx_sqrt, 1, nothing),
+    typeof(Base.exp) => (:cmplx_exp, 1, nothing),
+    typeof(Base.expm1) => (:cmplx_expm1, 1, nothing),
+    typeof(Base.exp2) => (:cmplx_exp2, 1, nothing),
+    typeof(Base.exp10) => (:cmplx_exp10, 1, nothing),
+    typeof(Base.cis) => (:cmplx_cis, 1, nothing),
+    typeof(Base.cispi) => (:cmplx_cispi, 1, nothing),
+    typeof(Base.sin) => (:cmplx_sin, 1, nothing),
+    typeof(Base.cos) => (:cmplx_cos, 1, nothing),
+    typeof(Base.sinh) => (:cmplx_sinh, 1, nothing),
+    typeof(Base.cosh) => (:cmplx_cosh, 1, nothing),
+    typeof(Base.tan) => (:cmplx_tan, 1, nothing),
+    typeof(Base.tanh) => (:cmplx_tanh, 1, nothing),
+    typeof(Base.sinpi) => (:cmplx_sinpi, 1, nothing),
+    typeof(Base.cospi) => (:cmplx_cospi, 1, nothing),
+    typeof(Base.sincospi) => (:cmplx_sincospi, 1, nothing),
+    typeof(Base.log) => (:cmplx_log, 1, nothing),
+    typeof(Base.log1p) => (:cmplx_log1p, 1, nothing),
+    typeof(Base.asin) => (:cmplx_asin, 1, nothing),
+    typeof(Base.acos) => (:cmplx_acos, 1, nothing),
+    typeof(Base.asinh) => (:cmplx_asinh, 1, nothing),
+    typeof(Base.acosh) => (:cmplx_acosh, 1, nothing),
+    typeof(Base.atan) => (:cmplx_atan, 1, nothing),
+    typeof(Base.atanh) => (:cmplx_atanh, 1, nothing),
+    typeof(Base.:^) => (:cmplx_pow, 2, nothing),
 )
 const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.cbrt) => (:cbrt, 1, nothing),
@@ -538,6 +562,15 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
                 if (sparam_vals[2] ∈ Tys) && sparam_vals[2].parameters[1] == sparam_vals[1]
                     return name, toinject, sparam_vals[2]
                 end
+            elseif name == :cmplx_pow
+                if sparam_vals[1] ∈ Tys && sparam_vals[2] == sparam_vals[1]
+                    return :cmplx_pow, toinject, sparam_vals[1]
+                elseif sparam_vals[1] ∈ Tys && sparam_vals[2] == sparam_vals[1].parameters[1]
+                    return :cmplx_pow_cr, toinject, sparam_vals[1]
+                elseif sparam_vals[2] ∈ Tys && sparam_vals[1] == sparam_vals[2].parameters[1]
+                    return :cmplx_pow_rc, toinject, sparam_vals[2]
+                end
+                return nothing, nothing, nothing
             end
             T = first(sparam_vals)
             if (T isa Type)
@@ -1932,7 +1965,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
     end
 
     name = string(name)
-    name = T == Float32 ? name * "f" : name
+    name = (T == Float32 || T == Complex{Float32}) ? name * "f" : name
 
     attrs = LLVM.Attribute[
         StringAttribute("enzyme_shouldrecompute"),
@@ -2184,6 +2217,18 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
         end
         fn = mod.functions[fname]
         if haskey(fn.function_attributes, LOWERED_CONVENTION_ATTR_KIND)
+            for fattr in collect(fn.function_attributes)
+                if isa(fattr, LLVM.StringAttribute) &&
+                        fattr.kind == "enzyme_math" &&
+                        fattr.value != "enzyme_custom"
+                    if !haskey(custom, fname)
+                        custom[fname] = fn.linkage
+                    end
+                    fn.linkage = LLVM.Linkage.External
+                    push!(fn.function_attributes, EnumAttribute(:noinline))
+                    break
+                end
+            end
             continue
         end
         attributes = fn.function_attributes
@@ -2282,7 +2327,8 @@ function nested_codegen!(
     # Skipped inline of blas
 
     run_enzyme = false
-    set_module_types!(interp, otherMod, nothing, job, edges, run_enzyme, mode, enzyme_ctx)
+    _, nested_state = set_module_types!(interp, otherMod, otherMod.functions[entry], job, edges, run_enzyme, mode, enzyme_ctx)
+    entry = nested_state.primalf.name
 
     # Apply first stage of optimization's so that this module is at the same stage as `mod`
     optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
@@ -7489,7 +7535,49 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
     end
 
+    injected_cmplx = Tuple{LLVM.Function, String}[]
+    for (fnty, (name, arity, _)) in cmplx_known_ops
+        arity == 1 || continue
+        for (JT, pf) in ((ComplexF64, ""), (ComplexF32, "f"))
+            fname = String(name) * pf
+            if haskey(mod.functions, fname)
+                decl = mod.functions[fname]
+                if isempty(decl.blocks) && !isempty(LLVM.uses(decl))
+                    funcspec = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, fnty, Tuple{JT}, job.world)
+                    llvmf = nested_codegen!(mode, mod, funcspec)
+                    llvmf_name = llvmf.name
+
+                    for otherMod in enzyme_ctx.modules_to_link
+                        link_split_existing!(mod, otherMod)
+                    end
+                    empty!(enzyme_ctx.modules_to_link)
+
+                    llvmf = mod.functions[llvmf_name]
+                    push!(llvmf.function_attributes, StringAttribute("implements", fname))
+                    push!(injected_cmplx, (llvmf, fname))
+                    if !haskey(custom, llvmf_name)
+                        custom[llvmf_name] = LLVM.Linkage.Internal
+                    end
+                end
+            end
+        end
+    end
+
     API.EnzymeReplaceFunctionImplementation(mod)
+
+    for (llvmf, fname) in injected_cmplx
+        for fattr in collect(llvmf.function_attributes)
+            if isa(fattr, LLVM.StringAttribute) && fattr.kind == "implements"
+                delete!(llvmf.function_attributes, fattr)
+            end
+        end
+        if haskey(mod.functions, fname)
+            decl = mod.functions[fname]
+            if isempty(decl.blocks) && isempty(LLVM.uses(decl))
+                erase!(decl)
+            end
+        end
+    end
 
     # Every deferred module is linked by now, so nothing declares the entry of
     # an imported cached thunk any more.
