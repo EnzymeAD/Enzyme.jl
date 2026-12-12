@@ -463,10 +463,8 @@ end
     end
 
     ppfuncT = pfuncT
-    dpfuncT = width == 1 ? pfuncT : NTuple{Int(width), pfuncT}
 
     if refed
-        dpfuncT = Base.RefValue{dpfuncT}
         pfuncT = Base.RefValue{pfuncT}
     end
 
@@ -553,8 +551,8 @@ end
             val = bitcast!(B, val, LLVM.PointerType(pllty, val.value_type.addrspace))
             val = addrspacecast!(B, val, LLVM.PointerType(pllty, Derived))
 
-            if !(pv isa Nothing)
-                push!(copies, (pv, val, pllty))
+            if mode == API.DEM_ReverseModeGradient && !(pv isa Nothing)
+                push!(copies, (lookup_value(gutils, pv, B), val, pllty))
             end
 
             store!(B, v, val)
@@ -585,8 +583,6 @@ end
         if pdupClosure
 
             if !isghostty(ppfuncT)
-                dv = invert_pointer(gutils, orig.operands[1], B)
-
                 fwdbuilder = if mode == API.DEM_ReverseModeGradient
                     B2 = LLVM.IRBuilder()
                     position!(B2, LLVM.before(new_from_original(gutils, orig)))
@@ -595,11 +591,13 @@ end
                     B
                 end
 
+                dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
+
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))
                 pv = nothing
 
                 dv2 = if !boxed && inline_roots_type(ppfuncT) != 0
-                    invert_pointer(gutils, orig.operands[2], B)
+                    invert_pointer(gutils, orig.operands[2], fwdbuilder)
                 end
 
                 # The closure's tracked pointers live in the roots array, so its bits
@@ -658,28 +656,27 @@ end
             end
 
             if refed
-                dval0 = dval = emit_allocobj!(B, dpfuncT)
-                dval =
-                    bitcast!(B, dval, LLVM.PointerType(spllty, dval.value_type.addrspace))
-                dval = addrspacecast!(B, dval, LLVM.PointerType(spllty, Derived))
-                store!(B, dv, dval)
-                if any_jltypes(spllty)
-                    emit_writebarrier!(B, get_julia_inner_types(B, dval0, dv))
+                pvl = if mode == API.DEM_ReverseModeGradient && pv !== nothing
+                    lookup_value(gutils, pv, B)
+                else
+                    nothing
                 end
-                pvl = lookup_value(gutils, pv, B)
-                if mode == API.DEM_ReverseModeGradient
-                    if width == 1
-                        copy_floats_into!(B, spllty, dval, pvl)
-                    else
-                        for idx in 1:width
-                            arg = extract_value!(B, pvl, idx - 1)
-                            g0 = inbounds_gep!(B, spllty, dval, LLVM.Value[LLVM.ConstantInt(Int64(0)), LLVM.ConstantInt(Int32(idx - 1))])
-                            copy_floats_into!(B, pllty, g0, arg)
-                        end
+                dval0 = width == 1 ? nothing : UndefValue(LLVM.ArrayType(val0.value_type, width))
+                for idx in 1:width
+                    dval_i0 = emit_allocobj!(B, pfuncT)
+                    dval_i = struct_ptr!(B, dval_i0, pllty)
+                    dv_i = width == 1 ? dv : extract_value!(B, dv, idx - 1)
+                    store!(B, dv_i, dval_i)
+                    if any_jltypes(pllty)
+                        emit_writebarrier!(B, get_julia_inner_types(B, dval_i0, dv_i))
                     end
-                end
-                if pv !== nothing
-                    push!(copies, (pv, dval, spllty))
+                    if pvl !== nothing
+                        pv_i = width == 1 ? pvl : extract_value!(B, pvl, idx - 1)
+                        pv_i = struct_ptr!(B, pv_i, pllty)
+                        copy_floats_into!(B, pllty, dval_i, pv_i)
+                        push!(copies, (pv_i, dval_i, pllty))
+                    end
+                    dval0 = width == 1 ? dval_i0 : insert_value!(B, dval0, dval_i0, idx - 1)
                 end
             else
                 dval0 = dv
@@ -860,7 +857,6 @@ end
 
     for (pv, val, pllty) in copies
         ld = load!(B, pllty, val)
-        pv = lookup_value(gutils, pv, B)
         store!(B, ld, pv)
     end
     return nothing
