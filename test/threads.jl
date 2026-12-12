@@ -471,3 +471,70 @@ end
         @test res[3] ≈ 2 * sum(x .^ 2)
     end
 end
+
+struct ConstBitsKernel
+    y::Vector{Float64}
+    x::Vector{Float64}
+    c::Float64
+end
+
+function (k::ConstBitsKernel)(tid)
+    if tid == 1
+        for i in eachindex(k.x)
+            k.y[i] += k.c * k.x[i]^2
+        end
+    end
+    return nothing
+end
+
+@testset "Constant closure bits in threadsfor reverse mode" begin
+    @noinline function run_constbits_k!(k::ConstBitsKernel)
+        Base.Threads.threading_run(k, true)
+        return nothing
+    end
+    function outer_constbits!(out, x, c)
+        y = zero(x)
+        k = ConstBitsKernel(y, x, c)
+        run_constbits_k!(k)
+        out[1] = sum(y)
+        return nothing
+    end
+
+    x = [1.0, 2.0, 3.0]
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dx = zero(x)
+        autodiff(
+            mode, Const(outer_constbits!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx),
+            Const(2.0),
+        )
+        @test dx ≈ 4.0 .* x
+    end
+
+    # On Julia 1.12, `threading_run` specializes on `ConstBitsKernel` using split
+    # roots: `k`'s bits argument (`c`) is constant (`readonly`) while its roots
+    # (`y`, `x`) are active. In reverse mode the shadow `RefValue` must start its
+    # float field at zero rather than copying primal `c` from `k` or writing shadow
+    # values back into the `readonly` primal `k`.
+    if v"1.12" <= VERSION < v"1.13"
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, outer_constbits!, Const,
+                Tuple{Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}}, Const{Float64}};
+                dump_module = true, optimize = false,
+            )
+        end
+        lines = split(ir, '\n')
+        start_idx = findfirst(l -> startswith(l, "define") && occursin("diffejulia_run_constbits_k_", l), lines)
+        @test start_idx !== nothing
+        end_idx = findnext(l -> startswith(l, "}"), lines, start_idx)
+        rev_idx = findnext(l -> occursin("call", l) && occursin("runtime_pfor_rev", l), lines, start_idx)
+        @test rev_idx !== nothing
+        pre_rev = lines[start_idx:(rev_idx - 1)]
+        # Shadow RefValue must initialize the constant float field to 0.0 rather than
+        # copying primal `c` from the readonly `k` argument.
+        @test any(l -> occursin("store double 0.000000e+00", l), pre_rev)
+        @test count(l -> occursin("store double", l) && !occursin("0.000000e+00", l), pre_rev) == 1
+    end
+end
