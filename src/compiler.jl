@@ -6530,6 +6530,127 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
 end
 
 """
+    aggregate_element_offset(dl, ty, indices)
+
+Byte offset of the element reached by `extractvalue` `indices` (0-based) within
+an LLVM aggregate type `ty`, or `nothing` if an index is out of bounds or does
+not index a struct or array.
+"""
+function aggregate_element_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), indices)
+    off = 0
+    cur = ty
+    for idx in indices
+        i = Int(idx)
+        if cur isa LLVM.StructType
+            els = cur.elements
+            (0 <= i < length(els)) || return nothing
+            off += Int(LLVM.offsetof(dl, cur, i + 1))
+            cur = els[i + 1]
+        elseif cur isa LLVM.ArrayType
+            (0 <= i < cur.length) || return nothing
+            et = cur.element_type
+            off += i * Int(LLVM.storage_size(dl, et))
+            cur = et
+        else
+            return nothing
+        end
+    end
+    return off
+end
+
+function is_concrete_truetype(@nospecialize(jTy::Type))
+    Base.isconcretetype(jTy) || return false
+    if jTy isa UnionAll ||
+            jTy isa Union ||
+            jTy == Union{} ||
+            jTy === Tuple ||
+            (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
+        return false
+    end
+    return !is_reference_typetree(jTy)
+end
+
+function value_layout_matches(dl::LLVM.DataLayout, @nospecialize(jTy::Type), size::Int)
+    jsize = Compiler.datatype_layoutsize(jTy)
+    size == jsize && return true
+    return inline_roots_type(jTy) != 0 &&
+        size == split_value_size(dl, convert(LLVMType, jTy))
+end
+
+function has_concrete_truetype_entry(entries::Vector{Tuple{API.CConcreteType, Int}})
+    for (ct, _) in entries
+        if ct != API.DT_Anything && ct != API.DT_Unknown
+            return true
+        end
+    end
+    return false
+end
+
+"""
+    value_truetype_entries(world, val, dl, size, enzyme_ctx)
+
+The `(type, offset)` entries for the by-value LLVM value `val` of byte size `size`,
+or `nothing` if `val` does not have a matching concrete Julia value type.
+"""
+function value_truetype_entries(world::UInt, @nospecialize(val::LLVM.Value), dl::LLVM.DataLayout, size::Int, enzyme_ctx::EnzymeContext)
+    size > 0 || return nothing
+    legal, jTy, byref = abs_typeof(val, enzyme_ctx)
+    (legal && byref == GPUCompiler.BITS_VALUE) || return nothing
+    is_concrete_truetype(jTy) || return nothing
+    value_layout_matches(dl, jTy, size) || return nothing
+    return fullmd_entries(world, jTy, 0, size)
+end
+
+"""
+    extractvalue_entries(world, inst, dl, enzyme_ctx)
+
+The `(type, offset)` entries for the value produced by `extractvalue` `inst`, or
+`nothing` if its LLVM type already names a float, if neither `inst` nor its
+enclosing aggregate has a known concrete Julia layout covering the extracted bytes,
+or if no byte has a concrete type.
+"""
+function extractvalue_entries(world::UInt, inst::LLVM.ExtractValueInst, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+    ty = LLVM.value_type(inst)
+    ty isa LLVM.FloatingPointType && return nothing
+    size = Int(LLVM.storage_size(dl, ty))
+    size > 0 || return nothing
+
+    entries = nothing
+    if ty isa LLVM.PointerType
+        legal, jTy, byref = abs_typeof(inst, enzyme_ctx)
+        if legal && (byref != GPUCompiler.BITS_VALUE || jTy <: Ptr)
+            entries = Tuple{API.CConcreteType, Int}[(API.DT_Pointer, 0)]
+        end
+    else
+        entries = value_truetype_entries(world, inst, dl, size, enzyme_ctx)
+    end
+
+    if entries === nothing
+        agg = inst.operands[1]
+        off = aggregate_element_offset(dl, LLVM.value_type(agg), inst.indices)
+        while off !== nothing
+            agg_size = Int(LLVM.storage_size(dl, LLVM.value_type(agg)))
+            legal, jTy, byref = abs_typeof(agg, enzyme_ctx)
+            if legal && byref == GPUCompiler.BITS_VALUE &&
+                    is_concrete_truetype(jTy) &&
+                    value_layout_matches(dl, jTy, agg_size) &&
+                    off >= 0 && off + size <= agg_size
+                entries = fullmd_entries(world, jTy, off, size)
+                break
+            end
+            agg isa LLVM.ExtractValueInst || break
+            parent_off = aggregate_element_offset(dl, LLVM.value_type(agg.operands[1]), agg.indices)
+            parent_off === nothing && break
+            off += parent_off
+            agg = agg.operands[1]
+        end
+    end
+
+    (entries !== nothing && has_concrete_truetype_entry(entries)) || return nothing
+    return entries
+end
+
+"""
     memtransfer_truetype(world, ptr, sz, enzyme_ctx)
 
 The `enzyme_truetype` metadata for a memcpy/memmove/memset of `sz` bytes at
@@ -7220,6 +7341,13 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         # Give integer loads and stores the type of the Julia memory they access.
         if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
             found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
+            if found !== nothing
+                inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(found)
+            end
+        end
+
+        if isa(inst, LLVM.ExtractValueInst)
+            found = extractvalue_entries(job.world, inst, DL, enzyme_ctx)
             if found !== nothing
                 inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(found)
             end
