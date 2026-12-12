@@ -471,3 +471,80 @@ end
         @test res[3] ≈ 2 * sum(x .^ 2)
     end
 end
+
+@testset "No GC-tracked pointer write-back in threadsfor_rev" begin
+    @noinline function run_wb!(y, x, c)
+        Threads.@threads :static for i in eachindex(x)
+            y[i] = c * x[i]^2
+        end
+        return nothing
+    end
+    function g_wb!(out, x, c)
+        y = similar(x)
+        run_wb!(y, x, c)
+        out[1] = sum(y)
+        return nothing
+    end
+
+    @noinline function run_reused_wb!(y, x, c)
+        function body(tid)
+            if tid == 1
+                for i in eachindex(x)
+                    y[i] += c * x[i]^2
+                end
+            end
+            return nothing
+        end
+        Base.Threads.threading_run(body, true)
+        body(1)
+        return nothing
+    end
+    function g_reused_wb!(out, x, c)
+        y = zero(x)
+        run_reused_wb!(y, x, c)
+        out[1] = sum(y)
+        return nothing
+    end
+
+    x = [1.0, 2.0, 3.0]
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dx = zero(x)
+        res = autodiff(
+            mode, Const(g_wb!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx),
+            Active(2.0),
+        )[1]
+        @test dx ≈ 4.0 .* x
+        @test res[3] ≈ sum(x .^ 2)
+
+        dx2 = zero(x)
+        res2 = autodiff(
+            mode, Const(g_reused_wb!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx2),
+            Active(2.0),
+        )[1]
+        @test dx2 ≈ 8.0 .* x
+        @test res2[3] ≈ 2 * sum(x .^ 2)
+    end
+
+    # `threadsfor_rev` must not write the immutable primal closure back or store
+    # GC-tracked pointer fields back into a boxed closure without a write barrier.
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, g_wb!, Const,
+            Tuple{Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}}, Active{Float64}};
+            dump_module = true, optimize = false,
+        )
+    end
+    lines = split(ir, '\n')
+    start_idx = findfirst(l -> startswith(l, "define") && occursin("diffejulia_run_wb_", l), lines)
+    @test start_idx !== nothing
+    end_idx = findnext(l -> startswith(l, "}"), lines, start_idx)
+    rev_idx = findnext(l -> occursin("call", l) && occursin("runtime_pfor_rev", l), lines, start_idx)
+    @test rev_idx !== nothing
+    post_rev_lines = lines[(rev_idx + 1):end_idx]
+    @test !any(l -> occursin("store <2 x ptr>", l), post_rev_lines)
+    @test !any(l -> occursin("store ptr", l) && occursin("box::", l), post_rev_lines)
+end
