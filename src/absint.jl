@@ -523,9 +523,10 @@ end
     abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
 
 For a GEP `arg` with a variable leading index (and possibly constant trailing
-indices) off a pointer of known type `Ptr{T}`, whose variable index always moves
-by whole elements of `T`, return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inner`
-is the constant byte offset into the element. Otherwise `(false, nothing, nothing, 0)`.
+indices) off a pointer of known type `Ptr{T}` or a by-ref homogeneous inline
+`NTuple{N, T}`, whose variable index always moves by whole elements of `T`,
+return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inner` is the constant byte
+offset into the element. Otherwise `(false, nothing, nothing, 0)`.
 """
 function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
     indices = arg.operands[2:end]
@@ -538,17 +539,38 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     # out of the loop), so look through any such constant offsets here.
     base, base_offset = get_base_and_offset(arg.operands[1])
     legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
-    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
-    etyp = eltype(typ)
-    Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
-    sz = if !Base.allocatedinline(etyp)
-        sizeof(Ptr{Cvoid})
-    else
-        try
-            sizeof(etyp)
+    legal || return (false, nothing, nothing, 0)
+    if byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)
+        etyp = eltype(typ)
+        Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
+        sz = if !Base.allocatedinline(etyp)
+            sizeof(Ptr{Cvoid})
+        else
+            try
+                sizeof(etyp)
+            catch
+                0
+            end
+        end
+        ret_typ = typ
+        ret_byref = byref
+    elseif byref != GPUCompiler.BITS_VALUE && is_concrete_tuple(typ) &&
+            !isempty(typ.parameters) &&
+            all(==(typ.parameters[1]), typ.parameters) &&
+            Base.isconcretetype(typ.parameters[1]) &&
+            Base.allocatedinline(typ.parameters[1])
+        etyp = typ.parameters[1]
+        sz = try
+            Base.aligned_sizeof(etyp)
         catch
             0
         end
+        (sz > 0 && (length(typ.parameters) < 2 || Int(fieldoffset(typ, 2)) == sz)) ||
+            return (false, nothing, nothing, 0)
+        ret_typ = Ptr{etyp}
+        ret_byref = GPUCompiler.BITS_VALUE
+    else
+        return (false, nothing, nothing, 0)
     end
     sz > 0 || return (false, nothing, nothing, 0)
     idx = indices[1]
@@ -592,7 +614,7 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     end
     (C % sz == 0 && base_offset % sz == 0) || return (false, nothing, nothing, 0)
     if stride % sz == 0 || is_multiple_of(idx, sz, stride)
-        return (true, typ, byref, inner)
+        return (true, ret_typ, ret_byref, inner)
     end
     return (false, nothing, nothing, 0)
 end
