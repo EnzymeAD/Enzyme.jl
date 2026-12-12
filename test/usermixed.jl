@@ -205,3 +205,59 @@ end
     @test dtup[1][] ≈ [3.14, 2.7]
     @test dtup[2][] ≈ [3 * 3.14, 3 * 2.7]
 end
+
+struct MixedCallable
+    scale::Float64
+    buf::Vector{Float64}
+end
+
+function (f::MixedCallable)(x::Float64)
+    return f.scale * x + f.buf[1] * x^2
+end
+
+function (f::MixedCallable)(out::Base.RefValue{Float64}, x::Float64)
+    out[] = f.scale * x + f.buf[1] * x^2
+    return nothing
+end
+
+@testset "BatchMixedDuplicated callable" begin
+    fc = MixedCallable(3.0, [5.0])
+    dfc1 = Ref(MixedCallable(0.0, [0.0]))
+    dfc2 = Ref(MixedCallable(0.0, [0.0]))
+    out = Ref(0.0)
+    dout = (Ref(1.0), Ref(-2.5))
+    res = autodiff(
+        Reverse,
+        BatchMixedDuplicated(fc, (dfc1, dfc2)),
+        Const,
+        BatchDuplicated(out, dout),
+        Active(2.0),
+    )
+    @test out[] ≈ 26.0
+    @test res[1][1] === nothing
+    @test res[1][2][1] ≈ 23.0
+    @test res[1][2][2] ≈ -57.5
+    @test dfc1[].scale ≈ 2.0
+    @test dfc1[].buf[1] ≈ 4.0
+    @test dfc2[].scale ≈ -5.0
+    @test dfc2[].buf[1] ≈ -10.0
+
+    # Split reverse thunk with BatchMixedDuplicated callable
+    dfc1s = Ref(MixedCallable(0.0, [0.0]))
+    dfc2s = Ref(MixedCallable(0.0, [0.0]))
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWidth(ReverseSplitWithPrimal, Val(2)),
+        BatchMixedDuplicated{MixedCallable, 2},
+        Active{Float64},
+        Active{Float64},
+    )
+    tape, prim, _ = fwd(BatchMixedDuplicated(fc, (dfc1s, dfc2s)), Active(2.0))
+    @test prim ≈ 26.0
+    dx = rev(BatchMixedDuplicated(fc, (dfc1s, dfc2s)), Active(2.0), (1.0, -2.5), tape)[1][1]
+    @test dx[1] ≈ 23.0
+    @test dx[2] ≈ -57.5
+    @test dfc1s[].scale ≈ 2.0
+    @test dfc1s[].buf[1] ≈ 4.0
+    @test dfc2s[].scale ≈ -5.0
+    @test dfc2s[].buf[1] ≈ -10.0
+end
