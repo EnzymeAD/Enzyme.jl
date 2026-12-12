@@ -112,6 +112,20 @@ function EnzymeRules.inactive(::typeof(Base.startswith), ::AbstractString, args.
     return nothing
 end
 
+# CompositeException construction and mutation are error-path bookkeeping (e.g.
+# Base.sync_end(::Channel{Any})), where storing heterogeneous exception types
+# into `c_ex.exceptions::Vector{Any}` otherwise trips strict-aliasing
+# TypeAnalysis when inlined.
+function EnzymeRules.inactive(::Type{Base.CompositeException}, args...)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.push!), ::Base.CompositeException, args...)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.pushfirst!), ::Base.CompositeException, args...)
+    return nothing
+end
+
 Enzyme.EnzymeRules.inactive_noinl(::typeof(Core._compute_sparams), args...) = nothing
 function EnzymeRules.inactive_noinl(::typeof(Base.time_ns), args...)
     return nothing
