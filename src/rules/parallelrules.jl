@@ -517,8 +517,6 @@ end
             v = new_from_original(gutils, orig.operands[1])
             pllty = convert(LLVMType, ppfuncT)
 
-            pv = nothing
-
             fwdbuilder = if mode == API.DEM_ReverseModeGradient
                 B2 = LLVM.IRBuilder()
                 position!(B2, LLVM.before(new_from_original(gutils, orig)))
@@ -531,7 +529,6 @@ end
                 if boxed
                     v = addrspacecast!(fwdbuilder, v, LLVM.PointerType(pllty, Derived))
                 end
-                pv = v
                 v = load!(fwdbuilder, pllty, v)
             end
 
@@ -550,12 +547,7 @@ end
 
         if refed
             val0 = val = emit_allocobj!(B, pfuncT)
-            val = bitcast!(B, val, LLVM.PointerType(pllty, val.value_type.addrspace))
-            val = addrspacecast!(B, val, LLVM.PointerType(pllty, Derived))
-
-            if !(pv isa Nothing)
-                push!(copies, (pv, val, pllty))
-            end
+            val = struct_ptr!(B, val, pllty)
 
             store!(B, v, val)
 
@@ -861,7 +853,7 @@ end
     for (pv, val, pllty) in copies
         ld = load!(B, pllty, val)
         pv = lookup_value(gutils, pv, B)
-        store!(B, ld, pv)
+        extract_nonjlvalues_into!(B, pllty, pv, ld)
     end
     return nothing
 end
