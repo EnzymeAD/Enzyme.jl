@@ -585,8 +585,6 @@ end
         if pdupClosure
 
             if !isghostty(ppfuncT)
-                dv = invert_pointer(gutils, orig.operands[1], B)
-
                 fwdbuilder = if mode == API.DEM_ReverseModeGradient
                     B2 = LLVM.IRBuilder()
                     position!(B2, LLVM.before(new_from_original(gutils, orig)))
@@ -595,19 +593,20 @@ end
                     B
                 end
 
+                dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
+
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))
                 pv = nothing
 
                 dv2 = if !boxed && inline_roots_type(ppfuncT) != 0
-                    invert_pointer(gutils, orig.operands[2], B)
+                    invert_pointer(gutils, orig.operands[2], fwdbuilder)
                 end
 
                 # The closure's tracked pointers live in the roots array, so its bits
                 # fields alone can make it inactive. Its shadow is then the primal
-                # itself, so in forward mode start from zero rather than copying the
-                # primal floats.
-                const_bits = mode == API.DEM_ForwardMode && dv2 !== nothing &&
-                    is_constant_value(gutils, orig.operands[1])
+                # itself, so start from zero rather than copying the primal floats
+                # (and do not treat the primal pointer as a shadow destination).
+                const_bits = dv2 !== nothing && is_constant_value(gutils, orig.operands[1])
 
                 if const_bits
                     if width == 1
@@ -666,8 +665,8 @@ end
                 if any_jltypes(spllty)
                     emit_writebarrier!(B, get_julia_inner_types(B, dval0, dv))
                 end
-                pvl = lookup_value(gutils, pv, B)
-                if mode == API.DEM_ReverseModeGradient
+                if mode == API.DEM_ReverseModeGradient && pv !== nothing
+                    pvl = lookup_value(gutils, pv, B)
                     if width == 1
                         copy_floats_into!(B, spllty, dval, pvl)
                     else
