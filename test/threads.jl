@@ -426,3 +426,48 @@ end
     @test Enzyme.jacobian(set_runtime_activity(Forward), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
     @test Enzyme.jacobian(set_runtime_activity(Reverse), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
 end
+
+@testset "Runtime Bool argument to threading_run in reverse mode" begin
+    function f_runtime_flag!(out, x, c, flags::Vector{Bool})
+        y = zero(x)
+        for k in eachindex(flags)
+            flag = flags[k]
+            function body(tid)
+                if tid == 1
+                    for i in eachindex(x)
+                        y[i] += c * x[i]^2
+                    end
+                end
+                return nothing
+            end
+            Base.Threads.threading_run(body, flag)
+        end
+        out[1] = sum(y)
+        return nothing
+    end
+
+    x = [1.0, 2.0, 3.0]
+    flags = [true, false]
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dx = zero(x)
+        autodiff(
+            mode, Const(f_runtime_flag!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx),
+            Const(2.0),
+            Const(flags),
+        )
+        @test dx ≈ 8.0 .* x
+
+        dx2 = zero(x)
+        res = autodiff(
+            mode, Const(f_runtime_flag!), Const,
+            Duplicated(zeros(1), [1.0]),
+            Duplicated(copy(x), dx2),
+            Active(2.0),
+            Const(flags),
+        )[1]
+        @test dx2 ≈ 8.0 .* x
+        @test res[3] ≈ 2 * sum(x .^ 2)
+    end
+end

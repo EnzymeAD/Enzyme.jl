@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Look up the trailing `Bool` argument of `Base.Threads.threading_run` in `threadsfor_rev`, avoiding an LLVM dominance error when the flag is computed dynamically inside a loop.
 - Mark `Base.CompositeException`, `Base.push!(::Base.CompositeException, ...)`, and `Base.pushfirst!(::Base.CompositeException, ...)` as `EnzymeRules.inactive` so `Base.sync_end(::Channel{Any})` / `@sync` does not hit strict-aliasing `IllegalTypeAnalysisException` on its error path.
 - Batched forward and reverse differentiation (`width > 1`, including `Enzyme.gradient(Forward, ...)` and `Enzyme.jacobian`) through `Task` creation / `Threads.@spawn` (`jl_new_task`, `Core._task`, `jl_set_task_threadpoolid`, `Base.enq_work`, `Base.wait`) [#4190].
 - Julia 1.14: index `uncacheable` at `offset + 1` (the task closure operand) instead of `1` in `common_newtask_augfwd` for `Core._task`.
