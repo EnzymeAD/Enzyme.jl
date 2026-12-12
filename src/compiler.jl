@@ -6463,17 +6463,45 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
 end
 
 """
+    value_truetype_entries(world, val, dl, size, enzyme_ctx)
+
+The `(type, offset)` entries for the `size` bytes of a by-value Julia object `val`
+of known concrete type, or `nothing` if `val` does not have a matching concrete
+by-value Julia layout.
+"""
+function value_truetype_entries(world::UInt, @nospecialize(val::LLVM.Value), dl::LLVM.DataLayout, size::Int, enzyme_ctx::EnzymeContext)
+    size > 0 || return nothing
+    legal, jTy, byref = abs_typeof(val, enzyme_ctx)
+    (legal && byref == GPUCompiler.BITS_VALUE) || return nothing
+    Base.isconcretetype(jTy) || return nothing
+    if jTy isa UnionAll ||
+            jTy isa Union ||
+            jTy == Union{} ||
+            jTy === Tuple ||
+            (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
+        return nothing
+    end
+    is_reference_typetree(jTy) && return nothing
+    jsize = Compiler.datatype_layoutsize(jTy)
+    if size != jsize
+        (inline_roots_type(jTy) != 0 && size == split_value_size(dl, convert(LLVMType, jTy))) || return nothing
+    end
+    return fullmd_entries(world, jTy, 0, size)
+end
+
+"""
     loadstore_entries(world, inst, dl, enzyme_ctx)
 
 The `(type, offset)` entries for the bytes read by the load or written by the store
-`inst`, or `nothing` if its LLVM type already says what they are (a float or a
-pointer), if its pointer cannot be traced back to a Julia object of known concrete
-type, or if the Julia layout has no float or pointer there.
+`inst`, or `nothing` if its LLVM type already gives an exact scalar type (a float or a
+pointer), if neither its pointer nor (for a store) its stored value can be traced back
+to a Julia object of known concrete type, or if the Julia layout has no concrete type
+information (`DT_Anything` / `DT_Unknown` only).
 
 Type analysis otherwise takes the type of those bytes from that of the memory behind
-the base pointer, which it only keeps up to `maxtypeoffset`. An integer load or store
-past it (e.g. of the bits of a `Float64` literal, as SROA leaves them) would have no
-type at all.
+the base pointer, which it only keeps up to `maxtypeoffset`. A load or store of an
+integer, aggregate, or vector past it (e.g. the bits of a `Float64` literal as SROA
+leaves them, an `Int` field, or a wide struct) would otherwise have no type at all.
 """
 function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreInst}, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
     ops = LLVM.operands(inst)
@@ -6484,9 +6512,12 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
     end
     size = Int(LLVM.storage_size(dl, ty))
     entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0)
+    if entries === nothing && inst isa LLVM.StoreInst
+        entries = value_truetype_entries(world, ops[1], dl, size, enzyme_ctx)
+    end
     entries === nothing && return nothing
     for (ct, _) in entries
-        if ct != API.DT_Integer && ct != API.DT_Anything && ct != API.DT_Unknown
+        if ct != API.DT_Anything && ct != API.DT_Unknown
             return entries
         end
     end
@@ -7155,7 +7186,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             end
         end
 
-        # Give integer loads and stores the type of the Julia memory they access.
+        # Give non-float, non-pointer loads and stores (integers, aggregates, vectors)
+        # the type of the Julia memory (or stored value) they access.
         if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
             found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
             if found !== nothing
