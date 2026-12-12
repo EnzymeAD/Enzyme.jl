@@ -66,6 +66,17 @@ end
 function EnzymeRules.inactive(::typeof(Base.prevfloat), args...)
     return nothing
 end
+function EnzymeRules.inactive(::typeof(Base.exp2), ::Integer)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.exponent), args...)
+    return nothing
+end
+@static if isdefined(Base.Math, :_exponent_finite_nonzero)
+    function EnzymeRules.inactive(::typeof(Base.Math._exponent_finite_nonzero), args...)
+        return nothing
+    end
+end
 function EnzymeRules.inactive(::Type{Base.Val}, args...)
     return nothing
 end

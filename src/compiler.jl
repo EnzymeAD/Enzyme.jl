@@ -1722,6 +1722,63 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         end
         return
     end
+    if (
+            func == typeof(Base.exp2) &&
+                length(sparam_vals) == 1 &&
+                first(sparam_vals) isa Type &&
+                first(sparam_vals) <: Base.BitInteger
+        ) || (
+            func == typeof(Base.exponent) &&
+                length(sparam_vals) == 1 &&
+                first(sparam_vals) isa Type &&
+                first(sparam_vals) <: Base.IEEEFloat
+        ) || (
+            isdefined(Base.Math, :_exponent_finite_nonzero) &&
+                func == typeof(Base.Math._exponent_finite_nonzero) &&
+                length(sparam_vals) == 1 &&
+                first(sparam_vals) isa Type &&
+                first(sparam_vals) <: Base.IEEEFloat
+        )
+        push!(edges, mi)
+        has_ptr = llvmfn.function_type.return_type isa LLVM.PointerType
+        if !has_ptr
+            for p in llvmfn.parameters
+                if p.value_type isa LLVM.PointerType
+                    has_ptr = true
+                    break
+                end
+            end
+        end
+        can_throw = func == typeof(Base.exponent)
+        attrs = LLVM.Attribute[
+            StringAttribute("enzyme_inactive"),
+            StringAttribute("enzyme_ta_norecur"),
+            StringAttribute("enzyme_shouldrecompute"),
+            EnumAttribute(:willreturn),
+            EnumAttribute(:nosync),
+            EnumAttribute(:nofree),
+        ]
+        if !can_throw
+            push!(attrs, EnumAttribute(:nounwind))
+            if !has_ptr
+                push!(attrs, EnumAttribute(:speculatable))
+            end
+        end
+        if has_ptr
+            handleCustom(state, custom, k_name, llvmfn, "enz_noop", attrs)
+        else
+            handleCustom(
+                state,
+                custom,
+                k_name,
+                llvmfn,
+                "enz_noop",
+                attrs,
+                memory_effects = LLVM.MemoryEffects(:none),
+            )
+        end
+        return
+    end
     if func == typeof(Base.to_tuple_type)
         handleCustom(
             state,
