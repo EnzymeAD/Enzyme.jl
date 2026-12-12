@@ -471,3 +471,134 @@ end
         @test res[3] ≈ 2 * sum(x .^ 2)
     end
 end
+
+@testset "Batched Reverse through Threads.@threads :static (#4192)" begin
+    @noinline function run_static!(y, x, c)
+        Threads.@threads :static for i in eachindex(x)
+            y[i] = c * x[i]^2 + sin(x[i])
+        end
+        return nothing
+    end
+    function g_static!(out, x, c)
+        y = similar(x)
+        run_static!(y, x, c)
+        out[1] = sum(y)
+        return nothing
+    end
+    function g_static_loop!(out, x, c)
+        y = similar(x)
+        s = 0.0
+        for _ in 1:3
+            Threads.@threads :static for i in eachindex(x)
+                y[i] = c * x[i]^2 + sin(x[i])
+            end
+            s += sum(y)
+        end
+        out[1] = s
+        return nothing
+    end
+    @noinline function run_static_nofloat!(y, x)
+        Threads.@threads :static for i in eachindex(x)
+            y[i] = x[i]^2 + sin(x[i])
+        end
+        return nothing
+    end
+    function g_static_nofloat!(out, x)
+        y = similar(x)
+        run_static_nofloat!(y, x)
+        out[1] = sum(y)
+        return nothing
+    end
+    @noinline function run_reused_closure!(y, x, c)
+        function body(tid)
+            if tid == 1
+                for i in eachindex(x)
+                    y[i] += c * x[i]^2
+                end
+            end
+            return nothing
+        end
+        Base.Threads.threading_run(body, true)
+        body(1)
+        return nothing
+    end
+    function g_reused_closure!(out, x, c)
+        y = zero(x)
+        run_reused_closure!(y, x, c)
+        out[1] = sum(y)
+        return nothing
+    end
+
+    x = collect(range(0.1, 1.0; length = 16))
+    c = 1.5
+    ref_x = 2c .* x .+ cos.(x)
+    ref_c = sum(x .^ 2)
+
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        dxs = (zero(x), zero(x))
+        autodiff(
+            mode, Const(g_static!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs),
+            Const(c),
+        )
+        @test dxs[1] ≈ ref_x
+        @test dxs[2] ≈ 2 .* ref_x
+
+        dxs_a = (zero(x), zero(x))
+        res_a = autodiff(
+            mode, Const(g_static!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs_a),
+            Active(c),
+        )[1]
+        @test dxs_a[1] ≈ ref_x
+        @test dxs_a[2] ≈ 2 .* ref_x
+        @test res_a[3][1] ≈ ref_c
+        @test res_a[3][2] ≈ 2 * ref_c
+
+        dxs_l = (zero(x), zero(x))
+        res_l = autodiff(
+            mode, Const(g_static_loop!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs_l),
+            Active(c),
+        )[1]
+        @test dxs_l[1] ≈ 3 .* ref_x
+        @test dxs_l[2] ≈ 6 .* ref_x
+        @test res_l[3][1] ≈ 3 * ref_c
+        @test res_l[3][2] ≈ 6 * ref_c
+
+        dxs_lc = (zero(x), zero(x))
+        autodiff(
+            mode, Const(g_static_loop!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs_lc),
+            Const(c),
+        )
+        @test dxs_lc[1] ≈ 3 .* ref_x
+        @test dxs_lc[2] ≈ 6 .* ref_x
+
+        dxs_nf = (zero(x), zero(x))
+        autodiff(
+            mode, Const(g_static_nofloat!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs_nf),
+        )
+        ref_nf = 2 .* x .+ cos.(x)
+        @test dxs_nf[1] ≈ ref_nf
+        @test dxs_nf[2] ≈ 2 .* ref_nf
+
+        dxs_r = (zero(x), zero(x))
+        res_r = autodiff(
+            mode, Const(g_reused_closure!), Const,
+            BatchDuplicated(zeros(1), ([1.0], [2.0])),
+            BatchDuplicated(copy(x), dxs_r),
+            Active(c),
+        )[1]
+        @test dxs_r[1] ≈ 4c .* x
+        @test dxs_r[2] ≈ 8c .* x
+        @test res_r[3][1] ≈ 2 * ref_c
+        @test res_r[3][2] ≈ 4 * ref_c
+    end
+end

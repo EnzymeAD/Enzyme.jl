@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Batched reverse mode (`BatchDuplicated`) through `Threads.@threads :static` loops whose closures capture active/mixed fields: allocate per-lane `Base.RefValue` shadow boxes, cast boxed shadow pointers before `copy_floats_into!`, pass `fwdbuilder` to `invert_pointer`, and write back per lane in `threadsfor_rev`.
 - Look up the trailing `Bool` argument of `Base.Threads.threading_run` in `threadsfor_rev`, avoiding an LLVM dominance error when the flag is computed dynamically inside a loop.
 - Mark `Base.CompositeException`, `Base.push!(::Base.CompositeException, ...)`, and `Base.pushfirst!(::Base.CompositeException, ...)` as `EnzymeRules.inactive` so `Base.sync_end(::Channel{Any})` / `@sync` does not hit strict-aliasing `IllegalTypeAnalysisException` on its error path.
 - Batched forward and reverse differentiation (`width > 1`, including `Enzyme.gradient(Forward, ...)` and `Enzyme.jacobian`) through `Task` creation / `Threads.@spawn` (`jl_new_task`, `Core._task`, `jl_set_task_threadpoolid`, `Base.enq_work`, `Base.wait`) [#4190].
