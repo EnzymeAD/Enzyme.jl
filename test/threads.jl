@@ -238,3 +238,21 @@ end
     @test only(only(autodiff(set_runtime_activity(Reverse), f_spawn_unused, Active, Active(2.0)))) ≈ 1.0
     @test only(only(autodiff(set_runtime_activity(Reverse), f_spawn_active, Active, Active(3.0)))) ≈ 12.0
 end
+
+@testset "Constant Task in reverse mode (enq_work / wait)" begin
+    function f_const_schedule_wait(x::Float64, t::Task)
+        schedule(t)
+        wait(t)
+        return x^2
+    end
+    t1 = Task(() -> nothing)
+    @test autodiff(Reverse, f_const_schedule_wait, Active, Active(3.0), Const(t1))[1][1] ≈ 6.0
+
+    function f_const_wait_only(x::Float64, t::Task)
+        wait(t)
+        return x^2
+    end
+    t2 = Threads.@spawn nothing
+    wait(t2)
+    @test autodiff(Reverse, f_const_wait_only, Active, Active(3.0), Const(t2))[1][1] ≈ 6.0
+end

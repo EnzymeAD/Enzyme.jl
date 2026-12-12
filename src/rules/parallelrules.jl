@@ -1056,6 +1056,10 @@ end
 @register_rev function enq_work_rev(B, orig, gutils, tape)
     # jl_wait(shadow(t))
     origops = orig.operands
+    if (is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)) ||
+            is_constant_value(gutils, origops[1])
+        return nothing
+    end
     mod = orig.parent.parent.parent
     waitfn = find_match(mod, "jl_wait")
     if waitfn === nothing
@@ -1119,6 +1123,10 @@ end
 @register_rev function wait_rev(B, orig, gutils, tape)
     # jl_enq_work(shadow(t))
     origops = orig.operands
+    if (is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)) ||
+            is_constant_value(gutils, origops[1])
+        return nothing
+    end
     mod = orig.parent.parent.parent
     enq_work_fn = find_match(mod, "jl_enq_work")
     if enq_work_fn === nothing
