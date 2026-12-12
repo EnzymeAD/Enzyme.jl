@@ -2230,6 +2230,36 @@ function fix_decayaddr!(mod::LLVM.Module)
     return nothing
 end
 
+function detect_readonly_or_throw!(mod::LLVM.Module)
+    # Functions carrying `PRESERVEPRIMAL_ATTR_KIND` may be dispatched to a custom
+    # rule in an outer differentiation even when `"enzyme_math"="enzyme_custom"` is
+    # absent (stripped by `strip_custom_rule_attrs!` before `fixup_callconv!`, or
+    # because the rule only exists in the opposite mode). Temporarily tag them with
+    # `"enzyme_math"="enzyme_custom"` while `EnzymeDetectReadonlyOrThrow` runs so
+    # `mayReadThroughCustomRule` does not infer `readnone`/`writeonly` on pointer
+    # arguments (e.g. GC roots) that the primal ignores but the outer rule reads.
+    temporarily_marked = LLVM.Function[]
+    for fn in mod.functions
+        isempty(fn.blocks) && continue
+        attrs = fn.function_attributes
+        if haskey(attrs, PRESERVEPRIMAL_ATTR_KIND) &&
+                haskey(attrs, "enzymejl_mi") &&
+                !haskey(attrs, "enzyme_math") &&
+                !haskey(attrs, "enzyme_custom_full_attributes")
+            push!(attrs, StringAttribute("enzyme_math", "enzyme_custom"))
+            push!(temporarily_marked, fn)
+        end
+    end
+    try
+        API.EnzymeDetectReadonlyOrThrow(mod)
+    finally
+        for fn in temporarily_marked
+            delete!(fn.function_attributes, "enzyme_math")
+        end
+    end
+    return nothing
+end
+
 function pre_attr!(mod::LLVM.Module, run_attr)
     if run_attr
         for fn in mod.functions
@@ -2244,76 +2274,29 @@ function pre_attr!(mod::LLVM.Module, run_attr)
                 continue
             end
 
-            if fn.linkage == LLVM.Linkage.Internal
-                push!(fn.function_attributes, StringAttribute("restorelinkage_internal"))
-                fn.linkage = LLVM.Linkage.External
-            end
-
-            if fn.linkage == LLVM.Linkage.Private
-                push!(fn.function_attributes, StringAttribute("restorelinkage_private"))
-                fn.linkage = LLVM.Linkage.External
-            end
-            continue
-
-            if !haskey(fn.function_attributes, :noinline)
-                push!(fn.function_attributes, EnumAttribute(:noinline))
-                push!(fn.function_attributes, StringAttribute("remove_noinline"))
-            end
-
-            if !haskey(fn.function_attributes, :optnone)
-                push!(fn.function_attributes, EnumAttribute(:optnone))
-                push!(fn.function_attributes, StringAttribute("remove_optnone"))
-            end
+            # `LLVM.Linkage.External` still has `isDefinitionExact() == true`, allowing
+            # LLVM's Attributor to propagate primal return values into callers (and
+            # delete readonly calls) before custom AD rules run. Temporarily mark the
+            # definition interposable (`LLVM.Linkage.WeakAny`) while Attributor runs.
+            push!(
+                fn.function_attributes,
+                StringAttribute("enzyme_restorelinkage", string(UInt(fn.linkage))),
+            )
+            fn.linkage = LLVM.Linkage.WeakAny
         end
     end
     return nothing
-
-    for fn in collect(mod.functions)
-        if isempty(fn.blocks)
-            continue
-        end
-        if fn.linkage != LLVM.Linkage.Internal &&
-                fn.linkage != LLVM.Linkage.Private
-            continue
-        end
-
-        fty = LLVM.FunctionType(fn)
-        nfn = LLVM.Function(mod, "enzyme_attr_prev_" * enzymefn.name, fty)
-        LLVM.IRBuilder() do builder
-            entry = BasicBlock(nfn, "entry")
-            position!(builder, LLVM.at_end(entry))
-            cv = call!(fn, [LLVM.UndefValue(ty) for ty in fty.parameters])
-            push!(res.argument_attributes[1], attr)
-            if fty.return_type == LLVM.VoidType()
-                ret!(builder)
-            else
-                ret!(builder, cv)
-            end
-        end
-    end
 end
 
 function post_attr!(mod::LLVM.Module, run_attr)
     if run_attr
         for fn in mod.functions
-            if haskey(fn.function_attributes, "restorelinkage_internal")
-                delete!(fn.function_attributes, "restorelinkage_internal")
-                fn.linkage = LLVM.Linkage.Internal
-            end
-
-            if haskey(fn.function_attributes, "restorelinkage_private")
-                delete!(fn.function_attributes, "restorelinkage_private")
-                fn.linkage = LLVM.Linkage.Private
-            end
-
-            if haskey(fn.function_attributes, "remove_noinline")
-                delete!(fn.function_attributes, :noinline)
-                delete!(fn.function_attributes, "remove_noinline")
-            end
-
-            if haskey(fn.function_attributes, "remove_optnone")
-                delete!(fn.function_attributes, :optnone)
-                delete!(fn.function_attributes, "remove_optnone")
+            for attr in collect(fn.function_attributes)
+                if isa(attr, LLVM.StringAttribute) && attr.kind == "enzyme_restorelinkage"
+                    orig_link = LLVM.Linkage.T(parse(UInt, attr.value))
+                    delete!(fn.function_attributes, attr)
+                    fn.linkage = orig_link
+                end
             end
         end
     end
@@ -2611,7 +2594,8 @@ function propagate_returned!(mod::LLVM.Module)
             # Don't bother with functions we're about to delete anyways
             if has_user
                 for (i, arg) in enumerate(fn.parameters)
-                    if any(
+                    if !prevent &&
+                            any(
                             attr.kind == RETURNED_ATTR_KIND for
                                 attr in collect(fn.parameter_attributes[i])
                         )
@@ -2898,7 +2882,8 @@ function propagate_returned!(mod::LLVM.Module)
                 end
             end
             #if the function return has no users whatsoever, remove it
-            if argn === nothing &&
+            if !prevent &&
+                    argn === nothing &&
                     !hasAnyUse &&
                     fn.function_type.return_type != LLVM.VoidType()
                 argn = -1
@@ -3433,9 +3418,11 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
         LLVM.run!(pb, mod)
     end
     propagate_returned!(mod)
+    if RunAttributor[]
+        detect_readonly_or_throw!(mod)
+    end
     pre_attr!(mod, RunAttributor[])
     if RunAttributor[]
-        API.EnzymeDetectReadonlyOrThrow(mod)
         LLVM.@dispose pb = PassBuilder() begin
             register!(pb, EnzymeAttributorPass())
             add!(pb, ModulePassManager()) do mpm
@@ -3466,8 +3453,8 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
         end
         LLVM.run!(pb, mod)
     end
-    API.EnzymeDetectReadonlyOrThrow(mod)
     post_attr!(mod, RunAttributor[])
+    detect_readonly_or_throw!(mod)
     propagate_returned!(mod)
 
     for u in rwfunc.users

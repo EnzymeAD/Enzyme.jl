@@ -1669,6 +1669,16 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         return
     else
         strip_custom_rule_attrs!(llvmfn)
+        has_other_rule = if mode == API.DEM_ForwardMode
+            cached_has_rrule(specTypes, world, method_table)
+        else
+            cached_has_frule(specTypes, world, method_table)
+        end
+        if has_other_rule
+            push!(llvmfn.function_attributes, StringAttribute(PRESERVEPRIMAL_ATTR_KIND, "*"))
+        elseif haskey(llvmfn.function_attributes, PRESERVEPRIMAL_ATTR_KIND)
+            delete!(llvmfn.function_attributes, PRESERVEPRIMAL_ATTR_KIND)
+        end
     end
 
 
@@ -5422,7 +5432,11 @@ end
 # forward-over-reverse through a function with an `rrule` but no `frule`, or vice
 # versa) does not dispatch to a nonexistent rule in the outer mode; the outer
 # compilation's `set_module_types!` re-applies `"enzyme_custom"` if and only if a
-# rule exists for the outer mode.
+# rule exists for the outer mode. Keep `PRESERVEPRIMAL_ATTR_KIND` on `enzymejl_mi`
+# functions until `post_optimize!` (after `autodiff_cache` captures the pre-postopt
+# bitcode) so `fixup_callconv!`'s `removeDeadArgs!` does not strip unused or
+# constant-propagated parameters from functions that an outer differentiation may
+# dispatch to a custom rule.
 function strip_custom_rule_attrs!(fn::LLVM.Function)
     attributes = fn.function_attributes
     had_custom = false
@@ -5434,12 +5448,13 @@ function strip_custom_rule_attrs!(fn::LLVM.Function)
             had_custom = true
         end
     end
-    if had_custom
-        for fattr in collect(attributes)
-            if isa(fattr, LLVM.StringAttribute) && fattr.kind == PRESERVEPRIMAL_ATTR_KIND
-                delete!(attributes, fattr)
-            end
-        end
+    # Enzyme clones may inherit `PRESERVEPRIMAL_ATTR_KIND` from a cross-mode
+    # primal without carrying `enzymejl_mi`; they cannot dispatch to custom
+    # rules, so drop it from such clones.
+    if !isempty(fn.blocks) &&
+            !haskey(attributes, "enzymejl_mi") &&
+            haskey(attributes, PRESERVEPRIMAL_ATTR_KIND)
+        delete!(attributes, PRESERVEPRIMAL_ATTR_KIND)
     end
     return had_custom
 end
@@ -7366,7 +7381,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         erase_memcpy_from_undef!(mod)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         force_recompute!(mod)
-        API.EnzymeDetectReadonlyOrThrow(mod)
+        detect_readonly_or_throw!(mod)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
             job,
