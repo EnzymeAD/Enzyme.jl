@@ -256,3 +256,21 @@ end
     wait(t2)
     @test autodiff(Reverse, f_const_wait_only, Active, Active(3.0), Const(t2))[1][1] ≈ 6.0
 end
+
+@testset "Threads.@spawn with post-task mutation of captured array" begin
+    function f_spawn_mutate_after(p)
+        local buf = copy(p)
+        local acc = zeros(eltype(p), length(p))
+        t = Threads.@spawn begin
+            for i in eachindex(buf)
+                acc[i] = buf[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        buf .= 0.0
+        return sum(acc)
+    end
+    p = [1.0, 2.0, 3.0]
+    @test Enzyme.gradient(Reverse, f_spawn_mutate_after, p)[1] ≈ [2.0, 4.0, 6.0]
+end

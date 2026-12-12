@@ -922,7 +922,8 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     mode = get_mode(gutils)
 
     uncacheable = get_uncacheable(gutils, orig)
-    ModifiedBetween = (uncacheable[1] != 0,)
+    fn_idx = offset === nothing ? 1 : offset + 1
+    ModifiedBetween = (uncacheable[fn_idx] != 0,)
 
 
     fn, post, ssize = newtask_operands(B, orig, gutils, offset)
