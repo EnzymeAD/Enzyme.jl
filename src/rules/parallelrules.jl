@@ -715,7 +715,11 @@ end
         push!(vals, tape)
     end
 
-    push!(vals, new_from_original(gutils, orig.arguments[end]))
+    lastarg = new_from_original(gutils, orig.arguments[end])
+    if mode == API.DEM_ReverseModeGradient
+        lastarg = lookup_value(gutils, lastarg, B)
+    end
+    push!(vals, lastarg)
 
     return refed, subfunc.name, dfuncT, vals, thunkTy, TapeType, copies
 end
