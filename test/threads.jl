@@ -19,6 +19,24 @@ end
     wait(task)
     @test x ≈ [9.0]
     @test dx ≈ [6.0]
+
+    # Batched forward mode: shadow is a tuple of the same task.
+    xb = [3.0]
+    dxb1 = [1.0]
+    dxb2 = [2.0]
+    dxb3 = [-0.5]
+    dts, tb = Enzyme.autodiff(
+        ForwardWithPrimal, task_square!, BatchDuplicated,
+        BatchDuplicated(xb, (dxb1, dxb2, dxb3))
+    )
+    @test tb isa Task
+    @test all(dt -> dt === tb, values(dts))
+    schedule(tb)
+    wait(tb)
+    @test xb ≈ [9.0]
+    @test dxb1 ≈ [6.0]
+    @test dxb2 ≈ [12.0]
+    @test dxb3 ≈ [-3.0]
 end
 
 @testset "Threads $(Threads.nthreads())" begin
@@ -273,4 +291,138 @@ end
     end
     p = [1.0, 2.0, 3.0]
     @test Enzyme.gradient(Reverse, f_spawn_mutate_after, p)[1] ≈ [2.0, 4.0, 6.0]
+end
+
+@testset "Batched Threads.@spawn (#4190)" begin
+    function f_spawn_wait(p)
+        local buf = zeros(eltype(p), length(p))
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                buf[i] = p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return sum(buf)
+    end
+    p0 = [1.0, 2.0, 3.0, 4.0]
+    @test Enzyme.gradient(Forward, Const(f_spawn_wait), p0)[1] ≈ 2 .* p0
+    @test Enzyme.gradient(set_runtime_activity(Forward), Const(f_spawn_wait), p0)[1] ≈ 2 .* p0
+
+    # Active-by-value closure capture in batched forward mode
+    function f_spawn_fwd_val(p)
+        a, b, c, d = p[1], p[2], p[3], p[4]
+        local acc = Ref(0.0)
+        t = Threads.@spawn begin
+            acc[] = a * b + c * d^2
+            nothing
+        end
+        wait(t)
+        return acc[]
+    end
+    pv = [2.0, 3.0, 4.0, 5.0]
+    @test Enzyme.gradient(Forward, Const(f_spawn_fwd_val), pv)[1] ≈ [3.0, 2.0, 25.0, 40.0]
+    @test Enzyme.gradient(set_runtime_activity(Forward), Const(f_spawn_fwd_val), pv)[1] ≈ [3.0, 2.0, 25.0, 40.0]
+
+    # Constant mutable vector captured in closure under runtime activity
+    function f_spawn_const_vec(v, c)
+        t = Threads.@spawn begin
+            for i in eachindex(c)
+                c[i] += 1.0
+            end
+            nothing
+        end
+        wait(t)
+        return sum(v) + sum(c)
+    end
+    v = [3.0, 4.0]
+    dv1 = [1.0, 0.0]
+    dv2 = [0.0, 1.0]
+    c1 = [1.0, 2.0]
+    dres = Enzyme.autodiff(
+        set_runtime_activity(Forward), f_spawn_const_vec,
+        BatchDuplicated(v, (dv1, dv2)), Const(c1)
+    )[1]
+    @test dres[1] ≈ 1.0
+    @test dres[2] ≈ 1.0
+    @test c1 ≈ [2.0, 3.0]
+
+    c2 = [1.0, 2.0]
+    dv_rev = zeros(2)
+    Enzyme.autodiff(
+        set_runtime_activity(Reverse), f_spawn_const_vec,
+        Active, Duplicated(v, dv_rev), Const(c2)
+    )
+    @test dv_rev ≈ [1.0, 1.0]
+    @test c2 ≈ [2.0, 3.0]
+
+    # Batched reverse mode with Threads.@spawn
+    function f_spawn_rev!(dst, p)
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                dst[i] = p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return nothing
+    end
+    pr = [1.0, 2.0, 3.0]
+    dp1 = zeros(3)
+    dp2 = zeros(3)
+    dst = zeros(3)
+    ddst1 = [1.0, 0.0, 2.0]
+    ddst2 = [0.0, 3.0, -1.0]
+    Enzyme.autodiff(
+        Reverse, f_spawn_rev!, Const,
+        BatchDuplicated(dst, (ddst1, ddst2)), BatchDuplicated(pr, (dp1, dp2))
+    )
+    @test dst ≈ [1.0, 4.0, 9.0]
+    @test dp1 ≈ [2.0, 0.0, 12.0]
+    @test dp2 ≈ [0.0, 12.0, -6.0]
+
+    # Batched reverse mode with mixed-activity closure (BatchMixedDuplicated)
+    function f_spawn_mixed_batch!(dst, a::Float64, p)
+        t = Threads.@spawn begin
+            for i in eachindex(p)
+                dst[i] = a * p[i]^2
+            end
+            nothing
+        end
+        wait(t)
+        return nothing
+    end
+    pm = [1.0, 2.0, 3.0]
+    dpm1 = zeros(3)
+    dpm2 = zeros(3)
+    dstm = zeros(3)
+    ddstm1 = [1.0, 0.0, 2.0]
+    ddstm2 = [0.0, 3.0, -1.0]
+    res_m = Enzyme.autodiff(
+        Reverse, f_spawn_mixed_batch!, Const,
+        BatchDuplicated(dstm, (ddstm1, ddstm2)), Active(2.0), BatchDuplicated(pm, (dpm1, dpm2))
+    )
+    @test dstm ≈ [2.0, 8.0, 18.0]
+    @test res_m[1][2][1] ≈ 19.0
+    @test res_m[1][2][2] ≈ 3.0
+    @test dpm1 ≈ [4.0, 0.0, 24.0]
+    @test dpm2 ≈ [0.0, 24.0, -12.0]
+
+    # Jacobian in batched forward and reverse modes
+    function f_spawn_jac(p)
+        local res = zeros(eltype(p), 2)
+        t1 = Threads.@spawn begin
+            res[1] = p[1]^2 + 3.0 * p[2]
+            nothing
+        end
+        t2 = Threads.@spawn begin
+            res[2] = p[1] * p[2]^2
+            nothing
+        end
+        wait(t1)
+        wait(t2)
+        return res
+    end
+    @test Enzyme.jacobian(set_runtime_activity(Forward), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Reverse), f_spawn_jac, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
 end

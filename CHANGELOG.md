@@ -19,6 +19,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Batched forward and reverse differentiation (`width > 1`, including `Enzyme.gradient(Forward, ...)` and `Enzyme.jacobian`) through `Task` creation / `Threads.@spawn` (`jl_new_task`, `Core._task`, `jl_set_task_threadpoolid`, `Base.enq_work`, `Base.wait`) [#4190].
 - Julia 1.14: index `uncacheable` at `offset + 1` (the task closure operand) instead of `1` in `common_newtask_augfwd` for `Core._task`.
 - Skip reverse-mode `enq_work` and `wait` shadow operations when the call or `Task` argument is constant, avoiding `schedule: Task not runnable` and missing `jl_enq_work` errors for `Const` tasks.
 - A `TypeError` in `ccall` when differentiating a callable object annotated with `BatchMixedDuplicated` (`enzyme_call` checked `F_ABI <: BatchMixedDuplicated` instead of `FA <: BatchMixedDuplicated`).
@@ -66,3 +67,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
 [#4150]: https://github.com/EnzymeAD/Enzyme.jl/issues/4150
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
+[#4190]: https://github.com/EnzymeAD/Enzyme.jl/issues/4190
