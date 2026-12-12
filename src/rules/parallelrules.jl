@@ -8,10 +8,17 @@ function runtime_newtask_fwd(
         ::Val{width},
     ) where {FT1, FT2, width, RuntimeActivity, StrongZero}
     FT = Core.Typeof(fn)
-    ghos = guaranteed_const(FT)
+    const_fn = dfn === nothing || guaranteed_const(FT)
+    FA = if const_fn
+        Const{FT}
+    elseif width == 1
+        Duplicated{FT}
+    else
+        BatchDuplicated{FT, Int(width)}
+    end
     forward = thunk(
         Val(0),
-        (ghos ? Const : Duplicated){FT},
+        FA,
         Const,
         Tuple{},
         Val(API.DEM_ForwardMode),
@@ -24,7 +31,13 @@ function runtime_newtask_fwd(
         runtimeActivity,
         strongZero
     ) #=erriffuncwritten=#
-    ft = ghos ? Const(fn) : Duplicated(fn, dfn)
+    ft = if const_fn
+        Const(fn)
+    elseif width == 1
+        Duplicated(fn, dfn)
+    else
+        BatchDuplicated(fn, dfn)
+    end
     function fclosure()
         res = forward(ft)
         return res[1]
@@ -50,13 +63,20 @@ function runtime_newtask_augfwd(
     ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero}
     # TODO make this AD subcall type stable
     FT = Core.Typeof(fn)
-    ghos = guaranteed_const(FT)
-    FA = if ghos
-        Const{FT}
-    elseif dfn isa Base.RefValue && !(fn isa Base.RefValue)
-        MixedDuplicated{FT}
+    const_fn = dfn === nothing || guaranteed_const(FT)
+    is_mixed = if const_fn
+        false
+    elseif width == 1
+        dfn isa Base.RefValue && !(fn isa Base.RefValue)
     else
-        Duplicated{FT}
+        dfn isa Tuple && !isempty(dfn) && first(dfn) isa Base.RefValue && !(fn isa Base.RefValue)
+    end
+    FA = if const_fn
+        Const{FT}
+    elseif width == 1
+        is_mixed ? MixedDuplicated{FT} : Duplicated{FT}
+    else
+        is_mixed ? BatchMixedDuplicated{FT, Int(width)} : BatchDuplicated{FT, Int(width)}
     end
     forward, adjoint = thunk(
         Val(0),
@@ -73,12 +93,12 @@ function runtime_newtask_augfwd(
         runtimeActivity,
         strongZero
     ) #=erriffuncwritten=#
-    ft = if ghos
+    ft = if const_fn
         Const(fn)
-    elseif dfn isa Base.RefValue && !(fn isa Base.RefValue)
-        MixedDuplicated(fn, dfn)
+    elseif width == 1
+        is_mixed ? MixedDuplicated(fn, dfn) : Duplicated(fn, dfn)
     else
-        Duplicated(fn, dfn)
+        is_mixed ? BatchMixedDuplicated(fn, dfn) : BatchDuplicated(fn, dfn)
     end
     taperef = Ref{Any}()
 
@@ -865,6 +885,38 @@ function newtask_operands(B, orig, gutils, offset)
     return fn, post, ssize
 end
 
+function newtask_fn_shadow(B, orig, gutils, fn, width)
+    if is_constant_value(gutils, fn)
+        return unsafe_to_llvm(B, nothing)
+    end
+    inv_fn = invert_pointer(gutils, fn, B)
+    if width == 1
+        return inv_fn
+    end
+    dfns = LLVM.Value[extract_value!(B, inv_fn, idx - 1) for idx in 1:width]
+    dfn = emit_tuple!(B, dfns, enzyme_context())
+    if isa(dfn, LLVM.Instruction)
+        debug_from_orig!(gutils, dfn, orig)
+    end
+    return dfn
+end
+
+function store_task_shadow!(B, orig, gutils, shadowR, shadow, width)
+    if shadowR != C_NULL && unsafe_load(shadowR) != C_NULL
+        if width == 1
+            unsafe_store!(shadowR, shadow.ref)
+        else
+            ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
+            shadowres = UndefValue(ST)
+            for idx in 1:width
+                shadowres = insert_value!(B, shadowres, shadow, idx - 1)
+            end
+            unsafe_store!(shadowR, shadowres.ref)
+        end
+    end
+    return nothing
+end
+
 function common_newtask_fwd(offset, B, orig, gutils, normalR, shadowR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
@@ -873,12 +925,11 @@ function common_newtask_fwd(offset, B, orig, gutils, normalR, shadowR)
     width = get_width(gutils)
     mode = get_mode(gutils)
 
-
     fn, post, ssize = newtask_operands(B, orig, gutils, offset)
     vals = LLVM.Value[
         unsafe_to_llvm(B, runtime_newtask_fwd),
         new_from_original(gutils, fn),
-        invert_pointer(gutils, fn, B),
+        newtask_fn_shadow(B, orig, gutils, fn, width),
         post,
         ssize,
         unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
@@ -890,9 +941,7 @@ function common_newtask_fwd(offset, B, orig, gutils, normalR, shadowR)
     debug_from_orig!(gutils, ntask, orig)
 
     # TODO: GC, ret
-    if shadowR != C_NULL
-        unsafe_store!(shadowR, ntask.ref)
-    end
+    store_task_shadow!(B, orig, gutils, shadowR, ntask, width)
 
     if normalR != C_NULL
         unsafe_store!(normalR, ntask.ref)
@@ -909,10 +958,6 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
-    normal =
-        (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
-    shadow =
-        (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) : nothing
 
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -925,12 +970,11 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     fn_idx = offset === nothing ? 1 : offset + 1
     ModifiedBetween = (uncacheable[fn_idx] != 0,)
 
-
     fn, post, ssize = newtask_operands(B, orig, gutils, offset)
     vals = LLVM.Value[
         unsafe_to_llvm(B, runtime_newtask_augfwd),
         new_from_original(gutils, fn),
-        invert_pointer(gutils, fn, B),
+        newtask_fn_shadow(B, orig, gutils, fn, width),
         post,
         ssize,
         unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
@@ -947,13 +991,13 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     sret = LLVM.addrspacecast!(B, sret, LLVM.PointerType(T_jlvalue, Derived))
     sret = LLVM.pointercast!(B, sret, LLVM.PointerType(AT, Derived))
 
-    if shadowR != C_NULL
+    if shadowR != C_NULL && unsafe_load(shadowR) != C_NULL
         shadow = LLVM.load!(
             B,
             T_prjlvalue,
             LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(1)]),
         )
-        unsafe_store!(shadowR, shadow.ref)
+        store_task_shadow!(B, orig, gutils, shadowR, shadow, width)
     end
 
     if normalR != C_NULL
@@ -996,7 +1040,7 @@ end
     else
         for idx in 1:width
             nops = LLVM.Value[
-                extract_value(B, inv, idx - 1),
+                extract_value!(B, inv, idx - 1),
                 new_from_original(gutils, orig.operands[2]),
             ]
             valTys = API.CValueType[API.VT_Shadow, API.VT_Primal]
@@ -1073,6 +1117,9 @@ end
     end
     @assert waitfn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
+    if get_width(gutils) > 1
+        shadowtask = extract_value!(B, shadowtask, 0)
+    end
     cal = LLVM.call!(B, waitfn.function_type, waitfn, [shadowtask])
     debug_from_orig!(gutils, cal, orig)
     cal.callconv = orig.callconv
@@ -1140,6 +1187,9 @@ end
     end
     @assert enq_work_fn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
+    if get_width(gutils) > 1
+        shadowtask = extract_value!(B, shadowtask, 0)
+    end
     cal = LLVM.call!(B, enq_work_fn.function_type, enq_work_fn, [shadowtask])
     debug_from_orig!(gutils, cal, orig)
     cal.callconv = orig.callconv
