@@ -246,6 +246,24 @@ end
     test_scalar(Base.inv, 3.0 + 4.0im)
 end
 
+@testset "Complex{Float32} inv, 1/z and sqrt" begin
+    z = ComplexF32(0.7, -0.4)
+    x = 1.3f0
+    # derivatives of f at w, as the holomorphic derivative
+    for (f, df) in ((inv, w -> -inv(w)^2), (w -> 1 / w, w -> -inv(w)^2), (sqrt, w -> inv(2 * sqrt(w))))
+        fwd = autodiff(ForwardWithPrimal, f, Duplicated, Duplicated(z, one(z)))
+        @test fwd[1] ≈ df(z)
+        @test fwd[2] ≈ f(z)
+        rev = autodiff(ReverseHolomorphicWithPrimal, f, Active, Active(z))
+        @test rev[1][1] ≈ df(z)
+        @test rev[2] ≈ f(z)
+        # The Complex{Float32} value is built inside the differentiated function.
+        g(t) = f(z * t)
+        @test autodiff(Forward, g, Duplicated(x, 1.0f0))[1] ≈ df(z * x) * z
+        @test autodiff(Reverse, t -> real(g(t)), Active, Active(x))[1][1] ≈ real(df(z * x) * z)
+    end
+end
+
 abstract type AbsFwdType end
 
 # Two copies of the same type.
