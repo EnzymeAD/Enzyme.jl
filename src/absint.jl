@@ -678,6 +678,8 @@ function abs_typeof(
                 ("ijl_box_uint32", UInt32),
                 ("jl_box_float32", Float32),
                 ("ijl_box_float32", Float32),
+                ("jl_box_float64", Float64),
+                ("ijl_box_float64", Float64),
                 ("jl_box_char", Char),
                 ("ijl_box_char", Char),
                 ("jl_specializations_get_linfo", Core.MethodInstance),
