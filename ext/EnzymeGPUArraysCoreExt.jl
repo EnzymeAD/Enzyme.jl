@@ -36,7 +36,7 @@ end
     end
 end
 
-@inline function onehot(x::AbstractArray, start::Int, endl::Int)
+@inline function Enzyme.onehot(x::AbstractGPUArray, start::Int, endl::Int)
     # Enzyme.onehot_internal(Enzyme.zerosetfn, x, start-1, endl-start+1)
     return ntuple(Val(endl - start + 1)) do i
         Base.@_inline_meta
