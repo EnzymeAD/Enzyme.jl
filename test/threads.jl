@@ -471,3 +471,238 @@ end
         @test res[3] ≈ 2 * sum(x .^ 2)
     end
 end
+
+@testset "Base.sync_end / @sync ($(Threads.nthreads()))" begin
+    function f_sync(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            for i in eachindex(x)
+                Threads.@spawn begin
+                    y[i] = x[i]^2
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+
+    x = [1.0, 2.0, 3.0, 4.0]
+    @test Enzyme.gradient(Forward, f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(set_runtime_activity(Forward), f_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(set_runtime_activity(Reverse), f_sync, x)[1] ≈ 2 .* x
+
+    dx_primal = zero(x)
+    _, primal = autodiff(ReverseWithPrimal, f_sync, Active, Duplicated(copy(x), dx_primal))
+    @test primal ≈ sum(abs2, x)
+    @test dx_primal ≈ 2 .* x
+
+    # Batched forward and reverse mode
+    function f_sync!(dst, p)
+        @sync begin
+            for i in eachindex(p)
+                Threads.@spawn begin
+                    dst[i] = p[i]^2
+                    nothing
+                end
+            end
+        end
+        return nothing
+    end
+
+    p = [1.0, 2.0, 3.0]
+    dst = zeros(3)
+    ddst1 = [1.0, 0.0, 2.0]
+    ddst2 = [0.0, 3.0, -1.0]
+    dp1 = zeros(3)
+    dp2 = zeros(3)
+    autodiff(
+        Reverse, f_sync!, Const,
+        BatchDuplicated(dst, (ddst1, ddst2)),
+        BatchDuplicated(p, (dp1, dp2)),
+    )
+    @test dst ≈ [1.0, 4.0, 9.0]
+    @test dp1 ≈ [2.0, 0.0, 12.0]
+    @test dp2 ≈ [0.0, 12.0, -6.0]
+
+    dstf = zeros(3)
+    ddstf1 = zeros(3)
+    ddstf2 = zeros(3)
+    autodiff(
+        Forward, f_sync!, Const,
+        BatchDuplicated(dstf, (ddstf1, ddstf2)),
+        BatchDuplicated(p, ([1.0, 0.0, 2.0], [0.0, 3.0, -1.0])),
+    )
+    @test dstf ≈ [1.0, 4.0, 9.0]
+    @test ddstf1 ≈ [2.0, 0.0, 12.0]
+    @test ddstf2 ≈ [0.0, 12.0, -6.0]
+
+    # Jacobians (batched forward and reverse with and without runtime activity)
+    function f_sync_vec(p)
+        out = zeros(eltype(p), 2)
+        @sync begin
+            Threads.@spawn begin
+                out[1] = p[1]^2 + 3.0 * p[2]
+                nothing
+            end
+            Threads.@spawn begin
+                out[2] = p[1] * p[2]^2
+                nothing
+            end
+        end
+        return out
+    end
+    @test Enzyme.jacobian(Forward, f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(Reverse, f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Forward), f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+    @test Enzyme.jacobian(set_runtime_activity(Reverse), f_sync_vec, [2.0, 3.0])[1] ≈ [4.0 3.0; 9.0 12.0]
+
+    # Mixed active and constant tasks in the same @sync
+    function f_sync_mixed(x, logvec)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            Threads.@spawn begin
+                logvec[1] += 1
+                nothing
+            end
+            for i in eachindex(x)
+                Threads.@spawn begin
+                    y[i] = x[i]^3
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        logvec = [0]
+        dx = zeros(3)
+        autodiff(mode, f_sync_mixed, Active, Duplicated([1.0, 2.0, 3.0], dx), Const(logvec))
+        @test dx ≈ [3.0, 12.0, 27.0]
+        @test logvec == [1]
+    end
+
+    # All-constant @sync (Const channel)
+    function f_sync_const(x, logvec)
+        @sync begin
+            Threads.@spawn begin
+                logvec[1] += 1
+                nothing
+            end
+        end
+        return sum(abs2, x)
+    end
+    for mode in (Forward, Reverse)
+        logvec = [0]
+        if mode === Forward
+            @test autodiff(Forward, f_sync_const, Duplicated([1.0, 2.0, 3.0], [1.0, 1.0, 1.0]), Const(logvec))[1] ≈ 12.0
+        else
+            dx = zeros(3)
+            autodiff(Reverse, f_sync_const, Active, Duplicated([1.0, 2.0, 3.0], dx), Const(logvec))
+            @test dx ≈ [2.0, 4.0, 6.0]
+        end
+        @test logvec == [1]
+    end
+
+    # @sync with @async (sticky tasks)
+    function f_sync_async(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            for i in eachindex(x)
+                @async begin
+                    y[i] = x[i]^2
+                    nothing
+                end
+            end
+        end
+        return sum(y)
+    end
+    @test Enzyme.gradient(Forward, f_sync_async, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_sync_async, x)[1] ≈ 2 .* x
+
+    # Nested @sync inside Threads.@spawn
+    function f_nested_sync(x)
+        y = zeros(eltype(x), length(x))
+        @sync begin
+            Threads.@spawn begin
+                @sync begin
+                    for i in eachindex(x)
+                        Threads.@spawn begin
+                            y[i] = x[i]^2
+                            nothing
+                        end
+                    end
+                end
+                nothing
+            end
+        end
+        return sum(y)
+    end
+    @test Enzyme.gradient(Forward, f_nested_sync, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_nested_sync, x)[1] ≈ 2 .* x
+
+    # Dead-branch @sync
+    function f_dead_sync(x, do_sync::Bool)
+        y = zeros(eltype(x), length(x))
+        if do_sync
+            @sync begin
+                for i in eachindex(x)
+                    Threads.@spawn begin
+                        y[i] = x[i]^2
+                        nothing
+                    end
+                end
+            end
+        else
+            for i in eachindex(x)
+                y[i] = x[i]^2
+            end
+        end
+        return sum(y)
+    end
+    for flag in (false, true)
+        dx = zero(x)
+        autodiff(Reverse, f_dead_sync, Active, Duplicated(copy(x), dx), Const(flag))
+        @test dx ≈ 2 .* x
+    end
+
+    # Exception propagation inside @sync
+    function f_sync_throw(x)
+        @sync begin
+            Threads.@spawn begin
+                if x[1] < 0
+                    error("boom")
+                end
+                nothing
+            end
+        end
+        return sum(abs2, x)
+    end
+    @test_throws CompositeException Enzyme.gradient(Forward, f_sync_throw, [-1.0, 2.0])
+    @test_throws CompositeException Enzyme.gradient(Reverse, f_sync_throw, [-1.0, 2.0])
+
+    # Runtime-inactive channel (dc === c) and non-Task waitables
+    function f_sync_chan(c, x)
+        Base.sync_end(c)
+        return x^2
+    end
+    for mode in (set_runtime_activity(Forward), set_runtime_activity(Reverse))
+        c_rt = Channel(Inf)
+        put!(c_rt, Threads.@spawn nothing)
+        if mode isa ForwardMode
+            @test autodiff(mode, f_sync_chan, Duplicated(c_rt, c_rt), Duplicated(3.0, 1.0))[1] ≈ 6.0
+        else
+            @test autodiff(mode, f_sync_chan, Active, Duplicated(c_rt, c_rt), Active(3.0))[1][2] ≈ 6.0
+        end
+        @test !isopen(c_rt)
+    end
+
+    c_ev = Channel(Inf)
+    dc_ev = Channel(Inf)
+    ev = Base.Event()
+    notify(ev)
+    put!(c_ev, ev)
+    put!(dc_ev, ev)
+    @test autodiff(Reverse, f_sync_chan, Active, Duplicated(c_ev, dc_ev), Active(3.0))[1][2] ≈ 6.0
+    @test !isopen(c_ev)
+end
