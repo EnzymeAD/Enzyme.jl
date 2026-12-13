@@ -775,3 +775,82 @@ function EnzymeRules.reverse(
     end
     return (nothing,)
 end
+
+# Base.sync_end
+#
+# In forward mode, `newtask_fwd` runs primal and all shadow lanes in a single
+# task (`shadow(t) === t`), so running `Base.sync_end(c.val)` suffices.
+#
+# In reverse mode, `newtask_augfwd` produces a primal task `ftask` and a shared
+# reverse task `rtask`, which `put!` pushes into `c` and its shadow channel(s).
+# Running `Base.sync_end(c.val)` in the augmented primal drains `c.val` while
+# leaving each shadow channel's `data` buffer intact (so preceding `put!`/`push!`
+# reverse passes such as `jl_array_grow_end_rev` on Julia 1.10 also see the
+# expected length).  The reverse pass enqueues each unstarted shadow `Task` in
+# reverse order via `Base.enq_work`.
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        c::Annotation{Channel{Any}},
+    )
+    Base.sync_end(c.val)
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        c::Annotation{Channel{Any}},
+    )
+    Base.sync_end(c.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        ::Nothing,
+        c::Const{Channel{Any}},
+    )
+    return (nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.sync_end)},
+        ::Type{<:Const},
+        ::Nothing,
+        c::Annotation{Channel{Any}},
+    )
+    if EnzymeRules.width(config) == 1
+        dc = c.dval
+        if !(EnzymeRules.runtime_activity(config) && dc === c.val)
+            for i in length(dc.data):-1:1
+                rt = dc.data[i]
+                if rt isa Task && !istaskstarted(rt)
+                    Base.enq_work(rt)
+                end
+            end
+        end
+    else
+        seen = Task[]
+        for b in 1:EnzymeRules.width(config)
+            dc = c.dval[b]
+            if EnzymeRules.runtime_activity(config) && dc === c.val
+                continue
+            end
+            for i in length(dc.data):-1:1
+                rt = dc.data[i]
+                if rt isa Task && !istaskstarted(rt) && !any(t -> t === rt, seen)
+                    push!(seen, rt)
+                    Base.enq_work(rt)
+                end
+            end
+        end
+    end
+    return (nothing,)
+end
