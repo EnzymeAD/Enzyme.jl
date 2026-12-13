@@ -7,8 +7,13 @@ For releases up to and including v0.8.28, see the [GitHub releases](https://gith
 
 ## Unreleased
 
+### Added
+
+- `max_tape_fields`, `set_max_tape_fields`, and `clear_max_tape_fields` on `ReverseMode` and `ReverseModeSplit` to configure the scalar-field threshold above which Enzyme spills subcall tapes to heap memory.
+
 ### Fixed
 
+- Preserve `RuntimeActivity` and `StrongZero` in `clear_err_if_func_written(::ReverseModeSplit)`.
 - Julia 1.14.0-beta2: rules made with `@easy_rule` failed with `MethodError: no method matching iterate(::Nothing)`. The generated functions referred to their arguments `config` and `RTA` without `esc`.
 
 

@@ -338,7 +338,8 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
             FFIABI,
             Val(false),
             runtimeActivity,
-            strongZero
+            strongZero,
+            Val(-1)
         ) #=erriffuncwritten=#
 
         res = forward(dupClosure ? $dup : Const(f), args...)
@@ -545,6 +546,7 @@ function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs,
                 Val(false),
                 runtimeActivity,
                 strongZero,
+                maxTapeFields,
             ) #=erriffuncwritten=#
 
             (forward(dupClosure0 ? $dup : Const(f), args...)..., annotationA)
@@ -585,13 +587,14 @@ function func_runtime_generic_augfwd(N, Width)
                 activity::Type{Val{ActivityTup}},
                 runtimeActivity::Val{RuntimeActivity},
                 strongZero::Val{StrongZero},
+                maxTapeFields::Val{MaxTapeFields},
                 width::Val{$Width},
                 ModifiedBetween::Val{MB},
                 RT::Val{ReturnType},
                 f::F,
                 df::DF,
                 $(allargs...),
-            )::ReturnType where {ActivityTup, MB, ReturnType, RuntimeActivity, StrongZero, F, DF, $(typeargs...)}
+            )::ReturnType where {ActivityTup, MB, ReturnType, RuntimeActivity, StrongZero, MaxTapeFields, F, DF, $(typeargs...)}
             $body
         end
     end
@@ -601,13 +604,14 @@ end
         activity::Type{Val{ActivityTup}},
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         width::Val{Width},
         ModifiedBetween::Val{MB},
         RT::Val{ReturnType},
         f::F,
         df::DF,
         allargs...,
-    )::ReturnType where {ActivityTup, MB, RuntimeActivity, StrongZero, Width, ReturnType, F, DF}
+    )::ReturnType where {ActivityTup, MB, RuntimeActivity, StrongZero, MaxTapeFields, Width, ReturnType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
     _, _, primtypes, _, _, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs)
@@ -783,7 +787,8 @@ function body_runtime_generic_rev(
                 FFIABI,
                 Val(false),
                 runtimeActivity,
-                strongZero
+                strongZero,
+                maxTapeFields
             ) #=erriffuncwritten=#
 
             tup =
@@ -827,6 +832,7 @@ function func_runtime_generic_rev(N, Width, Atomic)
                 activity::Type{Val{ActivityTup}},
                 runtimeActivity::Val{RuntimeActivity},
                 strongZero::Val{StrongZero},
+                maxTapeFields::Val{MaxTapeFields},
                 width::Val{$Width},
                 ModifiedBetween::Val{MB},
                 atomic::Val{$Atomic},
@@ -834,7 +840,7 @@ function func_runtime_generic_rev(N, Width, Atomic)
                 f::F,
                 df::DF,
                 $(allargs...),
-            ) where {ActivityTup, RuntimeActivity, StrongZero, MB, TapeType, F, DF, $(typeargs...)}
+            ) where {ActivityTup, RuntimeActivity, StrongZero, MaxTapeFields, MB, TapeType, F, DF, $(typeargs...)}
             $body
         end
     end
@@ -844,6 +850,7 @@ end
         activity::Type{Val{ActivityTup}},
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         width::Val{Width},
         ModifiedBetween::Val{MB},
         atomic::Val{Atomic},
@@ -851,7 +858,7 @@ end
         f::F,
         df::DF,
         allargs...,
-    ) where {ActivityTup, MB, RuntimeActivity, StrongZero, Width, Atomic, TapeType, F, DF}
+    ) where {ActivityTup, MB, RuntimeActivity, StrongZero, MaxTapeFields, Width, Atomic, TapeType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
     _, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs)
@@ -1154,7 +1161,8 @@ function fwddiff_with_return(
         FFIABI,
         Val(false),
         runtimeActivity,
-        strongZero
+        strongZero,
+        Val(-1)
     )(
         fa,
         args...,
@@ -1311,6 +1319,7 @@ end
 function augfwd_with_return(
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         ::Val{width},
         ::Val{dupClosure0},
         ::Type{ReturnType},
@@ -1323,6 +1332,7 @@ function augfwd_with_return(
     )::ReturnType where {
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
         width,
         dupClosure0,
         ReturnType,
@@ -1388,7 +1398,8 @@ function augfwd_with_return(
             FFIABI,
             Val(false),
             runtimeActivity,
-            strongZero
+            strongZero,
+            maxTapeFields
         ) #=erriffuncwritten=#
         forward(fa, args...)
     else
@@ -1482,6 +1493,7 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
         tmpvals = augfwd_with_return(
             runtimeActivity,
             strongZero,
+            maxTapeFields,
             Val($Width),
             Val(ActivityTup[1]),
             ReturnType,
@@ -1507,13 +1519,14 @@ function func_runtime_iterate_augfwd(N, Width)
                 activity::Type{Val{ActivityTup}},
                 runtimeActivity::Val{RuntimeActivity},
                 strongZero::Val{StrongZero},
+                maxTapeFields::Val{MaxTapeFields},
                 width::Val{$Width},
                 ModifiedBetween::Val{MB},
                 RT::Val{ReturnType},
                 f::F,
                 df::DF,
                 $(allargs...),
-            ) where {ActivityTup, RuntimeActivity, StrongZero, MB, ReturnType, F, DF, $(typeargs...)}
+            ) where {ActivityTup, RuntimeActivity, StrongZero, MaxTapeFields, MB, ReturnType, F, DF, $(typeargs...)}
             $body
         end
     end
@@ -1523,13 +1536,14 @@ end
         activity::Type{Val{ActivityTup}},
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         width::Val{Width},
         ModifiedBetween::Val{MB},
         RT::Val{ReturnType},
         f::F,
         df::DF,
         allargs...,
-    ) where {ActivityTup, RuntimeActivity, StrongZero, MB, Width, ReturnType, F, DF}
+    ) where {ActivityTup, RuntimeActivity, StrongZero, MaxTapeFields, MB, Width, ReturnType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
     _, _, primtypes, _, _, wrapped, _, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs, true) #=iterate=#
@@ -1563,6 +1577,7 @@ end
 @generated function rev_with_return(
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         ::Val{width},
         ::Val{dupClosure0},
         ::Val{ModifiedBetween0},
@@ -1577,6 +1592,7 @@ end
     )::Nothing where {
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
         width,
         dupClosure0,
         ModifiedBetween0,
@@ -1716,7 +1732,8 @@ end
                 FFIABI,
                 Val(false),
                 runtimeActivity,
-                strongZero
+                strongZero,
+                maxTapeFields
             ) #=erriffuncwritten=#
 
             tup = if tape.shadow_return !== nothing
@@ -1796,6 +1813,7 @@ function body_runtime_iterate_rev(
         rev_with_return(
             runtimeActivity,
             strongZero,
+            maxTapeFields,
             Val($Width),
             Val(ActivityTup[1]),
             Val($(Expr(:call, concat, modbetween...))),
@@ -1836,13 +1854,15 @@ function func_runtime_iterate_rev(N, Width)
         function runtime_iterate_rev(
                 activity::Type{Val{ActivityTup}},
                 runtimeActivity::Val{RuntimeActivity},
+                strongZero::Val{StrongZero},
+                maxTapeFields::Val{MaxTapeFields},
                 width::Val{$Width},
                 ModifiedBetween::Val{MB},
                 tape::TapeType,
                 f::F,
                 df::DF,
                 $(allargs...),
-            ) where {ActivityTup, RuntimeActivity, MB, TapeType, F, DF, $(typeargs...)}
+            ) where {ActivityTup, RuntimeActivity, StrongZero, MaxTapeFields, MB, TapeType, F, DF, $(typeargs...)}
             $body
         end
     end
@@ -1852,13 +1872,14 @@ end
         activity::Type{Val{ActivityTup}},
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         width::Val{Width},
         ModifiedBetween::Val{MB},
         tape::TapeType,
         f::F,
         df::DF,
         allargs...,
-    ) where {ActivityTup, RuntimeActivity, StrongZero, MB, Width, TapeType, F, DF}
+    ) where {ActivityTup, RuntimeActivity, StrongZero, MaxTapeFields, MB, Width, TapeType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
     primargs, _, primtypes, _, _, wrapped, batchshadowargs, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs, true; reverse = true) #=iterate=#
@@ -1909,7 +1930,8 @@ function generic_setup(
         endcast = true,
         firstconst_after_tape = true,
         runtime_activity = true,
-        strong_zero = true
+        strong_zero = true,
+        max_tape_fields = true,
     )
     width = get_width(gutils)
     mode = get_mode(gutils)
@@ -2028,6 +2050,9 @@ function generic_setup(
     end
 
     pushfirst!(vals, unsafe_to_llvm(B, Val(Int(width))))
+    if max_tape_fields && mode != API.DEM_ForwardMode
+        pushfirst!(vals, unsafe_to_llvm(B, Val(get_max_tape_fields(gutils))))
+    end
     if strong_zero
         pushfirst!(vals, unsafe_to_llvm(B, Val(get_strong_zero(gutils))))
     end

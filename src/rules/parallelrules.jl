@@ -29,7 +29,8 @@ function runtime_newtask_fwd(
         FFIABI,
         Val(false),
         runtimeActivity,
-        strongZero
+        strongZero,
+        Val(-1)
     ) #=erriffuncwritten=#
     ft = if const_fn
         Const(fn)
@@ -58,9 +59,10 @@ function runtime_newtask_augfwd(
         ssize::Int,
         runtimeActivity::Val{RuntimeActivity},
         strongZero::Val{StrongZero},
+        maxTapeFields::Val{MaxTapeFields},
         ::Val{width},
         ::Val{ModifiedBetween},
-    ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero}
+    ) where {FT1, FT2, width, ModifiedBetween, RuntimeActivity, StrongZero, MaxTapeFields}
     # TODO make this AD subcall type stable
     FT = Core.Typeof(fn)
     const_fn = dfn === nothing || guaranteed_const(FT)
@@ -91,7 +93,8 @@ function runtime_newtask_augfwd(
         FFIABI,
         Val(false),
         runtimeActivity,
-        strongZero
+        strongZero,
+        maxTapeFields
     ) #=erriffuncwritten=#
     ft = if const_fn
         Const(fn)
@@ -339,6 +342,7 @@ end
                 false,
                 get_runtime_activity(gutils),
                 get_strong_zero(gutils),
+                -1,
             ) #=ErrIfFuncWritten=#
             ejob = Compiler.CompilerJob(
                 mi2,
@@ -400,6 +404,7 @@ end
                 false,
                 get_runtime_activity(gutils),
                 get_strong_zero(gutils),
+                get_max_tape_fields(gutils),
             ) #=ErrIfFuncWritten=#
             ejob = Compiler.CompilerJob(
                 mi2,
@@ -983,6 +988,7 @@ function common_newtask_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
         ssize,
         unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
         unsafe_to_llvm(B, Val(get_strong_zero(gutils))),
+        unsafe_to_llvm(B, Val(get_max_tape_fields(gutils))),
         unsafe_to_llvm(B, Val(width)),
         unsafe_to_llvm(B, Val(ModifiedBetween)),
     ]

@@ -220,6 +220,7 @@ function EnzymeCreatePrimalAndGradient(
         uncacheable_args,
         augmented,
         atomicAdd,
+        maxTapeFields = -1,
     )
     freeMemory = true
     subsequent_calls_may_write = mode != DEM_ReverseModeCombined
@@ -250,6 +251,7 @@ function EnzymeCreatePrimalAndGradient(
             Csize_t,
             EnzymeAugmentedReturnPtr,
             UInt8,
+            Int64,
         ),
         logic,
         C_NULL,
@@ -274,6 +276,7 @@ function EnzymeCreatePrimalAndGradient(
         length(uncacheable_args),
         augmented,
         atomicAdd,
+        Int64(maxTapeFields),
     )
 end
 
@@ -370,6 +373,7 @@ function EnzymeCreateAugmentedPrimal(
         strongZero,
         width,
         atomicAdd,
+        maxTapeFields = -1,
     )
     subsequent_calls_may_write = true
     return ccall(
@@ -397,6 +401,7 @@ function EnzymeCreateAugmentedPrimal(
             UInt8,
             Cuint,
             UInt8,
+            Int64,
         ),
         logic,
         C_NULL,
@@ -419,6 +424,7 @@ function EnzymeCreateAugmentedPrimal(
         strongZero,
         width,
         atomicAdd,
+        Int64(maxTapeFields),
     )
 end
 
@@ -611,6 +617,13 @@ EnzymeGradientUtilsGetAtomicAdd(gutils) =
     (EnzymeGradientUtilsRef,),
     gutils,
 ) != 0
+EnzymeGradientUtilsGetMaxTapeFields(gutils) =
+    ccall(
+    (:EnzymeGradientUtilsGetMaxTapeFields, libEnzyme),
+    Int64,
+    (EnzymeGradientUtilsRef,),
+    gutils,
+)
 EnzymeGradientUtilsNewFromOriginal(gutils, val) = ccall(
     (:EnzymeGradientUtilsNewFromOriginal, libEnzyme),
     LLVMValueRef,
