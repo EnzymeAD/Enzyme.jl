@@ -3569,6 +3569,49 @@ function replace_builtin_fptr!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     return changed
 end
 
+function annotate_field_index_range!(
+        mod::LLVM.Module,
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )
+    changed = false
+    for fname in ("jl_field_index", "ijl_field_index")
+        haskey(mod.functions, fname) || continue
+        fn = mod.functions[fname]
+        for inst in fn.users
+            inst isa LLVM.CallInst || continue
+            inst.called_operand == fn || continue
+            haskey(inst.metadata, LLVM.MD_range) && continue
+            ret_ty = inst.value_type
+            (ret_ty isa LLVM.IntegerType && LLVM.width(ret_ty) == 32) || continue
+            length(inst.operands) >= 4 || continue
+            legal, T = absint(inst.operands[1], enzyme_ctx)
+            legal || continue
+            T = unbind(T)
+            (T isa DataType && Base.isconcretetype(T)) || continue
+            n = fieldcount(T)
+            err_arg = inst.operands[3]
+            throws_on_err = err_arg isa LLVM.ConstantInt &&
+                LLVM.width(err_arg.value_type) <= 64 &&
+                convert(Int64, err_arg) != 0
+            if throws_on_err
+                (0 < n < typemax(Int32)) || continue
+                lo = Int32(0)
+            else
+                (0 <= n < typemax(Int32)) || continue
+                lo = Int32(-1)
+            end
+            inst.metadata[LLVM.MD_range] = LLVM.MDNode(
+                LLVM.Metadata[
+                    LLVM.Metadata(LLVM.ConstantInt(ret_ty, lo)),
+                    LLVM.Metadata(LLVM.ConstantInt(ret_ty, Int32(n))),
+                ]
+            )
+            changed = true
+        end
+    end
+    return changed
+end
+
 function get_callee(inst::LLVM.CallInst)
     fn = inst.called_operand
     while true

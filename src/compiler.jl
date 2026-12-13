@@ -6933,6 +6933,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     # annotate
     replace_builtin_fptr!(mod, enzyme_ctx)
+    annotate_field_index_range!(mod, enzyme_ctx)
     annotate!(mod)
     for name in ("gpu_report_exception", "report_exception")
         if haskey(mod.functions, name)
