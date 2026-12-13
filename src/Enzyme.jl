@@ -151,7 +151,7 @@ modules the compilation emitted (`relocations`), and `bakes` says whether the
 back-end lets their host addresses into the code.
 
 A context belongs to a single `compile_unhooked` invocation, and holds the
-world age that compilation runs in. It is not passed as an argument:
+world age and `CompilerJob` (`job`) that compilation runs in. It is not passed as an argument:
 `compile_unhooked` binds it to the [`ENZYME_CONTEXT`](@ref) scoped value for
 the duration of the compilation, and everything running under it -- the rule
 handlers Enzyme calls back into, in particular -- reaches it with
@@ -161,6 +161,7 @@ returns.
 """
 mutable struct EnzymeContext
     world::UInt
+    job::Any
     modules_to_link::Vector{LLVM.Module}
     edges::Vector{Any}
     nested_cache::Dict{Core.MethodInstance, String}
@@ -171,8 +172,9 @@ mutable struct EnzymeContext
     inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
-    EnzymeContext(world::Integer) = new(
+    EnzymeContext(world::Integer, @nospecialize(job::Any = nothing)) = new(
         world,
+        job,
         LLVM.Module[],
         Any[],
         Dict{Core.MethodInstance, String}(),

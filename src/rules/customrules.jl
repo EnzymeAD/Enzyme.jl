@@ -1483,9 +1483,12 @@ end
             @nospecialize(functy::Type), @nospecialize(TT::Type), @nospecialize(relaxed::Type),
             world::UInt
         )
-        interp = Compiler.primal_interp_world(mode, world)
+        mt = Enzyme.active_method_table_view(world)
+        if mt === nothing
+            mt = Core.Compiler.method_table(Compiler.primal_interp_world(mode, world))
+        end
         sig = Tuple{functy, relaxed.parameters...}
-        result = Core.Compiler.findall(sig, Core.Compiler.method_table(interp); limit = -1)
+        result = Core.Compiler.findall(sig, mt; limit = -1)
         (result === nothing || result === missing) && return nothing, 0
 
         best = nothing
@@ -1693,7 +1696,7 @@ end
         pushfirst!(args, LLVM.ConstantInt(world))
         fwd_RT = Union{}
     else
-        fwd_RT = primal_return_type_world(Forward, world, fmi)
+        fwd_RT = invoke_return_type(fn.parent, fmi, get_mode(gutils), world)
     end
 
     fmi = fmi::Core.MethodInstance
@@ -1889,19 +1892,11 @@ function enzyme_custom_common_rev(
     mode = get_mode(gutils)
 
     @assert ami !== nothing
-    target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
-    interp = GPUCompiler.get_interpreter(
-        CompilerJob(ami, CompilerConfig(target, params; kernel = false), world),
-    )
     mod = orig.parent.parent.parent
 
     # The tape type comes from the augmented primal's return type. Take it
     # from the inference that produces the code `invoke_codegen!` calls.
-    aug_RT = native_return_type(mod, ami, world)
-    if aug_RT === nothing
-        aug_RT = return_type(interp, ami)
-    end
+    aug_RT = invoke_return_type(mod, ami, mode, world)
     aug_RT = aug_RT::Type
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
@@ -2003,10 +1998,7 @@ function enzyme_custom_common_rev(
             rev_RT = Union{}
             applicablefn = false
         else
-            rev_RT = native_return_type(mod, rmi, world)
-            if rev_RT === nothing
-                rev_RT = return_type(interp, rmi)
-            end
+            rev_RT = invoke_return_type(mod, rmi, mode, world)
         end
 
         rmi = rmi::Core.MethodInstance

@@ -2213,6 +2213,127 @@ const DumpPreNestedCheck = Ref(false)
 const DumpPreNestedOpt = Ref(false)
 const DumpPostNestedOpt = Ref(false)
 
+function unwrap_enzyme_target(@nospecialize(target::GPUCompiler.AbstractCompilerTarget))
+    while target isa EnzymeTarget
+        target = target.target
+    end
+    return target
+end
+
+function unwrap_enzyme_params(@nospecialize(params::GPUCompiler.AbstractCompilerParams))
+    while params isa EnzymeCompilerParams
+        params = params.params
+    end
+    return params
+end
+
+function nested_compiler_job(
+        funcspec::Core.MethodInstance,
+        mode::API.CDerivativeMode,
+        world::UInt = enzyme_world(),
+        enzyme_ctx::EnzymeContext = enzyme_context(),
+    )
+    outer_job = enzyme_ctx.job
+    if outer_job !== nothing
+        outer_job = outer_job::CompilerJob
+        target = unwrap_enzyme_target(outer_job.config.target)
+        outer_params = unwrap_enzyme_params(outer_job.config.params)
+        params = outer_params isa PrimalCompilerParams ? PrimalCompilerParams(mode) : outer_params
+        toplevel = outer_job.config.toplevel
+        always_inline = outer_job.config.always_inline
+    else
+        target = DefaultCompilerTarget()
+        params = PrimalCompilerParams(mode)
+        toplevel = true
+        always_inline = false
+    end
+    config = CompilerConfig(
+        target,
+        params;
+        kernel = false,
+        libraries = true,
+        toplevel,
+        always_inline,
+        optimize = false,
+        cleanup = false,
+        only_entry = false,
+        validate = false,
+        entry_abi = :specfunc,
+    )
+    return CompilerJob(funcspec, config, world)
+end
+
+function target_machine_and_info(@nospecialize(target::GPUCompiler.AbstractCompilerTarget))
+    target_machine = GPUCompiler.llvm_machine(target)
+    target_info = if isdefined(GPUCompiler, :llvm_targetinfo)
+        GPUCompiler.llvm_targetinfo(target)
+    else
+        nothing
+    end
+    return target_machine, target_info
+end
+
+function set_exception_linkage!(mod::LLVM.Module, linkage)
+    for name in ("gpu_report_exception", "report_exception")
+        if haskey(mod.functions, name)
+            exc = mod.functions[name]
+            if !isempty(exc.blocks)
+                exc.linkage = linkage
+            end
+        end
+    end
+    return nothing
+end
+
+function restore_custom_linkage!(mod::LLVM.Module, custom::Dict{String, LLVM.Linkage.T})
+    for (fname, lnk) in custom
+        haskey(mod.functions, fname) || continue
+        f = mod.functions[fname]
+        f.linkage = lnk
+        delete!(f.function_attributes, :noinline)
+    end
+    return nothing
+end
+
+function early_optimize!(
+        mod::LLVM.Module,
+        @nospecialize(job::CompilerJob),
+        target_machine,
+        target_info,
+        enzyme_ctx::EnzymeContext;
+        dump_pre_opt::Bool = false,
+        unfold_root_phis::Bool = false,
+    )
+    replace_builtin_fptr!(mod, enzyme_ctx)
+    annotate!(mod)
+    set_exception_linkage!(mod, LLVM.Linkage.External)
+
+    if dump_pre_opt && DumpPreOpt[]
+        API.EnzymeDumpModuleRef(mod.ref)
+    end
+
+    optimize!(mod, target_machine, enzyme_ctx, target_info)
+
+    target = job.config.target
+    if target isa GPUCompiler.GCNCompilerTarget || target isa GPUCompiler.MetalCompilerTarget
+        GPUCompiler.optimize_module!(job, mod)
+    end
+
+    if unfold_root_phis
+        # The Julia pipeline above folds a phi of loaded roots into a load through a
+        # phi of the root arrays; undo that before Enzyme promotes the allocas among
+        # them (see `unfold_root_phi_loads!`).
+        for f in mod.functions
+            isempty(f.blocks) && continue
+            unfold_root_phi_loads!(f)
+        end
+    end
+
+    set_exception_linkage!(mod, LLVM.Linkage.Internal)
+    replace_nothing_loads!(mod)
+    return nothing
+end
+
 function nested_codegen!(
         mode::API.CDerivativeMode,
         mod::LLVM.Module,
@@ -2237,12 +2358,10 @@ function nested_codegen!(
 
     # 3) Use the MI to create the correct augmented fwd/reverse
     # TODO:
-    #  - GPU support
     #  - When OrcV2 only use a MaterializationUnit to avoid mutation of the module here
 
-    target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
-    job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
+    job = nested_compiler_job(funcspec, mode, world, enzyme_ctx)
+    target = job.config.target
 
     GPUCompiler.prepare_job!(job)
     otherMod, meta = emit_unresolved_llvm(job)
@@ -2266,7 +2385,7 @@ function nested_codegen!(
         LLVM.add!(pb, LLVM.ModulePassManager()) do mpm
             LLVM.add!(mpm, PreserveNVVMPass())
         end
-        LLVM.run!(pb, mod)
+        LLVM.run!(pb, otherMod)
     end
 
     if DumpPreNestedCheck[]
@@ -2282,10 +2401,16 @@ function nested_codegen!(
     # Skipped inline of blas
 
     run_enzyme = false
-    set_module_types!(interp, otherMod, nothing, job, edges, run_enzyme, mode, enzyme_ctx)
+    custom, _ = set_module_types!(interp, otherMod, nothing, job, edges, run_enzyme, mode, enzyme_ctx)
 
-    # Apply first stage of optimization's so that this module is at the same stage as `mod`
-    optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
+    # Apply first stage of optimizations so that this module is at the same stage as `mod`
+    target_machine, target_info = target_machine_and_info(target)
+    try
+        early_optimize!(otherMod, job, target_machine, target_info, enzyme_ctx)
+    finally
+        target_machine !== nothing && LLVM.dispose(target_machine)
+    end
+    restore_custom_linkage!(otherMod, custom)
 
     if DumpPostNestedOpt[]
         API.EnzymeDumpModuleRef(otherMod.ref)
@@ -2307,10 +2432,20 @@ function nested_codegen!(
     # Julia gave it, which other modules reuse (e.g. the slot `ccall_jl_n_threads_per_pool_0`
     # of a `ccall`), so make it local to the module. The Julia values it refers to by name are
     # declarations (see `make_slots_symbolic!`), and stay external.
-    for gv in Iterators.flatten((otherMod.functions, otherMod.globals))
-        (gv == lfn || isdeclaration(gv)) && continue
-        if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
-            gv.linkage = LLVM.API.LLVMInternalLinkage
+    # Device modules keep their globals: GPUCompiler binds its relocation records to them by name.
+    device_module = !(target isa GPUCompiler.NativeCompilerTarget)
+    for fn in otherMod.functions
+        (fn == lfn || isdeclaration(fn)) && continue
+        if !(fn.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
+            fn.linkage = LLVM.API.LLVMInternalLinkage
+        end
+    end
+    if !device_module
+        for gv in otherMod.globals
+            isdeclaration(gv) && continue
+            if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
+                gv.linkage = LLVM.API.LLVMInternalLinkage
+            end
         end
     end
 
@@ -6447,7 +6582,7 @@ end
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
-    mod, meta = @with ENZYME_CONTEXT => EnzymeContext(job.world) begin
+    mod, meta = @with ENZYME_CONTEXT => EnzymeContext(job.world, job) begin
         compile_unhooked_impl(output, job)
     end
     # A host derivative compiled on behalf of another job is linked into that job's module:
@@ -6658,8 +6793,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         @assert !isghostty(eltype(params.rt))
     end
 
-    primal_target = (job.config.target::EnzymeTarget).target
-    primal_params = (job.config.params::EnzymeCompilerParams).params
+    primal_job = nested_compiler_job(primal, mode, job.world, enzyme_ctx)
+    primal_target = primal_job.config.target
+    primal_params = primal_job.config.params
     if primal_target isa GPUCompiler.NativeCompilerTarget
         if !(primal_params isa PrimalCompilerParams)
             # XXX: This means mode is not propagated and rules are not applied for GPU code.
@@ -6668,20 +6804,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         # XXX: This means mode is not propagated and rules are not applied for GPU code.
     end
-    primal_config = CompilerConfig(
-        primal_target,
-        primal_params;
-        toplevel = config.toplevel,
-        always_inline = config.always_inline,
-        kernel = false,
-        libraries = true,
-        optimize = false,
-        cleanup = false,
-        only_entry = false,
-        validate = false,
-        entry_abi = :specfunc,
-    )
-    primal_job = CompilerJob(primal, primal_config, job.world)
     @safe_debug "Emit LLVM with" primal_job
     GPUCompiler.prepare_job!(primal_job)
     mod, meta = emit_unresolved_llvm(primal_job)
@@ -6911,72 +7033,21 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         )
     end
 
-    # if primal_job.config.target isa GPUCompiler.NativeCompilerTarget
-    #     target_machine = JIT.get_tm()
-    # else
-    target_machine = GPUCompiler.llvm_machine(job.config.target)
-    target_info = if isdefined(GPUCompiler, :llvm_targetinfo)
-        GPUCompiler.llvm_targetinfo(job.config.target)
-    else
-        nothing
-    end
+    target_machine, target_info = target_machine_and_info(job.config.target)
 
-    parallel = false
-    process_module = false
-    device_module = false
-    if primal_target isa GPUCompiler.NativeCompilerTarget
-        parallel = Base.Threads.nthreads() > 1
-    else
-        # All other targets are GPU targets
-        parallel = true
-        device_module = true
-
-        if primal_target isa GPUCompiler.GCNCompilerTarget ||
-                primal_target isa GPUCompiler.MetalCompilerTarget
-            process_module = true
-        end
-    end
-
-    # annotate
-    replace_builtin_fptr!(mod, enzyme_ctx)
-    annotate!(mod)
-    for name in ("gpu_report_exception", "report_exception")
-        if haskey(mod.functions, name)
-            exc = mod.functions[name]
-            if !isempty(exc.blocks)
-                exc.linkage = LLVM.Linkage.External
-            end
-        end
-    end
-
-    if DumpPreOpt[]
-        API.EnzymeDumpModuleRef(mod.ref)
-    end
+    device_module = !(primal_target isa GPUCompiler.NativeCompilerTarget)
+    parallel = device_module || Base.Threads.nthreads() > 1
 
     # Run early pipeline
-    optimize!(mod, target_machine, enzyme_ctx, target_info)
-
-    if process_module
-        GPUCompiler.optimize_module!(primal_job, mod)
-    end
-
-    # The Julia pipeline above folds a phi of loaded roots into a load through a
-    # phi of the root arrays; undo that before Enzyme promotes the allocas among
-    # them (see `unfold_root_phi_loads!`).
-    for f in mod.functions
-        isempty(f.blocks) && continue
-        unfold_root_phi_loads!(f)
-    end
-
-    for name in ("gpu_report_exception", "report_exception")
-        if haskey(mod.functions, name)
-            exc = mod.functions[name]
-            if !isempty(exc.blocks)
-                exc.linkage = LLVM.Linkage.Internal
-            end
-        end
-    end
-    replace_nothing_loads!(mod)
+    early_optimize!(
+        mod,
+        primal_job,
+        target_machine,
+        target_info,
+        enzyme_ctx;
+        dump_pre_opt = true,
+        unfold_root_phis = true,
+    )
 
     seen = TypeTreeTable()
     T_jlvalue = LLVM.StructType(LLVMType[])
@@ -7502,12 +7573,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     internalize_imported_thunks!(mod)
     strip_custom_rule_attrs!(mod)
 
-    for (fname, lnk) in custom
-        haskey(mod.functions, fname) || continue
-        f = mod.functions[fname]
-        f.linkage = lnk
-        delete!(f.function_attributes, :noinline)
-    end
+    restore_custom_linkage!(mod, custom)
     for fname in
         ["__enzyme_float", "__enzyme_double", "__enzyme_integer", "__enzyme_pointer"]
         haskey(mod.functions, fname) || continue

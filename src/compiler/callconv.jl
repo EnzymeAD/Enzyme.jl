@@ -408,7 +408,14 @@ Say if functions called from `mod` may be bound to natively compiled code (see
 precompilation, and only for modules that target the host.
 """
 function native_invoke_available(mod::LLVM.Module)::Bool
-    return !generating_output() && module_targets_host(mod)
+    !generating_output() && module_targets_host(mod) || return false
+    if isassigned(ENZYME_CONTEXT)
+        job = ENZYME_CONTEXT[].job
+        if job !== nothing && !all(mt -> mt === GPUCompiler.GLOBAL_METHOD_TABLE, method_tables(GPUCompiler.method_table_view(job)))
+            return false
+        end
+    end
+    return true
 end
 
 """
@@ -545,6 +552,20 @@ function native_return_type(mod::LLVM.Module, mi::Core.MethodInstance, world::UI
     native = native_codeinst(mod, mi, world)
     native === nothing && return nothing
     return native[1].rettype
+end
+
+"""
+    invoke_return_type(mod::LLVM.Module, mi::MethodInstance, mode::API.CDerivativeMode, world::UInt) -> Type
+
+Return the inferred return type of `mi` from whichever compiler path [`invoke_codegen!`](@ref)
+uses for it: the native `CodeInstance` when bound natively, or the interpreter of
+[`nested_compiler_job`](@ref) otherwise.
+"""
+function invoke_return_type(mod::LLVM.Module, mi::Core.MethodInstance, mode::API.CDerivativeMode, world::UInt)::Type
+    rt = native_return_type(mod, mi, world)
+    rt !== nothing && return rt
+    interp = GPUCompiler.get_interpreter(nested_compiler_job(mi, mode, world))
+    return return_type(interp, mi)
 end
 
 """
