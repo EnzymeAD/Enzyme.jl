@@ -110,6 +110,14 @@ module KWReverseRules
     @test autodiff(Reverse, g4, Active(2.0), Const(42.0))[1][1] ≈ 42004.0
     @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Reverse, g4, Active(2.0), Active(42.0))[1]
 
+    # Issue #4094: non-constant kwargs NamedTuple with inline roots (Julia 1.12+)
+    g_kw_rooted(x, v) = f_kw(x; vec = v, flag = true)
+    g_kw_str_scale(x, s) = f_kw(x; tag = "abc", scale = s)
+    @test autodiff(Reverse, g_kw_rooted, Active, Active(2.0), Const([3.0]))[1][1] ≈ 104.0
+    @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Reverse, g_kw_rooted, Active, Active(2.0), Duplicated([3.0], [0.0]))
+    @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(set_runtime_activity(Reverse), g_kw_rooted, Active, Active(2.0), Duplicated([3.0], [0.0]))
+    @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Reverse, g_kw_str_scale, Active, Active(2.0), Active(5.0))
+
     struct Closure2
         v::Vector{Float64}
         str::String
