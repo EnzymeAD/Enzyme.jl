@@ -995,3 +995,40 @@ absint_reshape_loss(x) = (r = absint_prep_reshape(x); sum(abs2, r[1]) + sum(r[2]
     x = [1.0 2.0; 3.0 4.0]
     @test Enzyme.gradient(Reverse, absint_reshape_loss, x)[1] ≈ 2x
 end
+
+struct InnerParmAllocartTest
+    a::Float64
+    b::Float64
+    c::Float64
+    d::Float64
+    e::Float64
+    n::Int
+end
+@noinline innerparm_allocart_use(s::InnerParmAllocartTest) = s.a + s.e
+innerparm_allocart_entry(s::InnerParmAllocartTest) = innerparm_allocart_use(s)
+
+@testset "enzymejl_allocart metadata on .innerparm allocas" begin
+    Enzyme.Compiler.JuliaContext() do ctx
+        entry_fn, mod = Enzyme.Compiler.reflect(
+            innerparm_allocart_entry,
+            Active,
+            Tuple{Active{InnerParmAllocartTest}};
+            run_enzyme = false,
+            optimize = false,
+            second_stage = false,
+        )
+        innerparms = LLVM.AllocaInst[
+            inst for bb in entry_fn.blocks for inst in bb.instructions if
+                inst isa LLVM.AllocaInst && endswith(LLVM.name(inst), ".innerparm")
+        ]
+        @test !isempty(innerparms)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        for inst in innerparms
+            @test haskey(inst.metadata, "enzymejl_allocart")
+            legal, T, byref = Enzyme.Compiler.abs_typeof(inst, enzyme_ctx)
+            @test legal
+            @test T === InnerParmAllocartTest
+            @test byref == GPUCompiler.MUT_REF
+        end
+    end
+end
