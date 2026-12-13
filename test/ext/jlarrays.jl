@@ -616,3 +616,34 @@ end
         @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
     end
 end
+
+# Chunked `onehot` and forward-mode `gradient` on GPU arrays (#4048).
+# `EnzymeGPUArraysCoreExt` had a typo on the chunked `onehot` signature, causing
+# `onehot(x, start, endl)` to fall back to `src/sugar.jl` and fail when scalar
+# indexing is disallowed.
+@testset "GPUArrays onehot and forward gradient" begin
+    x = JLArray(ones(Float32, 3))
+    f(y) = 0.0f0
+
+    oh = Enzyme.onehot(x)
+    @test length(oh) == 3
+    @test map(Array, oh) == (Float32[1, 0, 0], Float32[0, 1, 0], Float32[0, 0, 1])
+
+    ohc = Enzyme.onehot(x, 1, 3)
+    @test length(ohc) == 3
+    @test map(Array, ohc) == (Float32[1, 0, 0], Float32[0, 1, 0], Float32[0, 0, 1])
+
+    ohc2 = Enzyme.onehot(x, 2, 3)
+    @test length(ohc2) == 2
+    @test map(Array, ohc2) == (Float32[0, 1, 0], Float32[0, 0, 1])
+
+    sh = Enzyme.create_shadows(Val(2), x)
+    @test map(Array, sh[1][1]) == (Float32[1, 0, 0], Float32[0, 1, 0])
+    @test map(Array, sh[1][2]) == (Float32[0, 0, 1],)
+
+    @test Enzyme.gradient(Forward, f, x; chunk = Val(3))[1] == Float32[0, 0, 0]
+    @test Enzyme.gradient(Forward, sum, x; chunk = Val(2))[1] ≈ Float32[1, 1, 1]
+    res = Enzyme.gradient(ForwardWithPrimal, sum, x; chunk = Val(2))
+    @test res.val ≈ 3.0f0
+    @test res.derivs[1] ≈ Float32[1, 1, 1]
+end
