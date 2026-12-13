@@ -9,6 +9,10 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+### Added
+
+- Support `max_tape_fields`, `set_max_tape_fields`, and `clear_max_tape_fields` on `ReverseMode` and `ReverseModeSplit`, threading the per-AD `maxTapeFields` setting through `autodiff`, `autodiff_deferred`, `autodiff_thunk`, `autodiff_deferred_thunk`, `tape_type`, `gradient`, `gradient!`, dynamic-dispatch rules, and task rules.
+
 ### Changed
 
 - Julia 1.14: Enzyme throws a `TypeArgumentRuleError` when the custom rule for a call has a `::Const{Type{T}}` argument for a type argument `T`. The annotation of a type argument is `Const{Core.TypeEgal{T}}`, and such a rule did not apply, without a message. In the rule, write `::Const{EnzymeCore.TypeEgal{T}}` for a fixed type `T`, and `::Const{<:Type{T}}` if `T` is a type variable [#4126].
@@ -19,6 +23,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Fix `EnzymeTapeToLoad` handling in split reverse mode for heap-allocated tapes (`Base.eltype(::Type{EnzymeTapeToLoad{T}})`, runtime type tagging in `julia_allocator`, and passing heap-allocated tapes by pointer in `enzyme!`).
 - Look up the trailing `Bool` argument of `Base.Threads.threading_run` in `threadsfor_rev`, avoiding an LLVM dominance error when the flag is computed dynamically inside a loop.
 - Mark `Base.CompositeException`, `Base.push!(::Base.CompositeException, ...)`, and `Base.pushfirst!(::Base.CompositeException, ...)` as `EnzymeRules.inactive` so `Base.sync_end(::Channel{Any})` / `@sync` does not hit strict-aliasing `IllegalTypeAnalysisException` on its error path.
 - Batched forward and reverse differentiation (`width > 1`, including `Enzyme.gradient(Forward, ...)` and `Enzyme.jacobian`) through `Task` creation / `Threads.@spawn` (`jl_new_task`, `Core._task`, `jl_set_task_threadpoolid`, `Base.enq_work`, `Base.wait`) [#4190].

@@ -138,6 +138,9 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
 
     # Whether to enforce that a zero derivative propagates as a zero (and never a nan)
     strongZero::Bool
+
+    # Maximum number of scalar fields in a subcall tape before spilling to heap (-1: disabled)
+    maxTapeFields::Int
 end
 
 # FIXME: Should this take something like PTXCompilerParams/CUDAParams?
@@ -149,7 +152,8 @@ function EnzymeCompilerParams(
         TT, mode, width, rt, run_enzyme, abiwrap,
         modifiedBetween, returnPrimal, shadowInit,
         expectedTapeType, ABI,
-        err_if_func_written, runtimeActivity, strongZero
+        err_if_func_written, runtimeActivity, strongZero,
+        maxTapeFields::Int = -1
     )
     params = PrimalCompilerParams(mode)
     return EnzymeCompilerParams(
@@ -167,7 +171,8 @@ function EnzymeCompilerParams(
         ABI,
         err_if_func_written,
         runtimeActivity,
-        strongZero
+        strongZero,
+        maxTapeFields
     )
 end
 
@@ -268,6 +273,7 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         print(io, default, "_", mode_word(params.mode), "_w", params.width)
         params.runtimeActivity && print(io, "_ra")
         params.strongZero && print(io, "_sz")
+        params.maxTapeFields >= 0 && print(io, "_mtf", params.maxTapeFields)
         # The options below exist only in Enzyme.jl.
         print(io, "_r", annotation_tag(params.rt), "_a")
         for T in params.TT.parameters
@@ -2436,6 +2442,7 @@ mutable struct EnzymeTapeToLoad{T}
     data::T
 end
 Base.eltype(::EnzymeTapeToLoad{T}) where {T} = T
+Base.eltype(::Type{EnzymeTapeToLoad{T}}) where {T} = T
 
 # See get_current_task_from_pgcstack (used from 1.7+)
 current_task_offset() =
@@ -3105,7 +3112,12 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         if Count isa LLVM.ConstantInt
             N = convert(Int, Count)
 
-            ETT = N == 1 ? TT : NTuple{N, TT}
+            ETT = if IsDefault != 0
+                @assert N == 1
+                EnzymeTapeToLoad{TT}
+            else
+                N == 1 ? TT : NTuple{N, TT}
+            end
             if sizeof(ETT) != N * convert(Int, AlignedSize)
                 GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
                     ETT,
@@ -3392,6 +3404,7 @@ function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::A
         params.err_if_func_written,
         params.runtimeActivity,
         params.strongZero,
+        params.maxTapeFields,
     )
 end
 
@@ -3501,6 +3514,7 @@ function enzyme!(
     rt = job.config.params.rt
     runtimeActivity = job.config.params.runtimeActivity
     strongZero = job.config.params.strongZero
+    maxTapeFields = job.config.params.maxTapeFields
     @assert eltype(rt) != Union{}
 
     shadow_init = job.config.params.shadowInit
@@ -3678,6 +3692,7 @@ function enzyme!(
                 strongZero,
                 width,
                 parallel,
+                maxTapeFields,
             ) #=atomicAdd=#
 
             # 2. get new_primalf and tape
@@ -3685,9 +3700,9 @@ function enzyme!(
                 LLVM.Function(API.EnzymeExtractFunctionFromAugmentation(augmented))
             tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
             utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
-            if utape != C_NULL
+            forceAnonymousTape = utape != C_NULL
+            if forceAnonymousTape
                 TapeType = EnzymeTapeToLoad{Compiler.tape_type(LLVMType(utape))}
-                tape = utape
             elseif tape != C_NULL
                 TapeType = Compiler.tape_type(LLVMType(tape))
             else
@@ -3732,11 +3747,12 @@ function enzyme!(
                     strongZero,
                     width, #=mode=#
                     tape,
-                    false,
+                    forceAnonymousTape,
                     typeInfo, #=forceAnonymousTape=#
                     uncacheable_args,
                     augmented,
                     parallel,
+                    maxTapeFields,
                 ),
             ) #=atomicAdd=#
             if wrap
@@ -3777,6 +3793,7 @@ function enzyme!(
                     uncacheable_args,
                     C_NULL,
                     parallel,
+                    maxTapeFields,
                 ),
             ) #=atomicAdd=#
             augmented_primalf = nothing
@@ -4182,10 +4199,6 @@ function create_abi_wrapper(
 
     if needs_tape
         tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-        utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
-        if utape != C_NULL
-            tape = utape
-        end
         if tape != C_NULL
             tape = LLVM.LLVMType(tape)
             jltape = convert(LLVM.LLVMType, Compiler.tape_type(tape); allow_boxed = true)
@@ -8245,22 +8258,9 @@ const DumpLLVMCall = Ref(false)
             if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType))
                 tape = callparams[end]
                 if TapeType <: EnzymeTapeToLoad
-                    llty = Compiler.from_tape_type(eltype(TapeType))
-
-                    arg_roots = inline_roots_type(llty)
-                    if needs_rooting && arg_roots != 0
-                        throw(AssertionError("Should check about rooted tape calling conv"))
+                    if tape.value_type != T_prjlvalue
+                        throw(AssertionError("MisMatched Tape type, expected $(string(T_prjlvalue)) found $(string(tape.value_type)) from $TapeType"))
                     end
-
-                    tape = bitcast!(
-                        builder,
-                        tape,
-                        LLVM.PointerType(llty, tape.value_type.addrspace),
-                    )
-                    tape = load!(builder, llty, tape)
-                    API.SetMustCache!(tape)
-                    callparams[end] = tape
-
                 else
                     llty = Compiler.from_tape_type(TapeType)
                     arg_roots = inline_roots_type(llty)
@@ -8642,6 +8642,7 @@ end
         ErrIfFuncWritten::Bool,
         RuntimeActivity::Bool,
         StrongZero::Bool,
+        MaxTapeFields::Int,
         edges::Union{Nothing, Vector{Any}}
     )
     target = Compiler.EnzymeTarget()
@@ -8659,7 +8660,8 @@ end
         ABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        MaxTapeFields
     ) #=abiwrap=#
     tmp_job = if World isa Nothing
         jb = Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -8713,7 +8715,8 @@ end
         ABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        MaxTapeFields
     ) #=abiwrap=#
     job = if World isa Nothing
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -8798,7 +8801,8 @@ end
         ::Type{ABI},
         ::Val{ErrIfFuncWritten},
         ::Val{RuntimeActivity},
-        ::Val{StrongZero}
+        ::Val{StrongZero},
+        ::Val{MaxTapeFields} = Val(-1),
     ) where {
         FA <: Annotation,
         A <: Annotation,
@@ -8812,6 +8816,7 @@ end
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
     }
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
@@ -8832,6 +8837,7 @@ end
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
+            MaxTapeFields,
             nothing
         )
     finally
@@ -8842,14 +8848,14 @@ end
 
 function thunk end
 
-function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type))
+function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, MaxTapeFields::Int, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(maxtapefields::Type))
     @nospecialize
 
     slotnames = Core.svec(
         Symbol("#self#"),
         :fakeworld, :fa, :a, :tt, :mode, :width,
         :modifiedbetween, :returnprimal, :shadowinit,
-        :abi, :erriffuncwritten, :runtimeactivity, :strongzero
+        :abi, :erriffuncwritten, :runtimeactivity, :strongzero, :maxtapefields
     )
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
 
@@ -8888,6 +8894,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
+            MaxTapeFields,
             edges
         )
     finally
@@ -8931,14 +8938,14 @@ import GPUCompiler: deferred_codegen_jobs
 
 function deferred_id_codegen end
 
-function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ExpectedTapeType::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, @nospecialize(self), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(expectedtapetype::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type))
+function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ExpectedTapeType::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, MaxTapeFields::Int, @nospecialize(self), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(expectedtapetype::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(maxtapefields::Type))
     @nospecialize
 
     slotnames = Core.svec(
         Symbol("#self#"),
         :fa, :a, :tt, :mode, :width, :modifiedbetween,
         :returnprimal, :shadowinit, :expectedtapetype,
-        :erriffuncwritten, :runtimeactivity, :strongzero
+        :erriffuncwritten, :runtimeactivity, :strongzero, :maxtapefields
     )
 
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
@@ -8990,7 +8997,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         FFIABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        MaxTapeFields
     ) #=abiwrap=#
     job =
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false), world)
@@ -9021,9 +9029,10 @@ end
         @nospecialize(expectedtapetype::Type),
         @nospecialize(erriffuncwritten::Val),
         @nospecialize(runtimeactivity::Val),
-        @nospecialize(strongzero::Val)
+        @nospecialize(strongzero::Val),
+        @nospecialize(maxtapefields::Val) = Val(-1),
     )
-    id = deferred_id_codegen(fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, expectedtapetype, erriffuncwritten, runtimeactivity, strongzero)
+    id = deferred_id_codegen(fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, expectedtapetype, erriffuncwritten, runtimeactivity, strongzero, maxtapefields)
     return _deferred_codegen_call(Val(id))
 end
 

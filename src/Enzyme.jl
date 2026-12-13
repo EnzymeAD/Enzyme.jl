@@ -52,13 +52,16 @@ import EnzymeCore:
     clear_runtime_activity,
     set_strong_zero,
     clear_strong_zero,
+    set_max_tape_fields,
+    clear_max_tape_fields,
     within_autodiff,
     ignore_derivatives,
     WithPrimal,
     NoPrimal,
     needs_primal,
     runtime_activity,
-    strong_zero
+    strong_zero,
+    max_tape_fields
 export Annotation,
     Const,
     Active,
@@ -77,12 +80,15 @@ export Annotation,
     clear_runtime_activity,
     set_strong_zero,
     clear_strong_zero,
+    set_max_tape_fields,
+    clear_max_tape_fields,
     WithPrimal,
     NoPrimal,
     within_autodiff,
     needs_primal,
     runtime_activity,
-    strong_zero
+    strong_zero,
+    max_tape_fields
 
 import EnzymeCore: BatchDuplicatedFunc
 export BatchDuplicatedFunc
@@ -469,7 +475,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
     point values, but cannot do so for integer values in tuples and structs.
 """
 @inline function autodiff(
-        mode::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, RABI, Holomorphic, ErrIfFuncWritten},
+        mode::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, RABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields},
         f::FA,
         ::Type{A0},
         args::Vararg{Annotation, Nargs},
@@ -483,6 +489,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         Holomorphic,
         Nargs,
         ErrIfFuncWritten,
+        MaxTapeFields,
     }
     tt′ = vaTypeof(args...)
     width = same_or_one(1, args...)
@@ -518,6 +525,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
                     Holomorphic,
                     ErrIfFuncWritten,
                     #=ShadowInit=# true,
+                    MaxTapeFields,
                 }(),
                 FA,
                 width == 1 ? Duplicated{rt} : BatchDuplicated{rt, width},
@@ -586,7 +594,8 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
                 RABI,
                 Val(ErrIfFuncWritten),
                 Val(RuntimeActivity),
-                Val(StrongZero)
+                Val(StrongZero),
+                Val(MaxTapeFields)
             ) #=ShadowInit=#
 
             results = thunk(f, args..., (rt(0), rt(1), rt(im)))
@@ -626,7 +635,8 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     ) #=ShadowInit=#
 
     if A0 <: Active
@@ -782,7 +792,8 @@ f(x) = x*x
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(-1)
     ) #=ShadowInit=#
     return thunk(f, args...)
 end
@@ -794,7 +805,7 @@ Same as [`autodiff`](@ref) but uses deferred compilation to support usage in GPU
 code, as well as high-order differentiation.
 """
 @inline function autodiff_deferred(
-        mode::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, RABI, Holomorphic, ErrIfFuncWritten},
+        mode::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, RABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields},
         f::FA,
         ::Type{A},
         args::Vararg{Annotation, Nargs},
@@ -808,6 +819,7 @@ code, as well as high-order differentiation.
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
     }
     tt′ = vaTypeof(args...)
     width = same_or_one(1, args...)
@@ -851,6 +863,7 @@ code, as well as high-order differentiation.
                 Holomorphic,
                 ErrIfFuncWritten,
                 #=ShadowInit=# true,
+                MaxTapeFields,
             }()
             rt_annotation = width == 1 ? Duplicated{rt} : BatchDuplicated{rt, width}
             TapeType = tape_type(
@@ -908,7 +921,8 @@ code, as well as high-order differentiation.
         UnknownTapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     ) #=ShadowInit=#
 
     thunk =
@@ -1012,7 +1026,8 @@ code, as well as high-order differentiation.
         UnknownTapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(-1)
     ) #=ShadowInit=#
     thunk = Compiler.ForwardModeThunk{Ptr{Cvoid}, FA, rt, tt′, width, ReturnPrimal}(adjoint_ptr)
     return thunk(f, args...)
@@ -1073,6 +1088,7 @@ result, ∂v, ∂A
             #=Holomorphic=# false,
             ErrIfFuncWritten,
             ShadowInit,
+            MaxTapeFields,
         },
         ::Type{FA},
         ::Type{A0},
@@ -1090,6 +1106,7 @@ result, ∂v, ∂A
         ShadowInit,
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
     }
     width = if Width == 0
         w = same_or_one(1, args...)
@@ -1135,7 +1152,8 @@ result, ∂v, ∂A
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     ) #=ShadowInit=#
 end
 
@@ -1269,7 +1287,8 @@ forward = autodiff_thunk(Forward, Const{typeof(f)}, Duplicated, Duplicated{Float
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(-1)
     ) #=ShadowInit=#
 end
 
@@ -1285,6 +1304,7 @@ end
             #=Holomorphic=# false,
             ErrIfFuncWritten,
             ShadowInit,
+            MaxTapeFields,
         },
         ::Type{FA},
         ::Type{A},
@@ -1302,6 +1322,7 @@ end
         RuntimeActivity,
         StrongZero,
         ShadowInit,
+        MaxTapeFields,
     }
     width = if Width == 0
         w = same_or_one(1, args...)
@@ -1340,7 +1361,8 @@ end
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     )
     if nondef[1] isa Enzyme.Compiler.PrimalErrorThunk
         return Nothing
@@ -1369,6 +1391,7 @@ import .Compiler: remove_innerty, UnknownTapeType
             #=Holomorphic=# false,
             #=ErrIfFuncWritten=# false,
             #=ShadowInit=# false,
+            MaxTapeFields,
         },
         ::Type{FA},
         ::Type{A},
@@ -1384,6 +1407,7 @@ import .Compiler: remove_innerty, UnknownTapeType
         Nargs,
         RuntimeActivity,
         StrongZero,
+        MaxTapeFields,
     }
     width = if Width == 0
         w = same_or_one(1, args...)
@@ -1423,7 +1447,8 @@ import .Compiler: remove_innerty, UnknownTapeType
         RABI,
         false, #=errifwritte=#
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        MaxTapeFields
     )
 
     if parent_job !== nothing
@@ -1527,6 +1552,7 @@ result, ∂v, ∂A
             #=Holomorphic=# false,
             ErrIfFuncWritten,
             ShadowInit,
+            MaxTapeFields,
         },
         tt::Type{TapeType},
         fa::Type{FA},
@@ -1546,6 +1572,7 @@ result, ∂v, ∂A
         RuntimeActivity,
         StrongZero,
         ShadowInit,
+        MaxTapeFields,
     }
     @assert RABI == FFIABI
     width = if Width == 0
@@ -1586,7 +1613,8 @@ result, ∂v, ∂A
         TapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     ) #=ShadowInit=#
     adjoint_ptr = Compiler.deferred_codegen(
         FA,
@@ -1600,7 +1628,8 @@ result, ∂v, ∂A
         TapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        Val(MaxTapeFields)
     ) #=ShadowInit=#
 
     RT = if A2 <: Duplicated && width != 1

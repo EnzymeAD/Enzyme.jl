@@ -276,11 +276,11 @@ grad = gradient(ReverseWithPrimal, mul, [2.0], Const([3.0]))
 
 """
 @generated function gradient(
-        rm::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten},
+        rm::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields},
         f::F,
         x::ty_0,
         args::Vararg{Any, N},
-    ) where {F, ty_0, ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, N}
+    ) where {F, ty_0, ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, N}
     # TODO eventually add an invalidation edge here from inactive_type
     rargs = Union{Symbol, Expr}[:x]
     gentys = Type[x]
@@ -426,11 +426,11 @@ gradient!(ReverseWithPrimal, dx, f, [2.0, 3.0])
 ```
 """
 @inline function gradient!(
-        rm::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten},
+        rm::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields},
         dx::X,
         f::F,
         x::X,
-    ) where {X <: AbstractArray, F, ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}
+    ) where {X <: AbstractArray, F, ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}
     make_zero!(dx)
     res = autodiff(rm, f, Active, Duplicated(x, dx))
     return if ReturnPrimal

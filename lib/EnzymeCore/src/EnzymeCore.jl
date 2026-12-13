@@ -356,13 +356,24 @@ strong_zero(::Mode{<:Any, <:Any, <:Any, StrongZero}) where {StrongZero} = Strong
 strong_zero(::Type{<:Mode{<:Any, <:Any, <:Any, StrongZero}}) where {StrongZero} = StrongZero
 
 """
+    max_tape_fields(::Mode)
+    max_tape_fields(::Type{<:Mode})
+
+Returns the maximum number of scalar fields a subcall tape may have before Enzyme stores it
+in heap memory and passes it by pointer instead of returning it by value (`-1` means disabled).
+"""
+max_tape_fields(::Mode) = -1
+max_tape_fields(::Type{<:Mode}) = -1
+
+"""
     struct ReverseMode{
         ReturnPrimal,
         RuntimeActivity,
         StrongZero,
         ABI,
         Holomorphic,
-        ErrIfFuncWritten
+        ErrIfFuncWritten,
+        MaxTapeFields
     } <: Mode{ABI,ErrIfFuncWritten,RuntimeActivity,StrongZero}
 
 Subtype of [`Mode`](@ref) for reverse mode differentiation.
@@ -371,6 +382,7 @@ Subtype of [`Mode`](@ref) for reverse mode differentiation.
 
 - `ReturnPrimal`: whether to return the primal return value from the augmented-forward pass.
 - `Holomorphic`: Whether the complex result function is holomorphic and we should compute `d/dz`
+- `MaxTapeFields`: maximum number of scalar fields in a subcall tape before spilling it to heap memory (`-1` disables spilling)
 - other parameters: see [`Mode`](@ref)
 
 !!! warning
@@ -385,68 +397,76 @@ Subtype of [`Mode`](@ref) for reverse mode differentiation.
     - [`set_err_if_func_written`](@ref) / [`clear_err_if_func_written`](@ref)
     - [`set_runtime_activity`](@ref) / [`clear_runtime_activity`](@ref)
     - [`set_strong_zero`](@ref) / [`clear_strong_zero`](@ref)
+    - [`set_max_tape_fields`](@ref) / [`clear_max_tape_fields`](@ref)
     - [`set_abi`](@ref)
 """
-struct ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+struct ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
 
 """
     const Reverse
 
 Default instance of [`ReverseMode`](@ref) that doesn't return the primal
 """
-const Reverse = ReverseMode{false, false, false, DefaultABI, false, false}()
+const Reverse = ReverseMode{false, false, false, DefaultABI, false, false, -1}()
 
 """
     const ReverseWithPrimal
 
 Default instance of [`ReverseMode`](@ref) that also returns the primal.
 """
-const ReverseWithPrimal = ReverseMode{true, false, false, DefaultABI, false, false}()
+const ReverseWithPrimal = ReverseMode{true, false, false, DefaultABI, false, false, -1}()
 
 """
     const ReverseHolomorphic
 
 Holomorphic instance of [`ReverseMode`](@ref) that doesn't return the primal
 """
-const ReverseHolomorphic = ReverseMode{false, false, false, DefaultABI, true, false}()
+const ReverseHolomorphic = ReverseMode{false, false, false, DefaultABI, true, false, -1}()
 
 """
     const ReverseHolomorphicWithPrimal
 
 Holomorphic instance of [`ReverseMode`](@ref) that also returns the primal
 """
-const ReverseHolomorphicWithPrimal = ReverseMode{true, false, false, DefaultABI, true, false}()
+const ReverseHolomorphicWithPrimal = ReverseMode{true, false, false, DefaultABI, true, false, -1}()
 
-@inline set_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, true}()
-@inline clear_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, false}()
+@inline set_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, true, MaxTapeFields}()
+@inline clear_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, false, MaxTapeFields}()
 
-@inline set_abi(::Type{ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten}}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten}
-@inline set_abi(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_abi(::Type{ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}
+@inline set_abi(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
 
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, true, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, rt, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, RT2} = ReverseMode{ReturnPrimal, RT2, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline clear_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, false, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, true, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, rt, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, RT2} = ReverseMode{ReturnPrimal, RT2, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline clear_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, false, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
 
 
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, true, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, rt, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, SZ2} = ReverseMode{ReturnPrimal, RuntimeActivity, SZ2, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline clear_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, false, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, true, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, rt, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, SZ2} = ReverseMode{ReturnPrimal, RuntimeActivity, SZ2, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+@inline clear_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, false, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
+
+@inline max_tape_fields(::ReverseMode{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, MaxTapeFields}) where {MaxTapeFields} = MaxTapeFields
+@inline max_tape_fields(::Type{<:ReverseMode{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, MaxTapeFields}}) where {MaxTapeFields} = MaxTapeFields
+@inline set_max_tape_fields(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, n::Integer) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, n < 0 ? -1 : Int(n)}()
+@inline set_max_tape_fields(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}, ::Val{N}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields, N} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, N < 0 ? -1 : Int(N)}()
+@inline set_max_tape_fields(mode::ReverseMode, prev::Mode) = set_max_tape_fields(mode, max_tape_fields(prev))
+@inline clear_max_tape_fields(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, -1}()
 
 """
     WithPrimal(::Mode)
 
 Return a new mode which includes the primal value.
 """
-@inline WithPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{true, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline WithPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{true, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
 
 """
     NoPrimal(::Mode)
 
 Return a new mode which excludes the primal value.
 """
-@inline NoPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{false, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline NoPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields} = ReverseMode{false, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, MaxTapeFields}()
 
 """
     needs_primal(::Mode)
@@ -461,14 +481,16 @@ Returns `true` if the mode needs the primal value, otherwise `false`.
     struct ReverseModeSplit{
         ReturnPrimal,
         ReturnShadow,
-        Width,
         RuntimeActivity,
         StrongZero,
+        Width,
         ModifiedBetween,
         ABI,
-        ErrFuncIfWritten
+        Holomorphic,
+        ErrIfFuncWritten,
+        ShadowInit,
+        MaxTapeFields
     } <: Mode{ABI,ErrIfFuncWritten,RuntimeActivity,StrongZero}
-        WithPrimal(::Enzyme.Mode)
 
 Subtype of [`Mode`](@ref) for split reverse mode differentiation, to use in [`autodiff_thunk`](@ref) and variants.
 
@@ -489,58 +511,66 @@ Subtype of [`Mode`](@ref) for split reverse mode differentiation, to use in [`au
     - [`set_err_if_func_written`](@ref) / [`clear_err_if_func_written`](@ref)
     - [`set_runtime_activity`](@ref) / [`clear_runtime_activity`](@ref)
     - [`set_strong_zero`](@ref) / [`clear_strong_zero`](@ref)
+    - [`set_max_tape_fields`](@ref) / [`clear_max_tape_fields`](@ref)
     - [`set_abi`](@ref)
     - [`ReverseSplitModified`](@ref), [`ReverseSplitWidth`](@ref)
 """
-struct ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+struct ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
 
 """
     const ReverseSplitNoPrimal
 
 Default instance of [`ReverseModeSplit`](@ref) that doesn't return the primal
 """
-const ReverseSplitNoPrimal = ReverseModeSplit{false, true, false, false, 0, true, DefaultABI, false, false, false}()
+const ReverseSplitNoPrimal = ReverseModeSplit{false, true, false, false, 0, true, DefaultABI, false, false, false, -1}()
 
 """
     const ReverseSplitWithPrimal
 
 Default instance of [`ReverseModeSplit`](@ref) that also returns the primal
 """
-const ReverseSplitWithPrimal = ReverseModeSplit{true, true, false, false, 0, true, DefaultABI, false, false, false}()
+const ReverseSplitWithPrimal = ReverseModeSplit{true, true, false, false, 0, true, DefaultABI, false, false, false, -1}()
 
 """
     ReverseSplitModified(::ReverseModeSplit, ::Val{MB})
 
 Return a new instance of [`ReverseModeSplit`](@ref) mode where `ModifiedBetween` is set to `MB`. 
 """
-@inline ReverseSplitModified(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Val{MB}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline ReverseSplitModified(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Val{MB}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
 
 """
     ReverseSplitWidth(::ReverseModeSplit, ::Val{W})
 
 Return a new instance of [`ReverseModeSplit`](@ref) mode where `Width` is set to `W`. 
 """
-@inline ReverseSplitWidth(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, WidthO, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Val{Width}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, WidthO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline ReverseSplitWidth(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, WidthO, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Val{Width}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, WidthO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
 
-@inline set_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, true, ShadowInit}()
-@inline clear_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, Width, ModifiedBetween, ABI, Holomorphic, false, ShadowInit}()
+@inline set_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, true, ShadowInit, MaxTapeFields}()
+@inline clear_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, false, ShadowInit, MaxTapeFields}()
 
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, true, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, rt, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, RT2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RT2, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline clear_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, false, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, true, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, rt, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields, RT2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RT2, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline clear_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, false, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
 
 
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, true, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, rt, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, SZ2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, SZ2, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline clear_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, false, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, true, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, rt, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields, SZ2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, SZ2, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline clear_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, false, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
 
-@inline set_abi(::Type{ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit}}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit}
-@inline set_abi(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline max_tape_fields(::ReverseModeSplit{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, MaxTapeFields}) where {MaxTapeFields} = MaxTapeFields
+@inline max_tape_fields(::Type{<:ReverseModeSplit{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, MaxTapeFields}}) where {MaxTapeFields} = MaxTapeFields
+@inline set_max_tape_fields(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, n::Integer) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, n < 0 ? -1 : Int(n)}()
+@inline set_max_tape_fields(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Val{N}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields, N} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, N < 0 ? -1 : Int(N)}()
+@inline set_max_tape_fields(mode::ReverseModeSplit, prev::Mode) = set_max_tape_fields(mode, max_tape_fields(prev))
+@inline clear_max_tape_fields(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, -1}()
 
-@inline WithPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{true, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline NoPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{false, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_abi(::Type{ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}
+@inline set_abi(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+
+@inline WithPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{true, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
+@inline NoPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields} = ReverseModeSplit{false, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, MaxTapeFields}()
 
 @inline needs_primal(::ReverseModeSplit{ReturnPrimal}) where {ReturnPrimal} = ReturnPrimal
 @inline needs_primal(::Type{<:ReverseModeSplit{ReturnPrimal}}) where {ReturnPrimal} = ReturnPrimal
@@ -756,6 +786,24 @@ Return a new mode where strong_zero is deactivated. See [Enzyme.Mode](@ref) for 
 function clear_strong_zero end
 
 """
+    set_max_tape_fields(::Union{ReverseMode, ReverseModeSplit}, n::Integer)
+    set_max_tape_fields(::Union{ReverseMode, ReverseModeSplit}, ::Val{N})
+    set_max_tape_fields(::Union{ReverseMode, ReverseModeSplit}, prev::Mode)
+
+Return a new reverse mode where subcall tapes with more than `n` scalar fields are kept in
+heap memory and passed by pointer instead of returned by value. Passing a negative integer
+(such as `-1`) disables spilling.
+"""
+function set_max_tape_fields end
+
+"""
+    clear_max_tape_fields(::Union{ReverseMode, ReverseModeSplit})
+
+Return a new reverse mode with the `max_tape_fields` threshold reset to `-1` (disabled).
+"""
+function clear_max_tape_fields end
+
+"""
     set_abi(::Mode, ::Type{ABI})
 
 Return a new mode with its [`ABI`](@ref) set to the chosen type.
@@ -782,6 +830,7 @@ function Split(
             ABI,
             Holomorphic,
             ErrIfFuncWritten,
+            MaxTapeFields,
         },
         ::Val{ReturnShadow} = Val(true),
         ::Val{Width} = Val(0),
@@ -798,6 +847,7 @@ function Split(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        MaxTapeFields,
     }
     mode_split = ReverseModeSplit{
         ReturnPrimal,
@@ -810,6 +860,7 @@ function Split(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        MaxTapeFields,
     }()
     return mode_split
 end
@@ -837,6 +888,7 @@ function Combined(
             Holomorphic,
             ErrIfFuncWritten,
             ShadowInit,
+            MaxTapeFields,
         }
     ) where {
         ReturnPrimal,
@@ -849,6 +901,7 @@ function Combined(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        MaxTapeFields,
     }
     mode_unsplit = ReverseMode{
         ReturnPrimal,
@@ -857,6 +910,7 @@ function Combined(
         ABI,
         Holomorphic,
         ErrIfFuncWritten,
+        MaxTapeFields,
     }()
     return mode_unsplit
 end

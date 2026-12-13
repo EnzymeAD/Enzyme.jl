@@ -43,6 +43,9 @@ get_strong_zero(gutils::GradientUtils) =
 get_atomic_add(gutils::GradientUtils) =
     API.EnzymeGradientUtilsGetAtomicAdd(gutils)
 
+get_max_tape_fields(gutils::GradientUtils) =
+    Int(API.EnzymeGradientUtilsGetMaxTapeFields(gutils))
+
 function get_shadow_type(gutils::GradientUtils, T::LLVM.LLVMType)
     w = get_width(gutils)
     if w == 1

@@ -418,6 +418,7 @@ function EnzymeRules.augmented_primal(
         false,
         false,
         false,
+        -1,
     }()
     fwd_thunk, rev_thunk =
         autodiff_thunk(config2, BodyTy, Const, typeof(count), map(typeof, args)...)
@@ -475,6 +476,7 @@ function EnzymeRules.reverse(
         false,
         false,
         false,
+        -1,
     }()
     fwd_thunk, rev_thunk =
         autodiff_thunk(config2, BodyTy, Const, typeof(count), map(typeof, args)...)

@@ -12,7 +12,7 @@ using Test
     @test Split(set_err_if_func_written(Reverse)) == set_err_if_func_written(ReverseSplitNoPrimal)
     @test Split(set_abi(Reverse, InlineABI)) == set_abi(ReverseSplitNoPrimal, InlineABI)
 
-    @test Split(Reverse, Val(:ReturnShadow), Val(:Width), Val(:ModifiedBetween), Val(:ShadowInit)) == ReverseModeSplit{false, :ReturnShadow, false, false, :Width, :ModifiedBetween, EnzymeCore.DefaultABI, false, false, :ShadowInit}()
+    @test Split(Reverse, Val(:ReturnShadow), Val(:Width), Val(:ModifiedBetween), Val(:ShadowInit)) == ReverseModeSplit{false, :ReturnShadow, false, false, :Width, :ModifiedBetween, EnzymeCore.DefaultABI, false, false, :ShadowInit, -1}()
 
     @test Combined(Reverse) == Reverse
     @test Combined(ReverseWithPrimal) == ReverseWithPrimal
@@ -22,6 +22,46 @@ using Test
     @test Combined(set_runtime_activity(ReverseSplitNoPrimal)) == set_runtime_activity(Reverse)
     @test Combined(set_err_if_func_written(ReverseSplitNoPrimal)) == set_err_if_func_written(Reverse)
     @test Combined(set_abi(ReverseSplitNoPrimal, InlineABI)) == set_abi(Reverse, InlineABI)
+end
+
+@testset "Max tape fields" begin
+    using EnzymeCore: max_tape_fields, set_max_tape_fields, clear_max_tape_fields, set_strong_zero, set_runtime_activity
+    using EnzymeCore.EnzymeRules: RevConfig, set_config
+
+    @test max_tape_fields(Forward) == -1
+    @test max_tape_fields(typeof(Forward)) == -1
+
+    for mode in (Reverse, ReverseWithPrimal, ReverseSplitNoPrimal, ReverseSplitWithPrimal)
+        @test max_tape_fields(mode) == -1
+        @test max_tape_fields(typeof(mode)) == -1
+
+        m16 = set_max_tape_fields(mode, 16)
+        @test max_tape_fields(m16) == 16
+        @test max_tape_fields(typeof(m16)) == 16
+        @test set_max_tape_fields(mode, Val(16)) === m16
+        @test set_max_tape_fields(mode, Int32(16)) === m16
+        @test set_max_tape_fields(mode, m16) === m16
+        @test set_max_tape_fields(m16, Forward) === mode
+        @test set_max_tape_fields(m16, -1) === mode
+        @test set_max_tape_fields(m16, -5) === mode
+        @test clear_max_tape_fields(m16) === mode
+
+        m0 = set_max_tape_fields(mode, 0)
+        @test max_tape_fields(m0) == 0
+
+        # Preserved by other mode modifiers and set_config
+        @test max_tape_fields(set_runtime_activity(m16)) == 16
+        @test max_tape_fields(set_strong_zero(m16)) == 16
+        @test max_tape_fields(set_err_if_func_written(m16)) == 16
+        @test max_tape_fields(EnzymeCore.clear_err_if_func_written(set_err_if_func_written(m16))) == 16
+        @test max_tape_fields(set_abi(m16, InlineABI)) == 16
+        @test max_tape_fields(EnzymeCore.WithPrimal(m16)) == 16
+        @test max_tape_fields(EnzymeCore.NoPrimal(m16)) == 16
+        @test max_tape_fields(set_config(m16, RevConfig{false, true, 1, (), true, true}())) == 16
+    end
+
+    @test Split(set_max_tape_fields(Reverse, 16)) === set_max_tape_fields(ReverseSplitNoPrimal, 16)
+    @test Combined(set_max_tape_fields(ReverseSplitNoPrimal, 16)) === set_max_tape_fields(Reverse, 16)
 end
 
 @testset "Strong zero" begin
