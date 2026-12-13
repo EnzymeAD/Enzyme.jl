@@ -995,3 +995,193 @@ absint_reshape_loss(x) = (r = absint_prep_reshape(x); sum(abs2, r[1]) + sum(r[2]
     x = [1.0 2.0; 3.0 4.0]
     @test Enzyme.gradient(Reverse, absint_reshape_loss, x)[1] ≈ 2x
 end
+
+function absint_kwargs_inner(; kwargs...)
+    columns = Any[]
+    for (kw, val) in kwargs
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+absint_kwargs(x) = absint_kwargs_inner(; x = x[1], y = x[2])
+
+function absint_kwargs_1_inner(; kwargs...)
+    columns = Any[]
+    for (kw, val) in kwargs
+        push!(columns, val)
+    end
+    return (columns[1]::Float64)^2
+end
+absint_kwargs_1(x) = absint_kwargs_1_inner(; x = x[1])
+
+struct AbsintHetPairs{N, Names}
+    data::NamedTuple{Names, NTuple{N, Float64}}
+    syms::NTuple{N, Symbol}
+    n::Int
+end
+Base.iterate(p::AbsintHetPairs, i::Int = 1) =
+    i > p.n ? nothing : ((p.syms[i] => getfield(p.data, p.syms[i])), i + 1)
+@noinline function absint_het_pairs_inner(p::AbsintHetPairs)
+    columns = Any[]
+    for (kw, val) in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[end]::Float64)
+end
+function absint_het_pairs_outer(x, n)
+    syms = (:x, :y, :z, :w)
+    nt = NamedTuple{syms}((x[1], x[2], x[3], x[4]))
+    return absint_het_pairs_inner(AbsintHetPairs(nt, syms, n))
+end
+function absint_het_pairs20_outer(x)
+    syms = ntuple(i -> Symbol(:x, i), Val(20))
+    nt = NamedTuple{syms}(ntuple(i -> x[i], Val(20)))
+    return absint_het_pairs_inner(AbsintHetPairs(nt, syms, 20))
+end
+
+struct AbsintHetVecIdx
+    data::NTuple{4, Float64}
+    idxs::Vector{Int}
+end
+Base.iterate(p::AbsintHetVecIdx, i::Int = 1) =
+    i > length(p.idxs) ? nothing : (getfield(p.data, p.idxs[i]), i + 1)
+@noinline function absint_het_vec_inner(p::AbsintHetVecIdx)
+    columns = Any[]
+    for val in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+absint_het_vec_outer(x, idxs) = absint_het_vec_inner(AbsintHetVecIdx((x[1], x[2], x[3], x[4]), idxs))
+
+struct AbsintHetComplexField2
+    syms::NTuple{3, Symbol}
+    data::@NamedTuple{x::ComplexF64, y::ComplexF64, z::ComplexF64}
+end
+Base.iterate(p::AbsintHetComplexField2, i::Int = 1) =
+    i > 3 ? nothing : (getfield(p.data, p.syms[i]).im, i + 1)
+@noinline function absint_het_complex_inner(p::AbsintHetComplexField2)
+    columns = Any[]
+    for val in p
+        push!(columns, val)
+    end
+    return (columns[1]::Float64) * (columns[2]::Float64)
+end
+function absint_het_complex_outer(x)
+    nt = (x = Complex(x[1], x[2]), y = Complex(x[3], x[4]), z = Complex(x[5], x[6]))
+    return absint_het_complex_inner(AbsintHetComplexField2((:x, :y, :z), nt))
+end
+
+@testset "Absint gep of non-constant index" begin
+    @test Enzyme.gradient(Reverse, absint_kwargs, [0.5, 2.0])[1] ≈ [2.0, 0.5]
+    @test Enzyme.gradient(Reverse, absint_kwargs_1, [3.0])[1] ≈ [6.0]
+
+    @test Enzyme.gradient(Reverse, absint_het_pairs_outer, [0.5, 2.0, 3.0, 4.0], Const(4))[1] ≈ [4.0, 0.0, 0.0, 0.5]
+    @test Enzyme.gradient(Reverse, absint_het_vec_outer, [0.5, 2.0, 3.0, 4.0], Const([1, 2, 3, 4]))[1] ≈ [2.0, 0.5, 0.0, 0.0]
+    @test Enzyme.gradient(Reverse, absint_het_complex_outer, [1.0, 0.5, 3.0, 2.0, 5.0, 6.0])[1] ≈ [0.0, 2.0, 0.0, 0.5, 0.0, 0.0]
+
+    x20 = collect(1.0:20.0)
+    expected20 = zeros(20)
+    expected20[1] = 20.0
+    expected20[20] = 1.0
+    @test Enzyme.gradient(Reverse, absint_het_pairs20_outer, x20)[1] ≈ expected20
+
+    # Unit checks for uniform_aggregate_range
+    urange = Enzyme.Compiler.uniform_aggregate_range
+    HetT = AbsintHetPairs{4, (:x, :y, :z, :w)}
+    ptr_sz = sizeof(Ptr{Cvoid})
+    @test urange(HetT, 0, 8, 4, 8) == (true, Float64, 0)
+    @test urange(HetT, Int(fieldoffset(HetT, 2)), ptr_sz, 4, ptr_sz) == (true, Tuple{Symbol}, 0)
+    @test urange(AbsintHetComplexField2, Int(fieldoffset(AbsintHetComplexField2, 2)), 16, 3, 16) == (true, ComplexF64, 0)
+    @test urange(AbsintHetComplexField2, Int(fieldoffset(AbsintHetComplexField2, 2)) + 8, 16, 3, 1) == (true, Float64, 0)
+    @test urange(@NamedTuple{x::Float64}, 0, 8, 1, 8) == (true, Float64, 0)
+    @test urange(Tuple{Float64, Int64}, 0, 8, 2, 8)[1] == false
+    @test urange(HetT, 0, 8, 5, 8)[1] == false
+    @test urange(Tuple{Float64, Float64}, 0, 1, 2, 1)[1] == false
+    @test urange(String, 0, 1, 1, 1)[1] == false
+    @test urange(BigFloat, 0, 8, 1, 8)[1] == false
+
+    # IR-level tests: soundness (no `inbounds` array-length fallback), GetElementPtrInst
+    # directly typed, merged PHI index bounds, and scaled byte GEP with add+shl.
+    GC.@preserve HetT AbsintHetComplexField2 begin
+        p_Het = string(UInt(pointer_from_objref(HetT)))
+        p_Cplx = string(UInt(pointer_from_objref(AbsintHetComplexField2)))
+        c_off = Int(fieldoffset(AbsintHetComplexField2, 2)) + 8
+        LLVM.Context(; opaque_pointers = true) do ctx
+            mod = parse(
+                LLVM.Module, """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                define double @unbounded_inbounds(i64 %idx) {
+                entry:
+                  %slot = alloca { [4 x double], [4 x ptr], i64 }, align 8, !enzymejl_allocart !0
+                  %gep = getelementptr inbounds { [4 x double], [4 x ptr], i64 }, ptr %slot, i64 0, i32 0, i64 %idx
+                  %v = load double, ptr %gep, align 8
+                  ret double %v
+                }
+
+                define double @bounded_gep_and_phi(i1 %cond, i64 %a, i64 %b) {
+                entry:
+                  %slot = alloca { [4 x double], [4 x ptr], i64 }, align 8, !enzymejl_allocart !0
+                  br i1 %cond, label %l1, label %l2
+                l1:
+                  %c1 = icmp ult i64 %a, 4
+                  br i1 %c1, label %merge, label %err
+                l2:
+                  %c2 = icmp ult i64 %b, 4
+                  br i1 %c2, label %merge, label %err
+                err:
+                  ret double 0.0
+                merge:
+                  %idx = phi i64 [ %a, %l1 ], [ %b, %l2 ]
+                  %gep = getelementptr inbounds { [4 x double], [4 x ptr], i64 }, ptr %slot, i64 0, i32 0, i64 %idx
+                  %v = load double, ptr %gep, align 8
+                  ret double %v
+                }
+
+                define double @byte_gep_add_shl(i64 %idx) {
+                entry:
+                  %slot = alloca { [3 x ptr], [3 x [2 x double]] }, align 8, !enzymejl_allocart !1
+                  %ok = icmp ult i64 %idx, 3
+                  br i1 %ok, label %body, label %err
+                err:
+                  ret double 0.0
+                body:
+                  %sh = shl nuw nsw i64 %idx, 4
+                  %off = add nuw nsw i64 %sh, $c_off
+                  %gep = getelementptr inbounds i8, ptr %slot, i64 %off
+                  %v = load double, ptr %gep, align 8
+                  ret double %v
+                }
+
+                !0 = !{!"$p_Het"}
+                !1 = !{!"$p_Cplx"}
+                """
+            )
+            enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+
+            # Unbounded `inbounds` GEP into an ArrayType inside a heterogeneous struct must NOT be typed
+            f_unb = mod.functions["unbounded_inbounds"]
+            gep_unb = first(inst for bb in f_unb.blocks for inst in bb.instructions if inst isa LLVM.GetElementPtrInst)
+            ld_unb = first(inst for bb in f_unb.blocks for inst in bb.instructions if inst isa LLVM.LoadInst)
+            @test !Enzyme.Compiler.abs_typeof(gep_unb, enzyme_ctx)[1]
+            @test !Enzyme.Compiler.abs_typeof(ld_unb, enzyme_ctx)[1]
+
+            # Merged PHI bounded on every incoming edge types BOTH the GEP and the Load
+            f_phi = mod.functions["bounded_gep_and_phi"]
+            gep_phi = first(inst for bb in f_phi.blocks for inst in bb.instructions if inst isa LLVM.GetElementPtrInst)
+            ld_phi = first(inst for bb in f_phi.blocks for inst in bb.instructions if inst isa LLVM.LoadInst)
+            @test Enzyme.Compiler.abs_typeof(gep_phi, enzyme_ctx) == (true, Float64, GPUCompiler.BITS_REF)
+            @test Enzyme.Compiler.abs_typeof(ld_phi, enzyme_ctx) == (true, Float64, GPUCompiler.BITS_VALUE)
+
+            # Flattened byte GEP with add(shl(idx, 4), c_off) types both the GEP and the Load
+            f_byte = mod.functions["byte_gep_add_shl"]
+            gep_byte = first(inst for bb in f_byte.blocks for inst in bb.instructions if inst isa LLVM.GetElementPtrInst)
+            ld_byte = first(inst for bb in f_byte.blocks for inst in bb.instructions if inst isa LLVM.LoadInst)
+            @test Enzyme.Compiler.abs_typeof(gep_byte, enzyme_ctx) == (true, Float64, GPUCompiler.BITS_REF)
+            @test Enzyme.Compiler.abs_typeof(ld_byte, enzyme_ctx) == (true, Float64, GPUCompiler.BITS_VALUE)
+        end
+    end
+end
