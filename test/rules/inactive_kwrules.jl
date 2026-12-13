@@ -111,4 +111,16 @@ end
     @test dx ≈ [3.1 * 2.0]
 end
 
+# Issue #4094: inactive_kwarg must also mark the inline-roots parameter inactive (Julia 1.12+)
+@noinline f_kw_rooted_inactive(x; vec, flag) = x * vec[1] * (flag ? 2.0 : 1.0)
+Enzyme.EnzymeRules.inactive_kwarg(::typeof(f_kw_rooted_inactive), x; vec, flag) = nothing
+g_kw_rooted_inactive(x, v) = f_kw_rooted_inactive(x; vec = v, flag = true)
+
+@testset "Inactive kwarg with inline roots" begin
+    @test autodiff(Forward, g_kw_rooted_inactive, Duplicated(2.0, 1.0), Duplicated([3.0], [10.0]))[1] ≈ 6.0
+    dv = [0.0]
+    @test autodiff(Reverse, g_kw_rooted_inactive, Active, Active(2.0), Duplicated([3.0], dv))[1][1] ≈ 6.0
+    @test dv == [0.0]
+end
+
 end # InactiveKWRules
