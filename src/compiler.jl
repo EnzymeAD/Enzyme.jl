@@ -6537,19 +6537,17 @@ function value_truetype_entries(world::UInt, @nospecialize(val::LLVM.Value), dl:
 end
 
 """
-    arg_truetype_md(world, f, dl, enzyme_ctx)
+    annotate_arg_truetype!(world, f, dl, enzyme_ctx)
 
-Function-level `!enzyme_arg_truetype` metadata for `f`, with one `MDNode` operand
-per parameter (empty `!{}` for parameters without by-value truetype info), or
-`nothing` if no parameter has truetype entries.
+Attach function-level `!enzyme_arg_truetype` metadata to `f` along with
+`"enzyme_truetype_id"="<idx>"` parameter attributes on each by-value parameter
+that has concrete truetype entries, indexing into `!enzyme_arg_truetype`.
 """
-function arg_truetype_md(world::UInt, f::LLVM.Function, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+function annotate_arg_truetype!(world::UInt, f::LLVM.Function, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
     params = collect(f.parameters)
     isempty(params) && return nothing
     arg_mds = LLVM.Metadata[]
-    any_found = false
-    empty_md = LLVM.MDNode(LLVM.Metadata[])
-    for p in params
+    for (idx, p) in enumerate(params)
         pty = LLVM.value_type(p)
         entries = if pty isa LLVM.PointerType || pty isa LLVM.FloatingPointType || !LLVM.issized(pty)
             nothing
@@ -6558,13 +6556,24 @@ function arg_truetype_md(world::UInt, f::LLVM.Function, dl::LLVM.DataLayout, enz
             value_truetype_entries(world, p, dl, size, enzyme_ctx)
         end
         if entries !== nothing && has_concrete_truetype_entry(entries)
-            push!(arg_mds, fullmd_entries_to_md(entries))
-            any_found = true
-        else
-            push!(arg_mds, empty_md)
+            md = fullmd_entries_to_md(entries)
+            existing = findfirst(==(md), arg_mds)
+            md_id = if existing !== nothing
+                existing - 1
+            else
+                push!(arg_mds, md)
+                length(arg_mds) - 1
+            end
+            push!(
+                f.parameter_attributes[idx],
+                LLVM.StringAttribute("enzyme_truetype_id", string(md_id)),
+            )
         end
     end
-    return any_found ? LLVM.MDNode(arg_mds) : nothing
+    if !isempty(arg_mds)
+        f.metadata["enzyme_arg_truetype"] = LLVM.MDNode(arg_mds)
+    end
+    return nothing
 end
 
 """
@@ -7057,10 +7066,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     for f in mod.functions
         if !isempty(f.blocks)
-            arg_md = arg_truetype_md(job.world, f, DL, enzyme_ctx)
-            if arg_md !== nothing
-                f.metadata["enzyme_arg_truetype"] = arg_md
-            end
+            annotate_arg_truetype!(job.world, f, DL, enzyme_ctx)
         end
 
         _, RT = enzyme_custom_extract_mi(f, false)
