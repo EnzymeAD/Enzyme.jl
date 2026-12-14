@@ -17,6 +17,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Forward-mode `jacobian` and `gradient` threw a `MethodError` when the function returns a GPU array, for example a `CuArray` or `JLArray` [#4221].
 - Chunked forward-mode `gradient` on GPU arrays fell back to scalar indexing, because `Enzyme.onehot(x, start, endl)` was not defined for `AbstractGPUArray` [#4048], [#4220].
 - Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed.
+- Julia 1.14: differentiation of `hcat`, `vcat` and `hvcat` of more than 32 numbers when SparseArrays is loaded. An `invoke` with a `Method` target in the runtime iterate path now uses the signature type of the `Method` [#4123].
 
 
 ## v0.13.222 - 2026-12-13
@@ -93,6 +94,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4113]: https://github.com/EnzymeAD/Enzyme.jl/issues/4113
 [#4118]: https://github.com/EnzymeAD/Enzyme.jl/issues/4118
 [#4121]: https://github.com/EnzymeAD/Enzyme.jl/issues/4121
+[#4123]: https://github.com/EnzymeAD/Enzyme.jl/issues/4123
 [#4125]: https://github.com/EnzymeAD/Enzyme.jl/issues/4125
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
 [#4127]: https://github.com/EnzymeAD/Enzyme.jl/issues/4127
