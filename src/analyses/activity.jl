@@ -522,6 +522,10 @@ function active_reg_nothrow_generator(world::UInt, source::Union{Method, LineNum
 end
 
 @eval Base.@assume_effects :removable :foldable :nothrow @inline function active_reg_nothrow(::Type{T})::ActivityState where {T}
+    # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
+    # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
+    # fallback body (fixed by JuliaLang/julia#65531). This empty `:meta` takes the tags.
+    $(Expr(:meta))
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, active_reg_nothrow_generator))
 end

@@ -146,3 +146,17 @@ Enzyme.EnzymeRules.inactive_type(::Type{InactiveScopedBox}) = true
         end
     end
 end
+
+@testset "Generated-only functions with @assume_effects" begin
+    # The methods must use their generator, not the empty fallback body (JuliaLang/julia#65531).
+    for (f, tt) in (
+            (Enzyme.Compiler.active_reg_nothrow, Tuple{Type{Float64}}),
+            (Enzyme.Compiler.Interpreter.rule_backedge_holder, Tuple{typeof(sin)}),
+            (Enzyme.Compiler.primal_return_type, Tuple{typeof(Reverse), Type{typeof(sin)}, Type{Tuple{Float64}}}),
+        )
+        @test Base.hasgenerator(first(methods(f)))
+        @test Base.return_types(f, tt) != [Union{}]
+    end
+    @test Enzyme.Compiler.active_reg_nothrow(Float64) == Enzyme.Compiler.ActiveState
+    @test Enzyme.Compiler.guaranteed_const(Int)
+end
