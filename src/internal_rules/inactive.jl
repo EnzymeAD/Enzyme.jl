@@ -172,6 +172,7 @@ end
 @inline EnzymeRules.inactive_type(v::Type{Char}) = true
 @inline EnzymeRules.inactive_type(v::Type{T}) where {T <: Integer} = true
 @inline EnzymeRules.inactive_type(v::Type{T}) where {T <: DataType} = true
+@inline EnzymeRules.inactive_type(v::Type{Core.TypeofVararg}) = true
 @inline EnzymeRules.inactive_type(v::Type{T}) where {T <: Module} = true
 @inline EnzymeRules.inactive_type(v::Type{T}) where {T <: AbstractString} = true
 @inline EnzymeRules.inactive_type(v::Type{Core.MethodMatch}) = true
