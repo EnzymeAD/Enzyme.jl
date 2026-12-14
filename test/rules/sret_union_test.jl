@@ -36,3 +36,49 @@ end
     grads = Enzyme.gradient(Reverse, my_func_union, 1.0)
     @test grads[1] ≈ 2.0
 end
+
+@noinline function sret_union_lookup(d::Dict{Symbol, Int}, k::Symbol)::Union{Int, Nothing}
+    return get(d, k, nothing)
+end
+
+@noinline function sret_union_multi_int(flag::Int)::Union{Int64, Int32, Nothing}
+    return flag == 1 ? Int64(1) : (flag == 2 ? Int32(2) : nothing)
+end
+
+@noinline function sret_union_float(x::Float64, flag::Bool)::Union{Float64, Nothing}
+    return flag ? x * x : nothing
+end
+
+@testset "Union sret alloca typing and inactivity" begin
+    d = Dict(:a => 1, :b => 2)
+    function f_lookup(x::Vector{Float64}, d::Dict{Symbol, Int}, k::Symbol)
+        idx = sret_union_lookup(d, k)
+        idx === nothing && error("missing")
+        return x[idx]^2
+    end
+    dx = zeros(2)
+    Enzyme.autodiff(Reverse, f_lookup, Active, Duplicated([3.0, 4.0], dx), Const(d), Const(:b))
+    @test dx == [0.0, 8.0]
+    dx .= 0.0
+    Enzyme.autodiff(set_runtime_activity(Reverse), f_lookup, Active, Duplicated([3.0, 4.0], dx), Const(d), Const(:b))
+    @test dx == [0.0, 8.0]
+
+    function f_multi_int(x::Vector{Float64}, flag::Int)
+        idx = sret_union_multi_int(flag)
+        idx === nothing && error("missing")
+        return x[Int(idx)]^2
+    end
+    dx .= 0.0
+    Enzyme.autodiff(Reverse, f_multi_int, Active, Duplicated([3.0, 4.0], dx), Const(2))
+    @test dx == [0.0, 8.0]
+    dx .= 0.0
+    Enzyme.autodiff(set_runtime_activity(Reverse), f_multi_int, Active, Duplicated([3.0, 4.0], dx), Const(2))
+    @test dx == [0.0, 8.0]
+
+    function f_float(x::Float64, flag::Bool)
+        v = sret_union_float(x, flag)
+        return v === nothing ? 0.0 : 3.0 * v
+    end
+    @test Enzyme.autodiff(Reverse, f_float, Active, Active(2.0), Const(true))[1][1] ≈ 12.0
+    @test Enzyme.autodiff(Reverse, f_float, Active, Active(2.0), Const(false))[1][1] ≈ 0.0
+end

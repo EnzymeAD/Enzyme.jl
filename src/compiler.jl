@@ -7023,6 +7023,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         if !API.HasFromStack(inst) && isa(inst, LLVM.AllocaInst)
             calluse = LLVM.CallInst[]
             is_returnroots = false
+            is_sret_union_box = false
+            has_non_union_sret = false
             for u in inst.users
                 if isa(u, LLVM.CallInst)
                     for i in 1:2
@@ -7037,11 +7039,18 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                             for attr in collect(llvmfn.parameter_attributes[i])
                                 if attr.kind == sretkind
                                     hassret = true
+                                    has_non_union_sret = true
                                     break
                                 end
                                 if attr.kind == "enzymejl_returnRoots"
                                     hassret = true
                                     is_returnroots = true
+                                    has_non_union_sret = true
+                                    break
+                                end
+                                if attr.kind == "enzymejl_sret_union_bytes"
+                                    hassret = true
+                                    is_sret_union_box = true
                                     break
                                 end
                             end
@@ -7058,23 +7067,82 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     _, RT = enzyme_custom_extract_mi(cu, false)
                     push!(RTs, RT)
                 end
-                @assert all(RTs[1] == RT for RT in RTs)
-                RT = RTs[1]
-                if RT !== nothing
-                    llrt, sret, returnRoots = get_return_info(RT)
-                    at = inst.allocated_type
-                    if !(sret isa Nothing) && !is_sret_union(RT)
-                        if is_returnroots
-                            @assert returnRoots !== nothing
-                            RT = equivalent_rooted_type(RT)
-                        end
-                        lRT = convert(LLVMType, RT)
-                        if LLVM.storage_size(DL, lRT) == LLVM.storage_size(DL, at)
-                            inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(RT))))])
-                            if EmitTypeNames[]
-                                inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(RT))])
+                alloc_ty = nothing
+                if is_sret_union_box && !has_non_union_sret
+                    only_written_by_calls = let todo = LLVM.Value[inst], seen = Set{LLVM.Value}()
+                        ok = true
+                        while !isempty(todo) && ok
+                            v = pop!(todo)
+                            v in seen && continue
+                            push!(seen, v)
+                            for u in v.uses
+                                usr = u.user
+                                if !mayWriteToMemory(usr)
+                                    if isa(usr, LLVM.AddrSpaceCastInst) || isa(usr, LLVM.BitCastInst) ||
+                                            isa(usr, LLVM.GetElementPtrInst) || isa(usr, LLVM.SelectInst) ||
+                                            isa(usr, LLVM.PHIInst)
+                                        push!(todo, usr)
+                                    end
+                                    continue
+                                end
+                                if isa(usr, LLVM.CallInst)
+                                    usr in calluse && continue
+                                    cf = usr.called_operand
+                                    if cf isa LLVM.Function && (
+                                            cf.intrinsic == LLVM.Intrinsic("llvm.lifetime.start") ||
+                                            cf.intrinsic == LLVM.Intrinsic("llvm.lifetime.end")
+                                        )
+                                        continue
+                                    end
+                                end
+                                ok = false
+                                break
                             end
                         end
+                        ok
+                    end
+                    if only_written_by_calls && all(RT -> RT !== nothing && is_sret_union(RT), RTs)
+                        inline_tys = DataType[]
+                        counter = Ref(0)
+                        for RT in RTs
+                            counter[] = 0
+                            for_each_uniontype_small(RT, counter) do subty
+                                if !(Base.issingletontype(subty) && isa(subty, DataType))
+                                    push!(inline_tys, subty)
+                                end
+                            end
+                            counter[] > 127 && break
+                        end
+                        if counter[] <= 127
+                            unique!(inline_tys)
+                            if length(inline_tys) == 1
+                                alloc_ty = inline_tys[1]
+                            end
+                            if !isempty(inline_tys) && all(T -> guaranteed_const_nongen(T, job.world), inline_tys)
+                                inst.metadata["enzyme_inactive"] = inactive_md(INACTIVE_GUARANTEED_CONST)
+                            end
+                        end
+                    end
+                elseif !is_sret_union_box
+                    @assert all(RTs[1] == RT for RT in RTs)
+                    RT = RTs[1]
+                    if RT !== nothing
+                        _, sret, returnRoots = get_return_info(RT)
+                        if !(sret isa Nothing) && !is_sret_union(RT)
+                            if is_returnroots
+                                @assert returnRoots !== nothing
+                                alloc_ty = equivalent_rooted_type(RT)
+                            else
+                                alloc_ty = RT
+                            end
+                        end
+                    end
+                end
+                if alloc_ty !== nothing &&
+                        LLVM.storage_size(DL, convert(LLVMType, alloc_ty)) == LLVM.storage_size(DL, inst.allocated_type)
+                    inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(alloc_ty))))])
+                    if EmitTypeNames[]
+                        inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(alloc_ty))])
                     end
                 end
             end
