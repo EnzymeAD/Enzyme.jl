@@ -1303,8 +1303,9 @@ Return a `{ptr, i8}` split union return of type `uty` for `args[1]`, a boxed val
 the split union `UT`. An internal function (see [`outlined_function!`](@ref)) with the
 parameters `args` compares the type of the value with each member that `UT` holds
 unboxed. `member(B2, k, T, params)` makes the result for the member `T`, whose 1-based
-position in `for_each_uniontype_small` order is `k`. A value of any other type is
-returned boxed, with the selector `union_box_selector(0)`.
+position in `for_each_uniontype_small` order is `k`. `Union{}` is returned boxed with
+its index, as Julia does. A value of any other type is returned boxed, with the selector
+`union_box_selector(0)`.
 """
 function union_member_dispatch!(@nospecialize(member), B::LLVM.IRBuilder, name::String, uty::LLVM.LLVMType, args::Vector{LLVM.Value}, @nospecialize(UT::Type))::LLVM.Value
     T_int8 = LLVM.Int8Type()
@@ -1312,12 +1313,19 @@ function union_member_dispatch!(@nospecialize(member), B::LLVM.IRBuilder, name::
         params = collect(LLVM.Value, func.parameters)
         obj = params[1]
         tag = emit_jltypeof!(B2, obj, nothing)
+        boxed_bottom = any(is_typeofbottom_typealias, Base.uniontypes(UT))
         for (k, T) in enumerate(uniontype_small_members(UT)[1])
             bb = BasicBlock(func, "member")
             next = BasicBlock(func, "next")
             br!(B2, icmp!(B2, LLVM.IntPredicate.EQ, tag, unsafe_to_llvm(B2, T)), bb, next)
             position!(B2, LLVM.at_end(bb))
-            ret!(B2, member(B2, k, T, params))
+            if T === Core.TypeofBottom && boxed_bottom
+                # `Union{}` has an index, but Julia returns it boxed (see `for_each_uniontype_small`).
+                v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
+                ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(k)), 1))
+            else
+                ret!(B2, member(B2, k, T, params))
+            end
             position!(B2, LLVM.at_end(next))
         end
         v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)

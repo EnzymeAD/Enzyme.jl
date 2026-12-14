@@ -409,6 +409,20 @@ function classify_arguments(
     return args
 end
 
+# Whether Julia's `for_each_uniontype_small` treats the union member `ty` as
+# `typeof(Union{})`. Since julia#55508 (1.12) the abstract `Type{Union{}}` takes a selector
+# index. Since julia#61915 (1.14) `typeof(Union{})` itself takes this path also. In both
+# cases the union does not count as all-unboxed. Julia 1.10 and 1.11 have no such case.
+@inline function is_typeofbottom_typealias(@nospecialize(ty))::Bool
+    @static if VERSION >= v"1.14-"
+        return ty === Core.TypeofBottom || ty === Type{Union{}}
+    elseif VERSION >= v"1.12-"
+        return ty === Type{Union{}}
+    else
+        return false
+    end
+end
+
 # https://github.com/JuliaLang/julia/blob/64378db18b512677fc6d3b012e6d1f02077af191/src/cgutils.cpp#L823
 # returns if all unboxed
 function for_each_uniontype_small(@nospecialize(f), @nospecialize(ty::Type), counter::Base.RefValue{Int} = Ref(0))
@@ -419,6 +433,12 @@ function for_each_uniontype_small(@nospecialize(f), @nospecialize(ty::Type), cou
         allunbox = for_each_uniontype_small(f, ty.a, counter)
         allunbox &= for_each_uniontype_small(f, ty.b, counter)
         return allunbox
+    end
+    if is_typeofbottom_typealias(ty)
+        # Julia gives this member an index, but the union is not all-unboxed.
+        counter[] += 1
+        f(Core.TypeofBottom)
+        return false
     end
     # https://github.com/JuliaLang/julia/blob/170d6439445c86e640214620dad3423d2bb42337/src/codegen.cpp#L1233
     if is_union_member_unboxed(ty)

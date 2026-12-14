@@ -523,3 +523,31 @@ d3_default_ccall(x) = only(autodiff(Forward, d2_default_ccall, Duplicated(x, 1.0
     @test d3_inline_ccall(x) ≈ d3_default_ccall(x)
     @test sum_d1_inline_ccall([x, x]) ≈ 2 * d1_default_ccall(x)
 end
+
+# A pointer-free struct that is not `isbits`: in a union it sorts after `Type{Union{}}`.
+struct UnionAfterBottom
+    a::Union{Float64, Nothing}
+end
+
+@noinline function bottom_union_ret(x::Float64, c::Int)
+    c == 0 && return Union{}
+    c == 1 && return x * x
+    return UnionAfterBottom(x * x)
+end
+
+@noinline function bottom_ghost_union_ret(c::Int)
+    c == 0 && return Union{}
+    return nothing
+end
+
+@testset "Union return with a typeof(Union{}) member" begin
+    # Julia 1.12 and later give `Type{Union{}}` a selector index in a split union return,
+    # so the index of `UnionAfterBottom` is 3, not 2.
+    for c in 0:2
+        res = autodiff(ForwardWithPrimal, bottom_union_ret, Const, Duplicated(3.0, 1.0), Const(c))
+        @test res[1] === bottom_union_ret(3.0, c)
+    end
+    # Julia 1.14 returns `Union{Nothing, typeof(Union{})}` boxed, not as a selector byte.
+    res = autodiff(ForwardWithPrimal, bottom_ghost_union_ret, Const, Const(1))
+    @test res[1] === nothing
+end
