@@ -6538,6 +6538,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     base, offset = get_base_and_offset(ptr)
     offset += extra_offset
     legal, jTy, byref = abs_typeof(base, enzyme_ctx)
+    if !legal && base isa LLVM.GetElementPtrInst
+        # A GEP with a dynamic index into the elements of a `Ptr{T}`, with trailing constant
+        # indices that select the byte `inner` in the element. If the dynamic index does not
+        # move by whole elements, the result is not legal.
+        legal, jTy, byref, inner = abs_typeof_variable_gep(base, enzyme_ctx, false, Set{LLVM.PHIInst}())
+        if legal
+            offset += inner
+        end
+    end
     if !legal
         if base isa LLVM.AllocaInst && nbytes !== nothing && offset >= 0 && depth < 4
             return alloca_memtransfer_entries(world, base, offset, nbytes, enzyme_ctx, depth)
