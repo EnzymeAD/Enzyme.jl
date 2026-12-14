@@ -478,11 +478,12 @@ function union_unboxed_selector!(B::LLVM.IRBuilder, res::LLVM.Value)::LLVM.Value
     return select!(B, union_return_isboxed!(B, res), LLVM.ConstantInt(LLVM.value_type(sel), 0), sel)
 end
 
+# A split union holds a member unboxed if Julia does not box it (`deserves_unionbox` in
+# `codegen.cpp`, the same test as `deserves_argbox`). Before julia#55045 the member also
+# had to be free of GC pointers.
 @inline function is_union_member_unboxed(@nospecialize(ty))::Bool
     @static if UNION_INLINE_ROOTS
-        ty isa DataType || return false
-        (Base.isconcretetype(ty) && !ismutabletype(ty)) || return false
-        return Base.issingletontype(ty) || Base.allocatedinline(ty)
+        return ty isa Type && !deserves_argbox(ty)
     else
         return Base.isconcretetype(ty) && !ismutabletype(ty) && Base.datatype_pointerfree(ty)
     end
@@ -495,15 +496,15 @@ end
 end
 
 """
-    uniontype_small_members(UT) -> Vector{Any}
+    uniontype_small_members(UT) -> (members::Vector{Any}, allunbox::Bool)
 
 Return the members of the union `UT` that a split union holds unboxed, in
-`for_each_uniontype_small` order.
+`for_each_uniontype_small` order, and `true` if these are all members of `UT`.
 """
-function uniontype_small_members(@nospecialize(UT::Type))::Vector{Any}
+function uniontype_small_members(@nospecialize(UT::Type))::Tuple{Vector{Any}, Bool}
     members = Any[]
-    for_each_uniontype_small(Base.Fix1(push!, members), UT)
-    return members
+    allunbox = for_each_uniontype_small(Base.Fix1(push!, members), UT)
+    return members, allunbox
 end
 
 """
@@ -525,8 +526,7 @@ function union_alloca_info(@nospecialize(UT::Type))::Tuple{Int, Int, Int, Bool}
     nbytes = 0
     align = 0
     roots = 0
-    members = Any[]
-    allunbox = for_each_uniontype_small(Base.Fix1(push!, members), UT)
+    members, allunbox = uniontype_small_members(UT)
     for jlrettype in members
         if !(Base.issingletontype(jlrettype) && isa(jlrettype, DataType))
             nb1 = sizeof(jlrettype)

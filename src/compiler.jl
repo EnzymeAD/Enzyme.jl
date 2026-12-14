@@ -5097,11 +5097,15 @@ rather than taking it as an already-loaded value.
 
 Both `sret` and `roots` are pointers; a fresh `jltype` value is built by loading the
 untracked fields from `sret` and the tracked ones from `roots`.
+
+A type that only consists of tracked pointers normally has no separate roots. Pass
+`all_roots = true` for a member of a split union return, which keeps such a type in the
+return roots also (julia#55045).
 """
-function recombine_value_ptr!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, sret::LLVM.Value, roots::LLVM.Value; must_cache::Bool = false)::LLVM.Value
+function recombine_value_ptr!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, sret::LLVM.Value, roots::LLVM.Value; must_cache::Bool = false, all_roots::Bool = false)::LLVM.Value
     tracked = CountTrackedPointers(jltype)
     @assert tracked.count > 0
-    @assert !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
+    @assert all_roots || !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
     root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
     return move_sret_tofrom_roots!(builder, jltype, sret, root_ty, roots, RootAndSRetPointerToValue; must_cache)
 end
@@ -5115,12 +5119,14 @@ which must have room for `CountTrackedPointers(value_type(sret)).count` entries.
 This is the split [`recombine_value!`](@ref) undoes: a caller that needs to hand a
 value on through the `sret`/`returnRoots` convention writes the tracked pointers here
 and the inline data into the `sret` buffer separately.
+
+Pass `all_roots = true` for a member of a split union return, see [`recombine_value_ptr!`](@ref).
 """
-function extract_roots_from_value!(builder::LLVM.IRBuilder, sret::LLVM.Value, roots::LLVM.Value)
+function extract_roots_from_value!(builder::LLVM.IRBuilder, sret::LLVM.Value, roots::LLVM.Value; all_roots::Bool = false)
     jltype = sret.value_type
     tracked = CountTrackedPointers(jltype)
     @assert tracked.count > 0
-    @assert !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
+    @assert all_roots || !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
     root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
     return move_sret_tofrom_roots!(builder, jltype, sret, root_ty, roots, SRetValueToRootPointer)
 end
@@ -5976,14 +5982,7 @@ function lower_convention(
                                 # julia#55045: a member with GC pointers is split, its data in
                                 # the union buffer and its pointers in the return roots.
                                 @assert retRootPtr !== nothing
-                                move_sret_tofrom_roots!(
-                                    builder,
-                                    llty,
-                                    sretPtr,
-                                    convert(LLVMType, AnyArray(nroots)),
-                                    retRootPtr,
-                                    RootAndSRetPointerToValue,
-                                )
+                                recombine_value_ptr!(builder, llty, sretPtr, retRootPtr; all_roots = true)
                             else
                                 load!(
                                     builder,

@@ -1201,43 +1201,57 @@ function union_return_operand(gutils::GradientUtils, orig::LLVM.CallInst, B::LLV
     primal && return new_from_original(gutils, op)
     is_constant_value(gutils, op) || return invert_pointer(gutils, op, B)
     width = get_width(gutils)
-    ty = i == 1 ? LLVM.ArrayType(LLVM.Int8Type(), nbytes) : convert(LLVMType, AnyArray(roots))
-    lanes = LLVM.UndefValue(LLVM.ArrayType(LLVM.PointerType(ty), Int(width)))
-    for idx in 1:width
-        scratch = alloca!(alloctx, ty)
+    scratch = LLVM.Value[]
+    for _ in 1:width
         if i == 1
-            LLVM.alignment!(scratch, align)
+            buffer = alloca!(alloctx, LLVM.ArrayType(LLVM.Int8Type(), nbytes))
+            LLVM.alignment!(buffer, align)
+            push!(scratch, buffer)
+        else
+            # The roots are GC roots of the call (`mark_return_roots!`), so they start as null.
+            push!(scratch, create_rooted_array(alloctx, roots))
         end
-        width == 1 && return scratch
-        lanes = insert_value!(B, lanes, scratch, idx - 1)
+    end
+    width == 1 && return scratch[1]
+    lanes = LLVM.UndefValue(LLVM.ArrayType(scratch[1].value_type, Int(width)))
+    for (idx, lane) in enumerate(scratch)
+        lanes = insert_value!(B, lanes, lane, idx - 1)
     end
     return lanes
 end
 
 """
-    boxed_union_return(RealRt, orig) -> Bool
+    union_return_kind(RealRt, orig) -> Symbol
 
-Return `true` if `orig` returns the split union `RealRt` and a rule result holds
-it boxed, as for a `Union` field that is not an isbits union. (Since Julia 1.14,
-julia#55045, a split union can also hold members with GC pointers.)
+Say how a rule result holds the return value of `orig` in a field, as in a
+`Duplicated{RealRt}` rule result, if `orig` returns the split union `RealRt`:
+
+- `:inline`: `RealRt` is an isbits union, and the field stores it inline. Use
+  [`inline_union_value!`](@ref) to read such a field.
+- `:boxed`: the field holds a pointer to the boxed value. (Since Julia 1.14,
+  julia#55045, a split union can also hold members with GC pointers.)
+- `:none`: `orig` does not return a split union.
 """
-function boxed_union_return(@nospecialize(RealRt::Type), orig::LLVM.CallInst)::Bool
-    is_sret_union(RealRt) || return false
-    Base.isbitsunion(RealRt) && return false
-    return orig.value_type isa LLVM.StructType
+function union_return_kind(@nospecialize(RealRt::Type), orig::LLVM.CallInst)::Symbol
+    (is_sret_union(RealRt) && orig.value_type isa LLVM.StructType) || return :none
+    return Base.isbitsunion(RealRt) ? :inline : :boxed
 end
 
 """
-    inline_union_return(RealRt, orig) -> Bool
+    inline_union_field!(B, src, offset, UT) -> (payload, selector)
 
-Return `true` if `orig` returns the split union `RealRt` and a struct field of
-`RealRt`, as in a `Duplicated{RealRt}` rule result, stores it inline: `RealRt`
-is an isbits union. Use [`inline_union_value!`](@ref) to read such a field.
+`src` points to memory that holds a field of the isbits union `UT` inline at byte
+`offset`: the data of one component, then a selector byte with the 0-based index of
+the component in `Base.uniontypes` order. Return a pointer to the data and the
+loaded selector.
 """
-function inline_union_return(@nospecialize(RealRt::Type), orig::LLVM.CallInst)::Bool
-    is_sret_union(RealRt) || return false
-    Base.isbitsunion(RealRt) || return false
-    return orig.value_type isa LLVM.StructType
+function inline_union_field!(B::LLVM.IRBuilder, src::LLVM.Value, offset::Integer, @nospecialize(UT::Union))::Tuple{LLVM.Value, LLVM.Value}
+    T_int8 = LLVM.Int8Type()
+    T_int64 = LLVM.Int64Type()
+    base = bitcast!(B, src, LLVM.PointerType(T_int8, LLVM.addrspace(src.value_type)))
+    payload = gep!(B, T_int8, base, LLVM.Value[LLVM.ConstantInt(T_int64, offset)])
+    selp = gep!(B, T_int8, base, LLVM.Value[LLVM.ConstantInt(T_int64, offset + union_alloca_type(UT))])
+    return payload, load!(B, T_int8, selp)
 end
 
 """
@@ -1251,12 +1265,64 @@ the 1-based index of the component, the 0-based selector of the field plus one.
 function inline_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, src::LLVM.Value, offset::Integer, buffer::LLVM.Value, @nospecialize(UT::Union))::LLVM.Value
     T_int8 = LLVM.Int8Type()
     T_int64 = LLVM.Int64Type()
-    nbytes = union_alloca_type(UT)
-    field = gep!(B, T_int8, bitcast!(B, src, LLVM.PointerType(T_int8, LLVM.addrspace(src.value_type))), LLVM.Value[LLVM.ConstantInt(T_int64, offset)])
-    memcpy!(B, buffer, 0, field, 0, LLVM.ConstantInt(T_int64, nbytes))
-    sel = load!(B, T_int8, gep!(B, T_int8, field, LLVM.Value[LLVM.ConstantInt(T_int64, nbytes)]))
+    field, sel = inline_union_field!(B, src, offset, UT)
+    memcpy!(B, buffer, 0, field, 0, LLVM.ConstantInt(T_int64, union_alloca_type(UT)))
     v = insert_value!(B, LLVM.UndefValue(uty), LLVM.null(LLVM.elements(uty)[1]), 0)
     return insert_value!(B, v, add!(B, sel, LLVM.ConstantInt(T_int8, 1)), 1)
+end
+
+"""
+    outlined_function!(build, B, name, key, RT, args) -> LLVM.Value
+
+Call the internal function `name` with `args`, and return its result of type `RT`.
+If the module does not have the function, `build(B2, func)` makes its body, with the
+builder `B2` at the end of the entry block of `func`. `key` tells functions of the
+same `name` apart: there is one function for each `key` and function type.
+
+A rule handler must not add basic blocks to the function that Enzyme differentiates.
+Thus code with control flow goes into such a function, which is inlined later.
+"""
+function outlined_function!(@nospecialize(build), B::LLVM.IRBuilder, name::String, @nospecialize(key), RT::LLVM.LLVMType, args::Vector{LLVM.Value})::LLVM.Value
+    mod = LLVM.parent(LLVM.parent(B.insert_block))
+    fty = LLVM.FunctionType(RT, LLVMType[arg.value_type for arg in args])
+    func, _ = get_function!(mod, "$name.$(hash((key, string(fty))))", fty, LLVM.Attribute[EnumAttribute("alwaysinline")])
+    if isempty(func.blocks)
+        func.linkage = LLVM.Linkage.Internal
+        @dispose B2 = IRBuilder() begin
+            position!(B2, LLVM.at_end(BasicBlock(func, "entry")))
+            build(B2, func)
+        end
+    end
+    return call!(B, fty, func, args)
+end
+
+"""
+    union_member_dispatch!(member, B, name, uty, args, UT) -> LLVM.Value
+
+Return a `{ptr, i8}` split union return of type `uty` for `args[1]`, a boxed value of
+the split union `UT`. An internal function (see [`outlined_function!`](@ref)) with the
+parameters `args` compares the type of the value with each member that `UT` holds
+unboxed. `member(B2, k, T, params)` makes the result for the member `T`, whose 1-based
+position in `for_each_uniontype_small` order is `k`. A value of any other type is
+returned boxed, with the selector `union_box_selector(0)`.
+"""
+function union_member_dispatch!(@nospecialize(member), B::LLVM.IRBuilder, name::String, uty::LLVM.LLVMType, args::Vector{LLVM.Value}, @nospecialize(UT::Type))::LLVM.Value
+    T_int8 = LLVM.Int8Type()
+    return outlined_function!(B, name, UT, uty, args) do B2, func
+        params = collect(LLVM.Value, func.parameters)
+        obj = params[1]
+        tag = emit_jltypeof!(B2, obj, nothing)
+        for (k, T) in enumerate(uniontype_small_members(UT)[1])
+            bb = BasicBlock(func, "member")
+            next = BasicBlock(func, "next")
+            br!(B2, icmp!(B2, LLVM.IntPredicate.EQ, tag, unsafe_to_llvm(B2, T)), bb, next)
+            position!(B2, LLVM.at_end(bb))
+            ret!(B2, member(B2, k, T, params))
+            position!(B2, LLVM.at_end(next))
+        end
+        v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
+        ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(0)), 1))
+    end
 end
 
 """
@@ -1268,54 +1334,21 @@ its type in `UT` as a boxed value has it (see `union_box_selector`). As Julia 1.
 store the GC pointers of `boxed` in the return roots `roots` too: a caller reads
 the pointers of a member from the roots even if the member is boxed. `roots` is
 `nothing` if the call has no return roots.
-
-The type test is in a separate internal function, one for each union type and
-function type, because the caller must not add basic blocks to the function
-that Enzyme differentiates.
 """
 function boxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM.Value, roots::Union{Nothing, LLVM.Value}, @nospecialize(UT::Type))::LLVM.Value
-    mod = LLVM.parent(LLVM.parent(B.insert_block))
-    T_jlvalue = LLVM.StructType(LLVMType[])
-    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     T_int8 = LLVM.Int8Type()
-
-    params = roots === nothing ? LLVMType[T_prjlvalue] : LLVMType[T_prjlvalue, roots.value_type]
-    fty = LLVM.FunctionType(uty, params)
-    func, _ = get_function!(mod, "enzyme.boxed_union_return.$(hash((UT, string(fty))))", fty, LLVM.Attribute[EnumAttribute("alwaysinline")])
-    if isempty(func.blocks)
-        func.linkage = LLVM.Linkage.Internal
-
-        members = uniontype_small_members(UT)
-
-        @dispose B2 = IRBuilder() begin
-            obj = func.parameters[1]
-            rootsp = roots === nothing ? nothing : func.parameters[2]
-            entry = BasicBlock(func, "entry")
-            position!(B2, LLVM.at_end(entry))
-            tag = emit_jltypeof!(B2, obj, nothing)
-            # The selector of a member is its 1-based position in `for_each_uniontype_small` order.
-            for (k, T) in enumerate(members)
-                bb = BasicBlock(func, "member")
-                next = BasicBlock(func, "next")
-                br!(B2, icmp!(B2, LLVM.IntPredicate.EQ, tag, unsafe_to_llvm(B2, T)), bb, next)
-                position!(B2, LLVM.at_end(bb))
-                nroots = Base.issingletontype(T) ? 0 : datatype_npointers(T)
-                if nroots != 0
-                    @assert rootsp !== nothing
-                    llty = convert(LLVMType, T)
-                    val = load!(B2, llty, bitcast!(B2, obj, LLVM.PointerType(llty, Tracked)))
-                    move_sret_tofrom_roots!(B2, llty, val, convert(LLVMType, AnyArray(nroots)), rootsp, SRetValueToRootPointer)
-                end
-                v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-                ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(k)), 1))
-                position!(B2, LLVM.at_end(next))
-            end
-            v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(0)), 1))
+    args = roots === nothing ? LLVM.Value[boxed] : LLVM.Value[boxed, roots]
+    return union_member_dispatch!(B, "enzyme.boxed_union_return", uty, args, UT) do B2, k, T, params
+        obj = params[1]
+        if !Base.issingletontype(T) && datatype_npointers(T) != 0
+            @assert length(params) == 2
+            llty = convert(LLVMType, T)
+            val = load!(B2, llty, bitcast!(B2, obj, LLVM.PointerType(llty, Tracked)))
+            extract_roots_from_value!(B2, val, params[2]; all_roots = true)
         end
+        v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
+        insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(k)), 1)
     end
-
-    return call!(B, fty, func, roots === nothing ? LLVM.Value[boxed] : LLVM.Value[boxed, roots])
 end
 
 """
@@ -1347,49 +1380,18 @@ Copy `boxed`, a boxed value of the isbits union `UT`, into the union buffer
 `buffer` of a call that returns `UT`. Return the `{ptr, i8}` value of type `uty`
 that returns it unboxed: field 0 is null, and the selector is the index of its
 type in `UT`, without the box bit.
-
-The type test is in a separate internal function, one for each union type and
-function type, because the caller must not add basic blocks to the function
-that Enzyme differentiates.
 """
 function unboxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM.Value, buffer::LLVM.Value, @nospecialize(UT::Union))::LLVM.Value
-    mod = LLVM.parent(LLVM.parent(B.insert_block))
-    T_jlvalue = LLVM.StructType(LLVMType[])
-    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     T_int8 = LLVM.Int8Type()
     T_int64 = LLVM.Int64Type()
-
-    fty = LLVM.FunctionType(uty, LLVMType[T_prjlvalue, buffer.value_type])
-    func, _ = get_function!(mod, "enzyme.unboxed_union_return.$(hash((UT, string(fty))))", fty, LLVM.Attribute[EnumAttribute("alwaysinline")])
-    if isempty(func.blocks)
-        func.linkage = LLVM.Linkage.Internal
-
-        members = uniontype_small_members(UT)
-
-        @dispose B2 = IRBuilder() begin
-            obj, bufp = func.parameters
-            entry = BasicBlock(func, "entry")
-            position!(B2, LLVM.at_end(entry))
-            tag = emit_jltypeof!(B2, obj, nothing)
-            unboxed = insert_value!(B2, LLVM.UndefValue(uty), LLVM.null(T_prjlvalue), 0)
-            # The selector of a member is its 1-based position in `for_each_uniontype_small` order.
-            for (k, T) in enumerate(members)
-                bb = BasicBlock(func, "member")
-                next = BasicBlock(func, "next")
-                br!(B2, icmp!(B2, LLVM.IntPredicate.EQ, tag, unsafe_to_llvm(B2, T)), bb, next)
-                position!(B2, LLVM.at_end(bb))
-                if sizeof(T) != 0
-                    memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
-                end
-                ret!(B2, insert_value!(B2, unboxed, LLVM.ConstantInt(T_int8, k), 1))
-                position!(B2, LLVM.at_end(next))
-            end
-            v = insert_value!(B2, LLVM.UndefValue(uty), obj, 0)
-            ret!(B2, insert_value!(B2, v, LLVM.ConstantInt(T_int8, union_box_selector(0)), 1))
+    return union_member_dispatch!(B, "enzyme.unboxed_union_return", uty, LLVM.Value[boxed, buffer], UT) do B2, k, T, params
+        obj, bufp = params
+        if sizeof(T) != 0
+            memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
         end
+        v = insert_value!(B2, LLVM.UndefValue(uty), LLVM.null(LLVM.elements(uty)[1]), 0)
+        insert_value!(B2, v, LLVM.ConstantInt(T_int8, k), 1)
     end
-
-    return call!(B, fty, func, LLVM.Value[boxed, buffer])
 end
 
 """
@@ -1648,11 +1650,11 @@ end
             _, prim_sret, prim_roots = get_return_info(RealRt)
             if rule_sret_union
                 shadowV = res.ref
-            elseif boxed_union_return(RealRt, orig)
+            elseif union_return_kind(RealRt, orig) === :boxed
                 # Each shadow is boxed in the `NTuple`.
                 droots = union_return_operand(gutils, orig, B, alloctx, 2, false)
                 shadowV = boxed_union_shadow!(B, orig.value_type, res, droots, RealRt, width).ref
-            elseif inline_union_return(RealRt, orig)
+            elseif union_return_kind(RealRt, orig) === :inline
                 # Each shadow is boxed in the `NTuple`, and unboxed like the primal.
                 dbuf = union_return_operand(gutils, orig, B, alloctx, 1, false)
                 shadowV = inline_union_shadow!(B, orig.value_type, res, dbuf, RealRt, width).ref
@@ -1701,12 +1703,12 @@ end
             @assert ST == fwd_RT
 
             _, prim_sret, prim_roots = get_return_info(RealRt)
-            if boxed_union_return(RealRt, orig)
+            if union_return_kind(RealRt, orig) === :boxed
                 proots = union_return_operand(gutils, orig, B, alloctx, 2, true)
                 droots = union_return_operand(gutils, orig, B, alloctx, 2, false)
                 normalV = boxed_union_value!(B, orig.value_type, extract_value!(B, res, 0), proots, RealRt).ref
                 shadowV = boxed_union_shadow!(B, orig.value_type, extract_value!(B, res, 1), droots, RealRt, width).ref
-            elseif inline_union_return(RealRt, orig)
+            elseif union_return_kind(RealRt, orig) === :inline
                 # The primal, and for width 1 the shadow, are isbits-union fields of
                 # the rule result, stored inline. Read them from its memory.
                 rule_mem = if sret !== nothing
@@ -2091,10 +2093,7 @@ function box_inline_union!(B::LLVM.IRBuilder, alloctx::LLVM.IRBuilder, val::LLVM
     T_int64 = LLVM.Int64Type()
     slot = alloca!(alloctx, val.value_type, "union.tape")
     store!(B, val, slot)
-    base = bitcast!(B, slot, LLVM.PointerType(T_int8))
-    payload = gep!(B, T_int8, base, LLVM.Value[LLVM.ConstantInt(T_int64, offset)])
-    selp = gep!(B, T_int8, base, LLVM.Value[LLVM.ConstantInt(T_int64, offset + union_alloca_type(UT))])
-    sel = load!(B, T_int8, selp, "union.tape.selector")
+    payload, sel = inline_union_field!(B, slot, offset, UT)
     members = Base.uniontypes(UT)
     boxed = LLVM.Value[]
     for T in members
@@ -2113,15 +2112,6 @@ function box_inline_union!(B::LLVM.IRBuilder, alloctx::LLVM.IRBuilder, val::LLVM
     end
     return result
 end
-
-"""
-    sret_union_tape_inline(T) -> Bool
-
-Return `true` if the tape type `T` of a member of a split `AugmentedReturn`
-union is stored inline in the member. Otherwise the tape field is a pointer to
-the boxed tape (julia#55045 also unboxes such members since Julia 1.14).
-"""
-sret_union_tape_inline(@nospecialize(T)) = T isa DataType && Base.isconcretetype(T) && Base.allocatedinline(T)
 
 """
     sret_union_tape_bitsunion(T) -> Bool
@@ -2143,11 +2133,9 @@ instance (`nothing` if it is not a singleton).
 function bitsunion_tape_select!(B::LLVM.IRBuilder, sret::LLVM.Value, offset::Int, @nospecialize(U::Union))
     T_int1 = LLVM.Int1Type()
     T_int8 = LLVM.Int8Type()
-    T_int64 = LLVM.Int64Type()
-    selp = gep!(B, T_int8, bitcast!(B, sret, LLVM.PointerType(T_int8)), LLVM.Value[LLVM.ConstantInt(T_int64, offset + union_alloca_type(U))])
     # If the union return holds a different member, these bytes are not a selector,
     # and the caller discards the result.
-    sel = freeze!(B, load!(B, T_int8, selp))
+    sel = freeze!(B, inline_union_field!(B, sret, offset, U)[2])
     jlty = nothing
     size = nothing
     singleton = nothing
@@ -2174,10 +2162,11 @@ end
 """
     fill_sret_union_tape!(B, tape, sret, roots, idxv, aug_UT) -> LLVM.Value
 
-Since Julia 1.14 (julia#55045) a member of the split union `aug_UT` (a union of
-`AugmentedReturn`s) with GC pointers keeps its data in the union buffer `sret`
-and its pointers in the return roots `roots`. Return the tape of the member that
-the selector `idxv` names:
+The union buffer `sret` holds a member of the split union `aug_UT` (a union of
+`AugmentedReturn`s). Since Julia 1.14 (julia#55045) a member with GC pointers keeps
+its data in `sret` and its pointers in the return roots `roots`. `roots` is `nothing`
+if the call has no return roots; then no member has GC pointers. Return the tape of
+the member that the selector `idxv` names:
 
 - A tape stored inline is copied into `tape`, a new object of the tape type, and
   `tape` is returned.
@@ -2185,88 +2174,74 @@ the selector `idxv` names:
 - For a boxed member (see `union_unboxed_selector!`) or a singleton tape, `tape` is
   returned unchanged.
 
-The selection is in a separate internal function, one for each union type and
-function type, because the caller must not add basic blocks to the function
-that Enzyme differentiates.
+The selection is in a separate internal function, see [`outlined_function!`](@ref).
 """
-function fill_sret_union_tape!(B::LLVM.IRBuilder, tape::LLVM.Value, sret::LLVM.Value, roots::LLVM.Value, idxv::LLVM.Value, @nospecialize(aug_UT::Type))::LLVM.Value
-    mod = LLVM.parent(LLVM.parent(B.insert_block))
+function fill_sret_union_tape!(B::LLVM.IRBuilder, tape::LLVM.Value, sret::LLVM.Value, roots::Union{Nothing, LLVM.Value}, idxv::LLVM.Value, @nospecialize(aug_UT::Type))::LLVM.Value
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     T_int8 = LLVM.Int8Type()
     T_int64 = LLVM.Int64Type()
 
-    fty = LLVM.FunctionType(T_prjlvalue, LLVMType[T_prjlvalue, sret.value_type, roots.value_type, idxv.value_type])
-    func, _ = get_function!(mod, "enzyme.sret_union_tape.$(hash((aug_UT, string(fty))))", fty, LLVM.Attribute[EnumAttribute("alwaysinline")])
-    if isempty(func.blocks)
-        func.linkage = LLVM.Linkage.Internal
+    args = LLVM.Value[tape, sret, idxv]
+    roots === nothing || push!(args, roots)
+    return outlined_function!(B, "enzyme.sret_union_tape", aug_UT, T_prjlvalue, args) do B2, func
+        params = collect(LLVM.Value, func.parameters)
+        obj, sretp, sel = params
+        rootsp = roots === nothing ? nothing : params[4]
+        sretp = bitcast!(B2, sretp, LLVM.PointerType(T_int8, LLVM.addrspace(sretp.value_type)))
+        objp = bitcast!(B2, obj, LLVM.PointerType(T_int8, Tracked))
 
-        members = uniontype_small_members(aug_UT)
+        entry = B2.insert_block
+        def = BasicBlock(func, "default")
+        position!(B2, LLVM.at_end(def))
+        ret!(B2, obj)
 
-        @dispose B2 = IRBuilder() begin
-            entry = BasicBlock(func, "entry")
-            def = BasicBlock(func, "default")
-            obj, sretp, rootsp, sel = func.parameters
+        position!(B2, LLVM.at_end(entry))
+        sw = switch!(B2, sel, def)
 
-            position!(B2, LLVM.at_end(def))
-            ret!(B2, obj)
+        # The selector of a member is its 1-based position in `for_each_uniontype_small` order.
+        for (k, M) in enumerate(uniontype_small_members(aug_UT)[1])
+            T = EnzymeRules.tape_type(M)
+            Base.issingletontype(T) && continue
+            offset = Int(fieldoffset(M, 3))
+            # An isbits union tape is stored inline, and has no GC pointers. A tape that Julia
+            # boxes is a pointer in the member (julia#55045 also unboxes such members since
+            # Julia 1.14). Any other tape is stored inline.
+            bitsunion = sret_union_tape_bitsunion(T)
+            inline = !deserves_argbox(T)
+            tape_roots = bitsunion ? 0 : inline ? datatype_npointers(T) : 1
+            if rootsp === nothing
+                @assert tape_roots == 0 "Split union member $M has GC pointers, but the call has no return roots"
+            end
 
-            position!(B2, LLVM.at_end(entry))
-            sw = switch!(B2, sel, def)
+            bb = BasicBlock(func, "member")
+            push!(sw.cases, (LLVM.ConstantInt(sel.value_type, k), bb))
+            position!(B2, LLVM.at_end(bb))
+            src = gep!(B2, T_int8, sretp, LLVM.Value[LLVM.ConstantInt(T_int64, offset)])
 
-            # The selector of a member is its 1-based position in `for_each_uniontype_small` order.
-            for (k, M) in enumerate(members)
-                T = EnzymeRules.tape_type(M)
-                Base.issingletontype(T) && continue
-                if sret_union_tape_bitsunion(T)
-                    # The tape has no GC pointers: copy the data of the component that
-                    # its selector names. A singleton copies no bytes.
-                    bb = BasicBlock(func, "member")
-                    push!(sw.cases, (LLVM.ConstantInt(sel.value_type, k), bb))
-                    position!(B2, LLVM.at_end(bb))
-                    src = gep!(B2, T_int8, sretp, LLVM.Value[LLVM.ConstantInt(T_int64, fieldoffset(M, 3))])
-                    _, size, _, _ = bitsunion_tape_select!(B2, sretp, Int(fieldoffset(M, 3)), T)
-                    memcpy!(B2, bitcast!(B2, obj, LLVM.PointerType(T_int8, Tracked)), 0, src, 0, size)
-                    ret!(B2, obj)
-                    continue
-                end
-                inline = sret_union_tape_inline(T)
-                tape_roots = inline ? datatype_npointers(T) : 1
+            if bitsunion
+                # The tape has no GC pointers: copy the data of the component that
+                # its selector names. A singleton copies no bytes.
+                _, size, _, _ = bitsunion_tape_select!(B2, sretp, offset, T)
+                memcpy!(B2, objp, 0, src, 0, size)
+            elseif tape_roots == 0
+                memcpy!(B2, objp, 0, src, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+            else
                 # The tape is the last field, so its roots are the last roots of the member.
                 r0 = datatype_npointers(M) - tape_roots
-
-                bb = BasicBlock(func, "member")
-                push!(sw.cases, (LLVM.ConstantInt(sel.value_type, k), bb))
-                position!(B2, LLVM.at_end(bb))
-
-                src = gep!(B2, T_int8, sretp, LLVM.Value[LLVM.ConstantInt(T_int64, fieldoffset(M, 3))])
                 rsrc = inbounds_gep!(B2, T_prjlvalue, rootsp, LLVM.Value[LLVM.ConstantInt(T_int64, r0)])
                 if !inline
                     ret!(B2, load!(B2, T_prjlvalue, rsrc))
                     continue
                 end
-
-                if tape_roots == 0
-                    memcpy!(B2, bitcast!(B2, obj, LLVM.PointerType(T_int8, Tracked)), 0, src, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
-                else
-                    llty = convert(LLVMType, T)
-                    val = move_sret_tofrom_roots!(
-                        B2,
-                        llty,
-                        bitcast!(B2, src, LLVM.PointerType(llty)),
-                        convert(LLVMType, AnyArray(tape_roots)),
-                        rsrc,
-                        RootAndSRetPointerToValue,
-                    )
-                    store!(B2, val, bitcast!(B2, obj, LLVM.PointerType(llty, Tracked)))
-                    emit_writebarrier!(B2, get_julia_inner_types(B2, obj, val))
-                end
-                ret!(B2, obj)
+                llty = convert(LLVMType, T)
+                val = recombine_value_ptr!(B2, llty, bitcast!(B2, src, LLVM.PointerType(llty)), rsrc; all_roots = true)
+                store!(B2, val, bitcast!(B2, obj, LLVM.PointerType(llty, Tracked)))
+                emit_writebarrier!(B2, get_julia_inner_types(B2, obj, val))
             end
+            ret!(B2, obj)
         end
     end
-
-    return call!(B, fty, func, LLVM.Value[tape, sret, roots, idxv])
 end
 
 function nthfield_if_byref!(B, isboxed, sret_union_type, res)
@@ -2930,7 +2905,6 @@ function enzyme_custom_common_rev(
 
         cur = nothing
         cur_size = nothing
-        cur_offset = nothing
         # A singleton tape, such as `nothing`, is its instance and must not
         # be allocated: `tape === nothing` compares identities.
         T_int1 = LLVM.Int1Type()
@@ -2950,7 +2924,7 @@ function enzyme_custom_common_rev(
                     bitsunion_tape_select!(B, sret, Int(fieldoffset(aug_RT, 3)), jlrettype)
                 any_singleton |= any(Base.issingletontype, Base.uniontypes(jlrettype))
             else
-                if !sret_union_tape_inline(jlrettype)
+                if deserves_argbox(jlrettype)
                     # julia#55045: the member holds a pointer to the boxed tape, which
                     # `fill_sret_union_tape!` returns. Allocate a placeholder.
                     jlrettype = UInt8
@@ -2966,14 +2940,12 @@ function enzyme_custom_common_rev(
             if cur === nothing
                 cur = m_ty
                 cur_size = m_size
-                cur_offset = LLVM.ConstantInt(fieldoffset(aug_RT, 3))
                 cur_singleton = m_singleton
                 cur_singleton_val = m_singleton_val
             else
                 cmpv = icmp!(B, LLVM.IntPredicate.EQ, idxv, LLVM.ConstantInt(idxv.value_type, counter))
                 cur = select!(B, cmpv, m_ty, cur)
                 cur_size = select!(B, cmpv, m_size, cur_size)
-                cur_offset = select!(B, cmpv, LLVM.ConstantInt(fieldoffset(aug_RT, 3)), cur_offset)
                 cur_singleton = select!(B, cmpv, m_singleton, cur_singleton)
                 cur_singleton_val = select!(B, cmpv, m_singleton_val, cur_singleton_val)
             end
@@ -2988,13 +2960,7 @@ function enzyme_custom_common_rev(
         cur_size = select!(B, isboxed, LLVM.ConstantInt(sizeof(UInt8)), cur_size)
 
         sret_union_tape = emit_allocobj!(B, cur, cur_size, false)
-        T_int8 = LLVM.Int8Type()
-        if returnRoots !== nothing
-            # julia#55045: members with GC pointers keep them in the return roots.
-            sret_union_tape = fill_sret_union_tape!(B, sret_union_tape, sret, returnRoots, idxv, miRT)
-        else
-            memcpy!(B, bitcast!(B, sret_union_tape, LLVM.PointerType(T_int8, Tracked)), 0, gep!(B, T_int8, bitcast!(B, sret, LLVM.PointerType(T_int8)), LLVM.Value[cur_offset]), 0, cur_size)
-        end
+        sret_union_tape = fill_sret_union_tape!(B, sret_union_tape, sret, returnRoots, idxv, miRT)
 
         sret_union_tape = nthfield_if_byref!(B, isboxed, sret_union_tape, res)
         if any_singleton
@@ -3106,16 +3072,7 @@ function enzyme_custom_common_rev(
                     CountTrackedPointers(StructTy).count > 0
                 # julia#55045: the primal and the shadow come before the tape, so in
                 # every member their GC pointers are the first return roots.
-                nroots = Int(CountTrackedPointers(StructTy).count)
-                move_sret_tofrom_roots!(
-                    B,
-                    StructTy,
-                    bitcast!(B, res, LLVM.PointerType(StructTy)),
-                    convert(LLVMType, AnyArray(nroots)),
-                    returnRoots,
-                    RootAndSRetPointerToValue;
-                    must_cache = true,
-                )
+                recombine_value_ptr!(B, StructTy, bitcast!(B, res, LLVM.PointerType(StructTy)), returnRoots; must_cache = true, all_roots = true)
             elseif StructTy != LLVM.VoidType()
                 lresV = load!(
                     B,
@@ -3141,7 +3098,7 @@ function enzyme_custom_common_rev(
         # Read them from its memory, at the offsets of `inline_union_RT`.
         inline_union_mem = nothing
         inline_union_RT = nothing
-        if inline_union_return(RealRt, orig) && (needsPrimal || needsShadowJL)
+        if union_return_kind(RealRt, orig) === :inline && (needsPrimal || needsShadowJL)
             if abstract
                 # `res` points to the rule result: it is boxed, or in the union buffer.
                 inline_union_mem = res
@@ -3162,7 +3119,7 @@ function enzyme_custom_common_rev(
             @assert !isghostty(RealRt)
             normalV = extract_value!(B, resV, idx)
             _, prim_sret, prim_roots = get_return_info(RealRt)
-            if boxed_union_return(RealRt, orig)
+            if union_return_kind(RealRt, orig) === :boxed
                 proots = union_return_operand(gutils, orig, B, alloctx, 2, true)
                 normalV = boxed_union_value!(B, orig.value_type, normalV, proots, RealRt).ref
             elseif inline_union_mem !== nothing
@@ -3191,7 +3148,7 @@ function enzyme_custom_common_rev(
                 @assert !isghostty(RealRt)
                 shadowV = extract_value!(B, resV, idx)
                 _, prim_sret, prim_roots = get_return_info(RealRt)
-                if boxed_union_return(RealRt, orig)
+                if union_return_kind(RealRt, orig) === :boxed
                     droots = union_return_operand(gutils, orig, B, alloctx, 2, false)
                     shadowV = boxed_union_shadow!(B, orig.value_type, shadowV, droots, RealRt, width).ref
                 elseif inline_union_mem !== nothing
