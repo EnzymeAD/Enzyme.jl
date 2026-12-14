@@ -647,3 +647,43 @@ end
     @test res.val ≈ 3.0f0
     @test res.derivs[1] ≈ Float32[1, 1, 1]
 end
+
+# Forward-mode `jacobian` returning a GPU array uses the `AbstractGPUArray`
+# `tupstack` method in `EnzymeGPUArraysCoreExt`.
+@testset "GPUArrays forward jacobian tupstack" begin
+    X = JLArray(Float32[1 2 3; 4 5 6])
+    expected = zeros(Float32, 1, 3, 2, 3)
+    for col in 1:3, row in 1:2
+        expected[1, col, row, col] = 1.0f0
+    end
+
+    for chunk in (nothing, Val(2))
+        J = Enzyme.jacobian(Forward, y -> sum(y; dims = 1), X; chunk)[1]
+        @test J isa JLArray{Float32, 4}
+        @test size(J) == (1, 3, 2, 3)
+        @test Array(J) ≈ expected
+    end
+
+    # Concrete inference and layout for large tuples (both 1D and ND `inshape`).
+    cols = ntuple(i -> JLArray(Float32[i, -i]), 100)
+    res1 = @inferred Enzyme.tupstack(cols, (2,), (100,))
+    @test res1 isa JLArray{Float32, 2}
+    @test size(res1) == (2, 100)
+    @test Array(res1) == reduce(hcat, [Float32[i, -i] for i in 1:100])
+
+    res2 = @inferred Enzyme.tupstack(cols, (2,), (10, 10))
+    @test res2 isa JLArray{Float32, 3}
+    @test size(res2) == (2, 10, 10)
+    @test Array(res2) == reshape(Array(res1), 2, 10, 10)
+
+    # 0-D and empty GPU array outputs.
+    z0 = ntuple(i -> JLArray(fill(Float32(i))), 4)
+    r0 = @inferred Enzyme.tupstack(z0, (), (2, 2))
+    @test r0 isa JLArray{Float32, 2}
+    @test Array(r0) == Float32[1 3; 2 4]
+
+    ze = ntuple(_ -> JLArray(Float32[]), 4)
+    re = @inferred Enzyme.tupstack(ze, (0,), (2, 2))
+    @test re isa JLArray{Float32, 3}
+    @test size(re) == (0, 2, 2)
+end
