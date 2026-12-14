@@ -6874,7 +6874,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             sretkind = :sret
             for idx in 1:length(collect(llvmfn.parameters))
                 for attr in collect(llvmfn.parameter_attributes[idx])
-                    if attr.kind == sretkind
+                    # Enzyme reads `enzymejl_sret_union_bytes` from the call site: it tells
+                    # activity analysis that the callee writes the union buffer, also if
+                    # the callee has a rule and is `enzyme_LocalReadOnlyOrThrow`.
+                    if attr.kind == sretkind || attr.kind == "enzymejl_sret_union_bytes"
                         push!(res.argument_attributes[idx], attr)
                     end
                 end

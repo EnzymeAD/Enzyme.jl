@@ -311,6 +311,17 @@ union_bits_f64_direct(x, b) = union_bits_f64(x, b)
     @test res[2] ≈ 9.0
     res = autodiff(Forward, union_bits_f16_caller, BatchDuplicated(Float16(3), (Float16(1), Float16(2))), Const(true))[1]
     @test values(res) == (Float16(300), Float16(600))
+
+    # The function with the rule is the function that `autodiff` gets. The wrapper of
+    # the calling convention then boxes the union, and needs the shadow of the union buffer.
+    @test autodiff(Forward, union_bits_f64, Duplicated(3.0, 1.0), Const(true))[1] ≈ 100.0
+    @test autodiff(Forward, union_bits_f64, Duplicated(3.0, 1.0), Const(false))[1] === nothing
+    res = autodiff(ForwardWithPrimal, union_bits_f64, Duplicated(3.0, 1.0), Const(true))
+    @test res[1] ≈ 100.0
+    @test res[2] ≈ 9.0
+    res = autodiff(ForwardWithPrimal, union_bits_f64, BatchDuplicated(3.0, (1.0, 2.0)), Const(true))
+    @test values(res[1]) == (100.0, 200.0)
+    @test res[2] ≈ 9.0
 end
 
 # Reverse rules for an isbits union return. The `AugmentedReturn` stores the primal

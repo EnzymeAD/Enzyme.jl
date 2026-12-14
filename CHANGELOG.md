@@ -16,7 +16,10 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Wrong type information for the result of a Julia call that is not returned through an sret, which could give errors when reading or writing an inactive field of a struct that also holds active data [#4225].
 - Forward-mode `jacobian` and `gradient` threw a `MethodError` when the function returns a GPU array, for example a `CuArray` or `JLArray` [#4221].
 - Chunked forward-mode `gradient` on GPU arrays fell back to scalar indexing, because `Enzyme.onehot(x, start, endl)` was not defined for `AbstractGPUArray` [#4048], [#4220].
-- Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed.
+- Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed [#4086].
+- Julia 1.14: functions and custom rules that return a small `Union` with a member that holds GC pointers, for example `Union{Nothing, Tuple{Float64, Vector{Float64}}}`. Since JuliaLang/julia#55045 Julia returns such a member unboxed, with its pointers in a return-roots argument [#4086].
+- A reverse-mode custom rule for a function that returns an isbits `Union`, for example `Union{Nothing, Float64}`, failed to compile if the augmented rule had to return the primal or the shadow [#4086].
+- A forward-mode custom rule for a function that returns an isbits `Union` gave an `EnzymeNoShadowError` when `autodiff` was called on that function itself.
 - Julia 1.14: differentiation of `hcat`, `vcat` and `hvcat` of more than 32 numbers when SparseArrays is loaded. An `invoke` with a `Method` target in the runtime iterate path now uses the signature type of the `Method` [#4123].
 
 
@@ -89,6 +92,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4079]: https://github.com/EnzymeAD/Enzyme.jl/issues/4079
 [#4080]: https://github.com/EnzymeAD/Enzyme.jl/issues/4080
 [#4081]: https://github.com/EnzymeAD/Enzyme.jl/issues/4081
+[#4086]: https://github.com/EnzymeAD/Enzyme.jl/issues/4086
 [#4097]: https://github.com/EnzymeAD/Enzyme.jl/issues/4097
 [#4105]: https://github.com/EnzymeAD/Enzyme.jl/issues/4105
 [#4113]: https://github.com/EnzymeAD/Enzyme.jl/issues/4113
