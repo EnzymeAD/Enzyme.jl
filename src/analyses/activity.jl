@@ -268,6 +268,35 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return AnyState
     end
 
+    @static if isdefined(Base, :ScopedValues) && isdefined(Base.ScopedValues, :LazyScopedValue)
+        if !(T isa Union) && T <: Base.ScopedValues.LazyScopedValue
+            if justActive
+                return AnyState
+            end
+            if T in seen
+                return DupState
+            end
+            seen2 = copy(seen)
+            push!(seen2, T)
+            pT = Base.unwrap_unionall(T).parameters[1]
+            if pT isa TypeVar
+                pT = pT.ub
+            end
+            if active_reg_inner(
+                    pT,
+                    seen2,
+                    world,
+                    justActive,
+                    UnionSret,
+                    AbstractIsMixed,
+                ) == AnyState
+                return AnyState
+            else
+                return DupState
+            end
+        end
+    end
+
     # unknown number of fields
     if T isa UnionAll
         aT = Base.argument_datatype(T)

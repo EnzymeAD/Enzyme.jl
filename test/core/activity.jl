@@ -109,3 +109,40 @@ Enzyme.Compiler.is_mutable_array(::Type{<:ExtDevPtr}) = true
 @testset "is_mutable_array methods from a newer world" begin
     @test Enzyme.Compiler.active_reg_nothrow(ExtDevPtr{Float64}) == Enzyme.Compiler.DupState
 end
+
+mutable struct InactiveScopedBox
+    val::Int
+end
+Enzyme.EnzymeRules.inactive_type(::Type{InactiveScopedBox}) = true
+
+@static if isdefined(Base, :ScopedValues)
+    @testset "ScopedValues activity" begin
+        w = Base.get_world_counter()
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Int}, w) == Enzyme.Compiler.AnyState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Union{Nothing, Int}}, w) == Enzyme.Compiler.AnyState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Union{Nothing, InactiveScopedBox}}, w) == Enzyme.Compiler.AnyState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{<:Integer}, w) == Enzyme.Compiler.AnyState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Float64}, w) == Enzyme.Compiler.DupState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Float64}, w; justActive = true) == Enzyme.Compiler.AnyState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue{Any}, w) == Enzyme.Compiler.DupState
+        @test Enzyme.Compiler.active_reg(Base.ScopedValues.ScopedValue, w) == Enzyme.Compiler.DupState
+
+        @static if isdefined(Base.ScopedValues, :LazyScopedValue)
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Int}, w) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Union{Nothing, Int}}, w) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Union{Nothing, InactiveScopedBox}}, w) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{<:Integer}, w) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Float64}, w) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Float64}, w; justActive = true) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Float64}, w; AbstractIsMixed = true) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Union{Nothing, Float64}}, w) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue{Any}, w) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.active_reg(Base.ScopedValues.LazyScopedValue, w) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.active_reg(Union{Base.ScopedValues.LazyScopedValue{Int}, Base.ScopedValues.LazyScopedValue{UInt}}, w) == Enzyme.Compiler.AnyState
+            @test Enzyme.Compiler.active_reg(Union{Base.ScopedValues.LazyScopedValue{Int}, Base.ScopedValues.LazyScopedValue{Float64}}, w) == Enzyme.Compiler.DupState
+            @test Enzyme.Compiler.guaranteed_const_nongen(Base.ScopedValues.LazyScopedValue{Int}, w)
+            @test Enzyme.Compiler.guaranteed_const_nongen(Base.ScopedValues.LazyScopedValue{Union{Nothing, InactiveScopedBox}}, w)
+            @test !Enzyme.Compiler.guaranteed_const_nongen(Base.ScopedValues.LazyScopedValue{Float64}, w)
+        end
+    end
+end
