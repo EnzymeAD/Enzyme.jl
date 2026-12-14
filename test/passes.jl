@@ -1284,3 +1284,73 @@ end
         end
     end
 end
+
+@testset "Range metadata on concrete (i)jl_field_index calls" begin
+    T2 = NamedTuple{(:a, :b), Tuple{Float64, Float64}}
+    p_T2 = UInt(pointer_from_objref(T2))
+    p_Nothing = UInt(pointer_from_objref(Nothing))
+    p_Any = UInt(pointer_from_objref(Any))
+    GC.@preserve T2 begin
+        LLVM.Context(; opaque_pointers = true) do ctx
+            mod = parse(
+                LLVM.Module, """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                declare i32 @ijl_field_index(ptr addrspace(10), ptr addrspace(10), i32)
+                declare i32 @jl_field_index(ptr addrspace(10), ptr addrspace(10), i32)
+
+                define i32 @f_noerr(ptr addrspace(10) %sym) {
+                entry:
+                  %i = call i32 @ijl_field_index(ptr addrspace(10) addrspacecast (ptr inttoptr (i64 $p_T2 to ptr) to ptr addrspace(10)), ptr addrspace(10) %sym, i32 0)
+                  ret i32 %i
+                }
+
+                define i32 @f_err(ptr addrspace(10) %sym) {
+                entry:
+                  %i = call i32 @jl_field_index(ptr addrspace(10) addrspacecast (ptr inttoptr (i64 $p_T2 to ptr) to ptr addrspace(10)), ptr addrspace(10) %sym, i32 1)
+                  ret i32 %i
+                }
+
+                define i32 @f_empty_noerr(ptr addrspace(10) %sym) {
+                entry:
+                  %i = call i32 @ijl_field_index(ptr addrspace(10) addrspacecast (ptr inttoptr (i64 $p_Nothing to ptr) to ptr addrspace(10)), ptr addrspace(10) %sym, i32 0)
+                  ret i32 %i
+                }
+
+                define i32 @f_empty_err(ptr addrspace(10) %sym) {
+                entry:
+                  %i = call i32 @ijl_field_index(ptr addrspace(10) addrspacecast (ptr inttoptr (i64 $p_Nothing to ptr) to ptr addrspace(10)), ptr addrspace(10) %sym, i32 1)
+                  ret i32 %i
+                }
+
+                define i32 @f_abstract(ptr addrspace(10) %sym) {
+                entry:
+                  %i = call i32 @ijl_field_index(ptr addrspace(10) addrspacecast (ptr inttoptr (i64 $p_Any to ptr) to ptr addrspace(10)), ptr addrspace(10) %sym, i32 0)
+                  ret i32 %i
+                }
+                """
+            )
+            enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+            @test Enzyme.Compiler.annotate_field_index_range!(mod, enzyme_ctx)
+            @test LLVM.verify(mod) === nothing
+
+            function call_range(fname)
+                f = mod.functions[fname]
+                c = first(inst for bb in f.blocks for inst in bb.instructions if inst isa LLVM.CallInst)
+                haskey(c.metadata, LLVM.MD_range) || return nothing
+                ops = LLVM.operands(c.metadata[LLVM.MD_range])
+                return (convert(Int32, LLVM.Value(ops[1])), convert(Int32, LLVM.Value(ops[2])))
+            end
+
+            @test call_range("f_noerr") == (Int32(-1), Int32(2))
+            @test call_range("f_err") == (Int32(0), Int32(2))
+            @test call_range("f_empty_noerr") == (Int32(-1), Int32(0))
+            @test call_range("f_empty_err") === nothing
+            @test call_range("f_abstract") === nothing
+            # Idempotent on second run
+            @test !Enzyme.Compiler.annotate_field_index_range!(mod, enzyme_ctx)
+        end
+    end
+end
