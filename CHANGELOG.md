@@ -9,6 +9,12 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+### Fixed
+
+- Reverse mode for a tape that Julia does not store inline, or that holds such a tape at any depth: a tape with a GC pointer and either a field of 32768 bytes or more or a last field at an offset of 65536 or more. Split mode failed to compile with `Illegal GC setup in which rerooting is required` or `Illegal calling convention fixup`, or crashed in the forward pass, also where Enzyme uses split mode itself, for example for a dynamic call. A loop with a trip count that is known only at run time could crash in the GC, and a recursive function aborted after `Enzyme: Tape allocation failed`. Such a tape now goes to Julia as an `Enzyme.Compiler.EnzymeTapeToLoad`: a pointer to an object that holds the tape in the layout that Enzyme uses.
+- `autodiff_thunk` with a split mode returned a wrong gradient for a recursive function, or failed with a `ThunkCallError` if Julia had not inferred the call of the thunk.
+- Julia 1.10: split mode failed with `Illegal calling convention fixup` if the tape is one GC-tracked pointer, for example the tape of a loop with a trip count that is known only at run time around a call that keeps an array.
+
 
 ## v0.13.224 - 2026-12-16
 
