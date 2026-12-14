@@ -7229,16 +7229,27 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         Ty = eltype(FT)
         reg = active_reg(Ty, job.world)
         if reg == DupState || reg == MixedState
+            function strip_to_alloca(v::LLVM.Value)
+                while isa(v, LLVM.BitCastInst) ||
+                        isa(v, LLVM.AddrSpaceCastInst) ||
+                        isa(v, LLVM.GetElementPtrInst)
+                    v = v.operands[1]
+                end
+                return v
+            end
             swiftself = has_swiftself(primalf)
-            todo = LLVM.Value[primalf.parameters[1 + swiftself]]
-            done = Set{LLVM.Value}()
+            # Track (val, is_local_container): writes/memsets directly to a local
+            # stack slot holding a value from `f` only overwrite the stack slot,
+            # while loads from it or unknown calls taking it can still reach `f`.
+            todo = Tuple{LLVM.Value, Bool}[(primalf.parameters[1 + swiftself], false)]
+            done = Set{Tuple{LLVM.Value, Bool}}()
             doneInst = Set{LLVM.Instruction}()
             while length(todo) != 0
-                cur = pop!(todo)
-                if cur in done
+                cur, is_local_container = pop!(todo)
+                if (cur, is_local_container) in done
                     continue
                 end
-                push!(done, cur)
+                push!(done, (cur, is_local_container))
                 for u in cur.uses
                     user = u.user
                     if user in doneInst
@@ -7256,27 +7267,30 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 continue
                             end
                         end
-                        push!(todo, user)
+                        next_local = is_local_container && (
+                            isa(user, LLVM.GetElementPtrInst) ||
+                            isa(user, LLVM.BitCastInst) ||
+                            isa(user, LLVM.AddrSpaceCastInst) ||
+                            isa(user, LLVM.PHIInst) ||
+                            isa(user, LLVM.SelectInst)
+                        )
+                        push!(todo, (user, next_local))
                         continue
                     end
 
                     if isa(user, LLVM.StoreInst)
                         # we are capturing the variable
                         if user.operands[1] == cur
-                            base = user.operands[2]
-                            while isa(base, LLVM.BitCastInst) ||
-                                    isa(base, LLVM.AddrSpaceCastInst) ||
-                                    isa(base, LLVM.GetElementPtrInst)
-                                base = base.operands[1]
-                            end
+                            base = strip_to_alloca(user.operands[2])
                             if isa(base, LLVM.AllocaInst)
                                 push!(doneInst, user)
-                                push!(todo, base)
+                                push!(todo, (base, true))
                                 continue
                             end
                         end
                         # we are storing into the variable
                         if user.operands[2] == cur
+                            is_local_container && continue
                             slegal, foundv, byref = abs_typeof(user.operands[1], enzyme_ctx)
                             if slegal
                                 reg2 = active_reg(foundv, job.world)
@@ -7291,8 +7305,40 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                         called = user.called_operand
                         if isa(called, LLVM.Function)
                             intr = called.intrinsic
+                            if intr == LLVM.Intrinsic("llvm.lifetime.start") ||
+                                    intr == LLVM.Intrinsic("llvm.lifetime.end")
+                                continue
+                            end
                             if intr == LLVM.Intrinsic("llvm.memset")
+                                if cur != user.operands[1] || is_local_container
+                                    continue
+                                end
+                            end
+                            if intr == LLVM.Intrinsic("llvm.memcpy") ||
+                                    intr == LLVM.Intrinsic("llvm.memmove")
                                 if cur != user.operands[1]
+                                    cur != user.operands[2] && continue
+                                    sz = user.operands[3]
+                                    if sz isa LLVM.ConstantInt
+                                        entries = memtransfer_entries(
+                                            job.world, user.operands[2], convert(Int, sz), enzyme_ctx, 0, 0
+                                        )
+                                        if entries !== nothing && all(
+                                                ((ct, _),) -> ct != API.DT_Pointer &&
+                                                    ct != API.DT_Anything &&
+                                                    ct != API.DT_Unknown,
+                                                entries,
+                                            )
+                                            continue
+                                        end
+                                    end
+                                    base = strip_to_alloca(user.operands[1])
+                                    if isa(base, LLVM.AllocaInst)
+                                        push!(doneInst, user)
+                                        push!(todo, (base, true))
+                                        continue
+                                    end
+                                elseif is_local_container
                                     continue
                                 end
                             end
@@ -7321,7 +7367,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                         continue
                                     end
                                 end
-                                push!(todo, user)
+                                push!(todo, (user, false))
                                 continue
                             end
                             if !isempty(called.blocks) &&
@@ -7329,7 +7375,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 for (parm, op) in
                                     zip(called.parameters, user.arguments)
                                     if op == cur
-                                        push!(todo, parm)
+                                        push!(todo, (parm, is_local_container))
                                     end
                                 end
                                 slegal, foundv, byref = abs_typeof(user, enzyme_ctx)
@@ -7339,7 +7385,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                         continue
                                     end
                                 end
-                                push!(todo, user)
+                                push!(todo, (user, false))
                                 continue
                             end
                         end
