@@ -1096,3 +1096,61 @@ end
     autodiff(Reverse, non_sret_mixed_tls_caller, Duplicated(x, dx), Duplicated(y, dy))
     @test dy == [2.0]
 end
+
+struct AbsIntNthFieldBox
+    x::Float64
+end
+
+mutable struct AbsIntNthFieldMutBox
+    x::Float64
+end
+
+@testset "absint and abs_typeof on jl_get_nth_field_checked" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("nthfield_test")
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_i64 = LLVM.Int64Type()
+        nth_fn = LLVM.Function(mod, "ijl_get_nth_field_checked", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_i64]))
+        f = LLVM.Function(mod, "entry", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue]))
+        bb = LLVM.BasicBlock(f, "entry")
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        tup = (AbsIntNthFieldBox(1.5), AbsIntNthFieldMutBox(2.5))
+        gv_tup = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$1", 10)
+        enzyme_ctx.inserted_values["inserted\$1"] = tup
+
+        gv_mut = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$2", 10)
+        enzyme_ctx.inserted_values["inserted\$2"] = AbsIntNthFieldMutBox(3.5)
+
+        c0, c1, c_oob, c_mut = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(bb))
+            ft = LLVM.function_type(nth_fn)
+            c0 = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 0)])
+            c1 = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 1)])
+            c_oob = LLVM.call!(B, ft, nth_fn, [gv_tup, LLVM.ConstantInt(T_i64, 5)])
+            c_mut = LLVM.call!(B, ft, nth_fn, [gv_mut, LLVM.ConstantInt(T_i64, 0)])
+            LLVM.ret!(B)
+            (c0, c1, c_oob, c_mut)
+        end
+
+        legal, val = Enzyme.Compiler.absint(c0, enzyme_ctx)
+        @test legal && val === AbsIntNthFieldBox(1.5)
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c0, enzyme_ctx)
+        @test legal && T === AbsIntNthFieldBox && byref == GPUCompiler.BITS_REF
+
+        legal, val = Enzyme.Compiler.absint(c1, enzyme_ctx)
+        @test legal && val === tup[2]
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c1, enzyme_ctx)
+        @test legal && T === AbsIntNthFieldMutBox && byref == GPUCompiler.MUT_REF
+
+        @test !Enzyme.Compiler.absint(c_oob, enzyme_ctx)[1]
+        @test !Enzyme.Compiler.abs_typeof(c_oob, enzyme_ctx)[1]
+
+        # Mutable container: absint must not fold the field value, but abs_typeof still knows the field type.
+        @test !Enzyme.Compiler.absint(c_mut, enzyme_ctx)[1]
+        legal, T, byref = Enzyme.Compiler.abs_typeof(c_mut, enzyme_ctx)
+        @test legal && T === Float64 && byref == GPUCompiler.BITS_REF
+
+        LLVM.dispose(mod)
+    end
+end
