@@ -381,33 +381,61 @@ function make_zero_immutable!(prev::NamedTuple{a, b}, seen::S)::NamedTuple{a, b}
 end
 
 
-function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
-    if guaranteed_const(T)
-        return prev  # unreachable from make_zero!
-    end
-    @assert !ismutabletype(T)
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
+# Generator helper: build an immutable `T` from per-field expressions. Fields past
+# `nf - n_uninitialized` may be undefined, and once one is, so are all later ones.
+function new_immutable_expr(T::DataType, fieldexprs::Vector{Any})
     nf = fieldcount(T)
-    flds = Vector{Any}(undef, nf)
-    for i in 1:nf
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            ST = Core.Typeof(xi)
-            flds[i] = if guaranteed_const(ST)
-                xi
-            elseif !ismutabletype(ST)
-                make_zero_immutable!(xi, seen)
+    ninit = nf - T.name.n_uninitialized
+    vars = [Symbol(:z_, i) for i in 1:nf]
+    exprs = Any[]
+    for i in 1:(nf + 1)
+        if i > ninit
+            ret = :(return $(Expr(:new, T, vars[1:(i - 1)]...)))
+            if i > nf
+                push!(exprs, ret)
             else
-                EnzymeCore.make_zero!(xi, seen)
-                xi
+                push!(exprs, :(isdefined(prev, $i) || ($ret)))
             end
-        else
-            nf = i - 1 # rest of tail must be undefined values
-            break
+        end
+        if i <= nf
+            push!(exprs, :($(vars[i]) = $(fieldexprs[i])::$(fieldtype(T, i))))
         end
     end
-    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
+    return Expr(:block, exprs...)
+end
+
+@generated function make_zero_immutable!(prev::T, seen::S) where {T, S}
+    inactive = :(guaranteed_const(T) && return prev)  # unreachable from make_zero!
+    if ismutabletype(T) || Base.isabstracttype(T) || !Base.isconcretetype(T)
+        return quote
+            $inactive
+            @assert !ismutabletype(T)
+            @assert !Base.isabstracttype(T)
+            @assert Base.isconcretetype(T)
+        end
+    end
+    # primitive types and singletons have nothing to zero; `new(T)` would be uninitialized
+    if fieldcount(T) == 0
+        return :(return prev)
+    end
+    fieldexprs = Any[
+        :(
+            let xi = getfield(prev, $i), ST = Core.Typeof(xi)
+                if guaranteed_const(ST)
+                    xi
+                elseif !ismutabletype(ST)
+                    make_zero_immutable!(xi, seen)
+                else
+                    EnzymeCore.make_zero!(xi, seen)
+                    xi
+                end
+            end
+        ) for i in 1:fieldcount(T)
+    ]
+    return quote
+        $inactive
+        $(new_immutable_expr(T, fieldexprs))
+    end
 end
 
 macro register_make_zero_inplace(sym)
