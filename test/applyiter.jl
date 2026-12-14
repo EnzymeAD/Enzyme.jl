@@ -562,9 +562,11 @@ end
     end
 end
 
+const APPLY_ITER_SVEC_REF = Ref{Core.SimpleVector}(Core.svec(Int, Integer))
+
 function apply_type_svec_splat(x)
     f = Base.inferencebarrier((i, y) -> x)
-    sv = Base.inferencebarrier(Core.svec(Int, Integer))::Core.SimpleVector
+    sv = APPLY_ITER_SVEC_REF[]
     T = Tuple{typeof(f), sv...}
     return T isa DataType ? x : 2x
 end
