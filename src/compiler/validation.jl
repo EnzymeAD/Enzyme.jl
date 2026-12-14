@@ -779,10 +779,11 @@ const generic_method_offsets = Dict{String, Tuple{Int, Int}}(
 
 @inline function is_inactive(@nospecialize(tys::Union{Vector{Union{Type, Core.TypeofVararg}}, Core.SimpleVector}), world::UInt, @nospecialize(mt))
     specTypes = Interpreter.simplify_kw(Tuple{tys...})
-    if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive), tys...}, world, mt)
+    params = Base.unwrap_unionall(specTypes).parameters
+    if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive), params...}, world, mt)
         return true
     end
-    if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive_noinl), tys...}, world, mt)
+    if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive_noinl), params...}, world, mt)
         return true
     end
     # TODO if we can deduce the return type is inactive, and arg types inactive, we can mark inactive in total
