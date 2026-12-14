@@ -520,7 +520,9 @@ d3_default_ccall(x) = only(autodiff(Forward, d2_default_ccall, Duplicated(x, 1.0
     @test d1_inline_ccall(x) ≈ -2 / sqrt(pi) * exp(-x^2)
     @test d1_inline_ccall(x) ≈ d1_default_ccall(x)
     @test d2_inline_ccall(x) ≈ d2_default_ccall(x)
-    @test d3_inline_ccall(x) ≈ d3_default_ccall(x)
+    # Before Julia 1.14.0-beta3 the compile of an `llvmcall` adds the stack protector module
+    # flags a second time (julia#65684), and the third derivative does not verify.
+    @test d3_inline_ccall(x) ≈ d3_default_ccall(x) broken = (v"1.14-" <= VERSION < v"1.14.0-beta3")
     @test sum_d1_inline_ccall([x, x]) ≈ 2 * d1_default_ccall(x)
 end
 
