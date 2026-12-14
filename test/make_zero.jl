@@ -832,6 +832,40 @@ end
     end
 end
 
+# Issue #4244: make_zero of a Core.SimpleVector splatted through reverse mode
+svec_hasmethod_pick(f, x) = hasmethod(f, Tuple{Int, Integer}) ? x : 2x
+svec_hasmethod_closure(x) = svec_hasmethod_pick(Base.inferencebarrier((i, y) -> x), x)
+
+@testset "make_zero of Core.SimpleVector" begin
+    @test make_zero(Core.svec()) === Core.svec()
+
+    z = make_zero(Core.svec(1.0, 2.0))
+    @test z isa Core.SimpleVector
+    @test length(z) == 2
+    @test z == Core.svec(0.0, 0.0)
+
+    a = [1.0, 2.0]
+    sv = Core.svec(a, a, 3.0, Int)
+    dsv = make_zero(sv)
+    @test dsv isa Core.SimpleVector
+    @test length(dsv) == 4
+    @test dsv[1] == [0.0, 0.0]
+    @test dsv[1] === dsv[2]
+    @test dsv[1] !== a
+    @test dsv[3] === 0.0
+    @test dsv[4] === Int
+    @test a == [1.0, 2.0]
+
+    ia = [1, 2]
+    sv_ia = Core.svec(ia)
+    @test make_zero(sv_ia, Val(false))[1] === ia
+    dsv_copy = make_zero(sv_ia, Val(true))
+    @test dsv_copy[1] !== ia
+    @test dsv_copy[1] == ia
+
+    @test Enzyme.autodiff(set_runtime_activity(Reverse), svec_hasmethod_closure, Active, Active(3.0)) == ((1.0,),)
+end
+
 @testset "forward inactivity of make_zero shadow-init builtins" begin
     # both fields defined -> s = 2x, derivative 2
     @test Enzyme.autodiff(Forward, isdefined_field_walk, Duplicated(2.0, 1.0)) == (2.0,)

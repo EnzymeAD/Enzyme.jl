@@ -251,11 +251,12 @@ end
     if haskey(seen, prev)
         return seen[prev]
     end
-    data = []
-    for v in prev
-        push!(data, EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive)))
+    data = Vector{Any}(undef, length(prev))
+    for i in eachindex(prev)
+        v = prev[i]
+        @inbounds data[i] = EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive))
     end
-    newa = Core.svec(data)
+    newa = Core.svec(data...)
     seen[prev] = newa
     return newa
 end
