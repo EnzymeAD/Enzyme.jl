@@ -2575,11 +2575,16 @@ function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType),
             T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
             T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
             prev = addrspacecast!(B, prev, LLVM.PointerType(T_jlvalue, Derived))
+            len_ptr = bitcast!(B, prev, LLVM.PointerType(sz.value_type, Derived))
+            st_len = store!(B, LLVM.ConstantInt(sz.value_type, 0), len_ptr)
+            st_len.ordering = LLVM.AtomicOrdering.Release
+            st_len.syncscope = LLVM.SyncScope("singlethread")
+            st_len.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
             prev = bitcast!(B, prev, LLVM.PointerType(T_prjlvalue, Derived))
             gep = LLVM.gep!(B, T_prjlvalue, prev, LLVM.Value[LLVM.ConstantInt(Int64(1))])
             zeroAll = false
             atomic = true
-            zero_allocation(B, Any, T_prjlvalue, prev, LLVM.ConstantInt(sizeof(Ptr{Cvoid})), sz, zeroAll, atomic)
+            zero_allocation(B, Any, T_prjlvalue, gep, LLVM.ConstantInt(sizeof(Ptr{Cvoid})), sz, zeroAll, atomic)
             return
         end
 
