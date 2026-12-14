@@ -26,6 +26,11 @@ module TestBuiltinDynamic
         return T isa Core.TypeofVararg ? x : 2x
     end
 
+    function apply_type_typevar_dyn(x)
+        T = Core.apply_type(Base.inferencebarrier(Union), Base.inferencebarrier(TypeVar(:T)))
+        return T isa TypeVar ? x : 2x
+    end
+
     function run_test()
         return @testset "Builtin dynamic dispatch runtime AD" begin
             obj = MyStructBuiltinDynamic(2.0)
@@ -39,6 +44,9 @@ module TestBuiltinDynamic
 
             @test autodiff(Reverse, apply_type_vararg_dyn, Active, Active(3.0)) == ((1.0,),)
             @test autodiff(Forward, apply_type_vararg_dyn, Duplicated(3.0, 1.0)) == (1.0,)
+
+            @test autodiff(Reverse, apply_type_typevar_dyn, Active, Active(3.0)) == ((1.0,),)
+            @test autodiff(Forward, apply_type_typevar_dyn, Duplicated(3.0, 1.0)) == (1.0,)
         end
     end
 end

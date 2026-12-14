@@ -9,7 +9,7 @@ end
     end
     cexp = Expr(:call, F.instance, cargs...)
     if F === typeof(Core.apply_type)
-        cexp = :($cexp::Union{Type, Core.TypeofVararg})
+        cexp = :($cexp::Union{Type, Core.TypeofVararg, TypeVar})
     end
     return quote
         Base.@_inline_meta
