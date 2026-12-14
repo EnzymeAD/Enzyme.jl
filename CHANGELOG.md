@@ -11,10 +11,12 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.12 and later: a function that returns a `Union` with a `Type{Union{}}` member could give an `UndefRefError` or a crash, because the members after it had the wrong selector index. On Julia 1.14 this also holds for `typeof(Union{})` [#4086].
 - Julia 1.13 and later: a `Base.ScopedValues.LazyScopedValue` of a constant type was not treated as constant, as a `ScopedValue` is [#4226].
 - Wrong type information for the result of a Julia call that is not returned through an sret, which could give errors when reading or writing an inactive field of a struct that also holds active data [#4225].
 - Forward-mode `jacobian` and `gradient` threw a `MethodError` when the function returns a GPU array, for example a `CuArray` or `JLArray` [#4221].
 - Chunked forward-mode `gradient` on GPU arrays fell back to scalar indexing, because `Enzyme.onehot(x, start, endl)` was not defined for `AbstractGPUArray` [#4048], [#4220].
+- Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed.
 
 
 ## v0.13.222 - 2026-12-13

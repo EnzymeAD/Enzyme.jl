@@ -2854,7 +2854,9 @@ function fixup_return(B::LLVM.API.LLVMBuilderRef, retval::LLVM.API.LLVMValueRef)
     # Special case the union return { {} addr(10)*, i8 }
     #   which can be [ null, 1 ], to not have null in the ptr
     #   field, but nothing
-    if isa(ty, LLVM.StructType)
+    # With `UNION_BOX_IS_NONNULL`, a null pointer tells the caller that the value is not
+    # boxed. Thus the pointer must stay null.
+    if !UNION_BOX_IS_NONNULL && isa(ty, LLVM.StructType)
         elems = ty.elements
         if length(elems) == 2 && elems[1] == T_prjlvalue
             fill_val = unsafe_to_llvm(B, nothing)
@@ -5095,11 +5097,15 @@ rather than taking it as an already-loaded value.
 
 Both `sret` and `roots` are pointers; a fresh `jltype` value is built by loading the
 untracked fields from `sret` and the tracked ones from `roots`.
+
+A type that only consists of tracked pointers normally has no separate roots. Pass
+`all_roots = true` for a member of a split union return, which keeps such a type in the
+return roots also (julia#55045).
 """
-function recombine_value_ptr!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, sret::LLVM.Value, roots::LLVM.Value; must_cache::Bool = false)::LLVM.Value
+function recombine_value_ptr!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, sret::LLVM.Value, roots::LLVM.Value; must_cache::Bool = false, all_roots::Bool = false)::LLVM.Value
     tracked = CountTrackedPointers(jltype)
     @assert tracked.count > 0
-    @assert !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
+    @assert all_roots || !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
     root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
     return move_sret_tofrom_roots!(builder, jltype, sret, root_ty, roots, RootAndSRetPointerToValue; must_cache)
 end
@@ -5113,12 +5119,14 @@ which must have room for `CountTrackedPointers(value_type(sret)).count` entries.
 This is the split [`recombine_value!`](@ref) undoes: a caller that needs to hand a
 value on through the `sret`/`returnRoots` convention writes the tracked pointers here
 and the inline data into the `sret` buffer separately.
+
+Pass `all_roots = true` for a member of a split union return, see [`recombine_value_ptr!`](@ref).
 """
-function extract_roots_from_value!(builder::LLVM.IRBuilder, sret::LLVM.Value, roots::LLVM.Value)
+function extract_roots_from_value!(builder::LLVM.IRBuilder, sret::LLVM.Value, roots::LLVM.Value; all_roots::Bool = false)
     jltype = sret.value_type
     tracked = CountTrackedPointers(jltype)
     @assert tracked.count > 0
-    @assert !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
+    @assert all_roots || !tracked.all "Not tracked.all, jltype ($(string(jltype)))"
     root_ty = convert(LLVMType, AnyArray(Int(tracked.count)))
     return move_sret_tofrom_roots!(builder, jltype, sret, root_ty, roots, SRetValueToRootPointer)
 end
@@ -5949,7 +5957,8 @@ function lower_convention(
                 ret!(builder)
             else
                 def = BasicBlock(wrapper_f, "defaultBB")
-                scase = extract_value!(builder, res, 1)
+                # The default case returns the box of a boxed value.
+                scase = union_unboxed_selector!(builder, res)
                 sw = switch!(builder, scase, def)
                 counter = 1
                 T_int8 = LLVM.Int8Type()
@@ -5968,15 +5977,23 @@ function lower_convention(
                         nobj = if sretPtr !== nothing
                             obj = emit_allocobj!(builder, jlrettype, "boxunion")
                             llty = convert(LLVMType, jlrettype)
-                            ld = load!(
-                                builder,
-                                llty,
-                                bitcast!(
+                            nroots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
+                            ld = if nroots != 0
+                                # julia#55045: a member with GC pointers is split, its data in
+                                # the union buffer and its pointers in the return roots.
+                                @assert retRootPtr !== nothing
+                                recombine_value_ptr!(builder, llty, sretPtr, retRootPtr; all_roots = true)
+                            else
+                                load!(
                                     builder,
-                                    sretPtr,
-                                    LLVM.PointerType(llty, sretPtr.value_type.addrspace),
-                                ),
-                            )
+                                    llty,
+                                    bitcast!(
+                                        builder,
+                                        sretPtr,
+                                        LLVM.PointerType(llty, sretPtr.value_type.addrspace),
+                                    ),
+                                )
+                            end
                             store!(
                                 builder,
                                 ld,
