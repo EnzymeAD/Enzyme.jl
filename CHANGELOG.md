@@ -11,6 +11,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- A custom rule got a tape of a type with a small type tag, such as `Int` or `Bool`, as an object that `isa` did not recognize, if its `augmented_primal` returns a union of `AugmentedReturn` types. On Julia 1.10 the reverse rule failed with "fatal error in type inference (type bound)"; on later versions a rule that tests `tape isa Int` could return a wrong gradient [#4233].
 - Julia 1.12 and later: `autodiff` returned the wrong primal for a function that returns a `Union` of singletons with a `Type{Union{}}` or `typeof(Union{})` member, for example `nothing` where the function returns `Union{}`. Julia returns such a union as a box but holds it inline in a struct [#4234].
 - Julia 1.12 and later: a function that returns a `Union` with a `Type{Union{}}` member could give an `UndefRefError` or a crash, because the members after it had the wrong selector index. On Julia 1.14 this also holds for `typeof(Union{})` [#4086].
 - Julia 1.13 and later: a `Base.ScopedValues.LazyScopedValue` of a constant type was not treated as constant, as a `ScopedValue` is [#4226].
@@ -128,4 +129,5 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4225]: https://github.com/EnzymeAD/Enzyme.jl/issues/4225
 [#4226]: https://github.com/EnzymeAD/Enzyme.jl/issues/4226
 [#4231]: https://github.com/EnzymeAD/Enzyme.jl/issues/4231
+[#4233]: https://github.com/EnzymeAD/Enzyme.jl/issues/4233
 [#4234]: https://github.com/EnzymeAD/Enzyme.jl/issues/4234
