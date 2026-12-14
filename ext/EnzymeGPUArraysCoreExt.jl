@@ -46,6 +46,21 @@ end
     end
 end
 
+@inline function Enzyme.tupstack(
+        data::Tuple{AbstractGPUArray{T}, Vararg{AbstractGPUArray{T}}},
+        outshape::Tuple{Vararg{Int}},
+        inshape::Tuple{Vararg{Int}},
+    ) where {T}
+    num = prod(outshape; init = 1)
+    res = similar(first(data), T, (outshape..., inshape...))
+    off = 1
+    for val in data
+        copyto!(res, off, val, 1, num)
+        off += num
+    end
+    return res
+end
+
 #=
 `make_zero`/`make_zero!` are defined element-wise, which would require scalar
 indexing on a GPU array, so zero the array in bulk instead. That is only
