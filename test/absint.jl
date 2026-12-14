@@ -1032,3 +1032,67 @@ innerparm_allocart_entry(s::InnerParmAllocartTest) = innerparm_allocart_use(s)
         end
     end
 end
+
+mutable struct NonSretInactiveHandle
+    handle::Ptr{Cvoid}
+end
+Enzyme.EnzymeRules.inactive_type(::Type{NonSretInactiveHandle}) = true
+
+mutable struct NonSretMixedTLS
+    idx::Int32
+    handles::Vector{Union{Nothing, NonSretInactiveHandle}}
+    active_bufs::Vector{Any}
+end
+
+@noinline function get_non_sret_mixed_tls()
+    tls = task_local_storage()
+    if haskey(tls, :ENZYME_TEST_NON_SRET_MIXED_TLS)
+        return tls[:ENZYME_TEST_NON_SRET_MIXED_TLS]::NonSretMixedTLS
+    else
+        st = NonSretMixedTLS(Int32(0), Union{Nothing, NonSretInactiveHandle}[nothing], Any[])
+        tls[:ENZYME_TEST_NON_SRET_MIXED_TLS] = st
+        return st
+    end
+end
+
+@noinline function make_non_sret_handle(st::NonSretMixedTLS)
+    return NonSretInactiveHandle(Ptr{Cvoid}(Int(st.idx)))
+end
+Enzyme.EnzymeRules.inactive_noinl(::typeof(make_non_sret_handle), args...) = nothing
+
+@noinline function non_sret_active_op(x::Vector{Float64}, y::Vector{Float64}; handle = nothing)
+    x[1] = y[1] * 2.0
+    return nothing
+end
+Enzyme.EnzymeRules.inactive_kwarg(
+    ::typeof(non_sret_active_op), ::Vector{Float64}, ::Vector{Float64}; kwargs...
+) = nothing
+
+function non_sret_mixed_tls_caller(x::Vector{Float64}, y::Vector{Float64})
+    st = get_non_sret_mixed_tls()
+    i = st.idx + 1
+    h = if st.handles[i] === nothing
+        st.handles[i] = make_non_sret_handle(st)
+    else
+        st.handles[i]::NonSretInactiveHandle
+    end
+    non_sret_active_op(x, y; handle = h)
+    return nothing
+end
+
+@testset "abs_typeof on non-sret CallInst returns" begin
+    x = [0.0]
+    dx = [0.0]
+    y = [3.0]
+    dy = [1.0]
+    autodiff(Forward, non_sret_mixed_tls_caller, Duplicated(x, dx), Duplicated(y, dy))
+    @test x == [6.0]
+    @test dx == [2.0]
+
+    x = [0.0]
+    dx = [1.0]
+    y = [3.0]
+    dy = [0.0]
+    autodiff(Reverse, non_sret_mixed_tls_caller, Duplicated(x, dx), Duplicated(y, dy))
+    @test dy == [2.0]
+end

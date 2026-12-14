@@ -841,14 +841,14 @@ function abs_typeof(
         end
 
         _, RT = enzyme_custom_extract_mi(arg, false)
-        if RT !== nothing
+        if RT !== nothing && arg.value_type != LLVM.VoidType() && (partial || Base.isconcretetype(RT))
             llrt, sret, returnRoots = get_return_info(RT)
-            if sret !== nothing
+            if sret === nothing
                 if llrt == RT
                     return (true, RT, GPUCompiler.BITS_VALUE)
-                elseif llrt == Ptr{RT}
+                elseif llrt == Ptr{RT} && arg.value_type isa LLVM.PointerType
                     return (true, RT, GPUCompiler.MUT_REF)
-                elseif llrt == Any
+                elseif llrt == Any && arg.value_type isa LLVM.PointerType
                     return (true, RT, GPUCompiler.BITS_REF)
                 end
             end
