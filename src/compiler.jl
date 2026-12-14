@@ -2570,16 +2570,19 @@ function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType),
             @assert count === nothing
             @assert isa(prev, LLVM.CallInst)
             @assert (prev.called_operand::LLVM.Function).name == "julia.gc_alloc_obj"
+            # Initialize `svec->length` (at offset 0) to 0 with an atomic release store
+            # so LLVM DSE cannot eliminate it before the subsequent allocation and so
+            # `gc_mark_objarray` scans 0 elements if GC runs before Julia initializes
+            # the length and data slots.
             sz = prev.operands[2]
-            sz = sub!(B, sz, LLVM.ConstantInt(Int(sizeof(Ptr{Cvoid}))))
             T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
-            T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
             prev = addrspacecast!(B, prev, LLVM.PointerType(T_jlvalue, Derived))
-            prev = bitcast!(B, prev, LLVM.PointerType(T_prjlvalue, Derived))
-            gep = LLVM.gep!(B, T_prjlvalue, prev, LLVM.Value[LLVM.ConstantInt(Int64(1))])
-            zeroAll = false
-            atomic = true
-            zero_allocation(B, Any, T_prjlvalue, prev, LLVM.ConstantInt(sizeof(Ptr{Cvoid})), sz, zeroAll, atomic)
+            len_ptr = bitcast!(B, prev, LLVM.PointerType(sz.value_type, Derived))
+            st_len = store!(B, LLVM.ConstantInt(sz.value_type, 0), len_ptr)
+            st_len.alignment = sizeof(Ptr{Cvoid})
+            st_len.ordering = LLVM.AtomicOrdering.Release
+            st_len.syncscope = LLVM.SyncScope("singlethread")
+            st_len.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
             return
         end
 
@@ -2787,7 +2790,11 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
 
         # Reverse mode will do similarly, except doing the shadow first
         prev = LLVM.Instruction(prev)
-        if !has_gc_zeroing_bundle(prev)
+        # On Julia 1.13.4+/1.14 (julia#60924), `Core.svec` attaches
+        # `"julia.gc_alloc_zeroinit"(sizeof(jl_svec_t), ...)` which only zeroes
+        # the data array starting at offset `sizeof(Ptr{Cvoid})`, leaving
+        # `svec->length` at offset 0 uninitialized across the shadow allocation.
+        if Ty == Core.SimpleVector || !has_gc_zeroing_bundle(prev)
             B = LLVM.IRBuilder()
             position!(B, LLVM.after(prev))
 
@@ -2814,7 +2821,7 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
         #   store orig[0] = jlvaluet
         #
         # Julia could decide to dead store eliminate the memset (not being read before the store of jlvaluet'), resulting in an error
-        if !has_gc_zeroing_bundle(V)
+        if Ty == Core.SimpleVector || !has_gc_zeroing_bundle(V)
             B = LLVM.IRBuilder()
             position!(B, LLVM.after(V))
 
