@@ -540,6 +540,8 @@ end
     return nothing
 end
 
+bottom_ghost_union_caller(x, c) = bottom_ghost_union_ret(c) === Union{} ? x * x : x
+
 @testset "Union return with a typeof(Union{}) member" begin
     # Julia 1.12 and later give `Type{Union{}}` a selector index in a split union return,
     # so the index of `UnionAfterBottom` is 3, not 2.
@@ -548,6 +550,15 @@ end
         @test res[1] === bottom_union_ret(3.0, c)
     end
     # Julia 1.14 returns `Union{Nothing, typeof(Union{})}` boxed, not as a selector byte.
-    res = autodiff(ForwardWithPrimal, bottom_ghost_union_ret, Const, Const(1))
-    @test res[1] === nothing
+    # Julia 1.12 and later hold that union inline in a struct, with a selector byte, so the
+    # box cannot be stored as is in the result.
+    for c in 0:1
+        res = autodiff(ForwardWithPrimal, bottom_ghost_union_ret, Const, Const(c))
+        @test res[1] === bottom_ghost_union_ret(c)
+        res = autodiff(ReverseWithPrimal, bottom_ghost_union_ret, Const, Const(c))
+        @test res[2] === bottom_ghost_union_ret(c)
+        res = autodiff(ReverseWithPrimal, bottom_ghost_union_caller, Active, Active(3.0), Const(c))
+        @test res[1][1] ≈ (c == 0 ? 6.0 : 1.0)
+        @test res[2] ≈ (c == 0 ? 9.0 : 3.0)
+    end
 end

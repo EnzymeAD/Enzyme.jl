@@ -11,6 +11,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.12 and later: `autodiff` returned the wrong primal for a function that returns a `Union` of singletons with a `Type{Union{}}` or `typeof(Union{})` member, for example `nothing` where the function returns `Union{}`. Julia returns such a union as a box but holds it inline in a struct [#4234].
 - Julia 1.12 and later: a function that returns a `Union` with a `Type{Union{}}` member could give an `UndefRefError` or a crash, because the members after it had the wrong selector index. On Julia 1.14 this also holds for `typeof(Union{})` [#4086].
 - Julia 1.13 and later: a `Base.ScopedValues.LazyScopedValue` of a constant type was not treated as constant, as a `ScopedValue` is [#4226].
 - Wrong type information for the result of a Julia call that is not returned through an sret, which could give errors when reading or writing an inactive field of a struct that also holds active data [#4225].
@@ -123,3 +124,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4225]: https://github.com/EnzymeAD/Enzyme.jl/issues/4225
 [#4226]: https://github.com/EnzymeAD/Enzyme.jl/issues/4226
 [#4231]: https://github.com/EnzymeAD/Enzyme.jl/issues/4231
+[#4234]: https://github.com/EnzymeAD/Enzyme.jl/issues/4234

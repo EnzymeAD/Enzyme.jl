@@ -3940,7 +3940,7 @@ function create_abi_wrapper(
     @assert literal_rt != Union{}
     sret_union_rt = is_sret_union(literal_rt)
     @assert sret_union == sret_union_rt
-    if sret_union
+    if sret_union || is_boxed_inline_union(literal_rt)
         actualRetType = Any
         literal_rt = Any
     end
@@ -8072,7 +8072,7 @@ const DumpLLVMCall = Ref(false)
         jlRT = DataType
     end
 
-    if is_sret_union(jlRT)
+    if is_sret_union(jlRT) || is_boxed_inline_union(jlRT)
         jlRT = Any
     end
 

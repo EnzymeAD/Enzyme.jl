@@ -614,6 +614,20 @@ function is_sret_union(@nospecialize(jlrettype::Type))
     return false
 end
 
+"""
+    is_boxed_inline_union(T) -> Bool
+
+Whether `T` is a union that Julia returns as a box but holds inline in a struct, with a
+selector byte. Since Julia 1.12 this is a union of singletons with `Type{Union{}}` or
+`typeof(Union{})` as a member, for example `Union{Nothing, Type{Union{}}}`. The box of
+such a return cannot be stored as is in a field of type `T`.
+"""
+function is_boxed_inline_union(@nospecialize(T::Type))::Bool
+    T isa Union || return false
+    Base.isbitsunion(T) || return false
+    return get_return_info(T)[1] === Any
+end
+
 # https://github.com/JuliaLang/julia/blob/0a696a3842750fcedca8832bc0aabe9096c7658f/src/codegen.cpp#L6812
 function get_return_info(
         @nospecialize(jlrettype::Type),
