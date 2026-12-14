@@ -142,8 +142,34 @@ end
 #
 # The functions below are the one place that knows this:
 #   - `tape_layout_inline` asks Julia whether the mirror type has the layout of `T`.
+#   - `julia_tape_type` gives the type a thunk hands to Julia: the mirror type if Julia
+#     can hold it by value in the layout of `T`, and `EnzymeTapeToLoad` otherwise.
+#   - `emit_tape_box!` and `emit_tape_unbox!` move a tape into and out of the object
+#     behind an `EnzymeTapeToLoad`, which holds it in the layout of `T`.
 #   - `heap_tape_type` gives the type tag of an object that holds tapes in the layout
 #     of `T` (`julia_allocator`), so that the GC finds their tracked pointers.
+
+"""
+    EnzymeTapeToLoad{T}
+
+The tape of a split reverse-mode derivative that Julia holds behind a GC-tracked
+pointer and not by value. `data` is the pointer. The object behind it holds the tape
+in the layout of its LLVM type, of which `T` is the mirror type ([`tape_type`](@ref)).
+The type tag of that object is [`heap_tape_type`](@ref), which is not always `T`.
+Hence the field is an `Any` and Julia code must treat the object as opaque.
+
+Enzyme makes such an object for a recursive function (an anonymous tape). The
+augmented forward wrapper makes one for a tape that Julia cannot hold by value in the
+layout of its LLVM type (see [`julia_tape_type`](@ref)). The reverse wrapper loads the
+tape from the object in both cases ([`emit_tape_unbox!`](@ref)).
+
+This type is immutable and has one pointer: Julia stores it inline as that pointer.
+"""
+struct EnzymeTapeToLoad{T}
+    data::Any
+end
+Base.eltype(::EnzymeTapeToLoad{T}) where {T} = T
+Base.eltype(::Type{EnzymeTapeToLoad{T}}) where {T} = T
 
 """
     tape_layout_inline(TT) -> Bool
@@ -171,6 +197,27 @@ function tape_layout_inline(@nospecialize(TT::Type))::Bool
         prev = FT
     end
     return true
+end
+
+"""
+    julia_tape_type(T::LLVM.LLVMType, anonymous::Bool) -> Type
+
+The Julia type of the tape that the thunks of a split reverse-mode derivative give to
+and take from Julia. `T` is the LLVM type of the tape.
+
+If Julia holds the mirror type `tape_type(T)` by value in the layout of `T`, the
+result is the mirror type and the tape crosses by value. Otherwise the result is
+`EnzymeTapeToLoad{tape_type(T)}`: the tape crosses as a pointer to an object that
+holds it in the layout of `T`. `anonymous` says that Enzyme made that object already
+(the tape of a recursive function), in which case `T` is the type of the tape in the
+object.
+"""
+function julia_tape_type(@nospecialize(T::LLVM.LLVMType), anonymous::Bool)::Type
+    TT = tape_type(T)
+    if anonymous || !(Base.allocatedinline(TT) && tape_layout_inline(TT))
+        return EnzymeTapeToLoad{TT}
+    end
+    return TT
 end
 
 """
@@ -320,4 +367,64 @@ function heap_tape_type(dl::LLVM.DataLayout, @nospecialize(T::LLVM.LLVMType), n:
     ET = Tuple{fields...}
     sizeof(ET) == size || return nothing
     return (ET, true)
+end
+
+"""
+    emit_tape_box!(B, tape) -> LLVM.Value
+
+Allocate the object of an [`EnzymeTapeToLoad`](@ref) for the tape value `tape`, store
+the tape in it and return the GC-tracked pointer to it. The object has the layout of
+the LLVM type of `tape` and the type tag of [`heap_tape_type`](@ref): it is the object
+that Enzyme allocates for an anonymous tape (`julia_allocator`).
+
+`B` must not emit a call that can allocate between this store and the point where
+the caller has rooted the pointer.
+"""
+function emit_tape_box!(B::LLVM.IRBuilder, @nospecialize(tape::LLVM.Value))::LLVM.Value
+    T = tape.value_type
+    mod = B.insert_block.parent.parent
+    T_size = convert(LLVM.LLVMType, Int)
+    size = LLVM.ConstantInt(T_size, LLVM.abi_size(mod.datalayout, T))
+    count = LLVM.ConstantInt(T_size, 1)
+    mem = julia_allocator(B, T, count, size, #=IsDefault=# UInt8(1), convert(Ptr{LLVM.API.LLVMValueRef}, C_NULL))
+    mem = LLVM.Value(mem)
+    if !isa(mem, LLVM.Instruction)
+        # `julia_allocator` found no type for the object and emitted an error.
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+        return LLVM.UndefValue(T_prjlvalue)
+    end
+    obj = mem
+    while isa(obj, LLVM.BitCastInst) || isa(obj, LLVM.AddrSpaceCastInst)
+        obj = obj.operands[1]
+    end
+    # The object is new, and no call that can allocate lies between its allocation
+    # and these stores. Hence each field holds a valid pointer before the GC can run.
+    extract_struct_into!(B, struct_ptr!(B, obj, T), tape, "tape_box")
+    if any_jltypes(T)
+        emit_writebarrier!(B, get_julia_inner_types(B, obj, tape))
+    end
+    return obj
+end
+
+"""
+    emit_tape_unbox!(B, box, T) -> LLVM.Value
+
+Load the tape of LLVM type `T` from the object of an [`EnzymeTapeToLoad`](@ref).
+`box` is the GC-tracked pointer to the object, or an `EnzymeTapeToLoad` value in the
+Julia calling convention, which holds that pointer. The inverse of
+[`emit_tape_box!`](@ref).
+"""
+function emit_tape_unbox!(B::LLVM.IRBuilder, @nospecialize(box::LLVM.Value), @nospecialize(T::LLVM.LLVMType))::LLVM.Value
+    while !isa(box.value_type, LLVM.PointerType)
+        box = extract_value!(B, box, 0)
+    end
+    mod = B.insert_block.parent.parent
+    if LLVM.abi_size(mod.datalayout, T) == 0
+        # Enzyme allocates no object for an empty tape: the pointer is null.
+        return LLVM.UndefValue(T)
+    end
+    tape = load!(B, T, struct_ptr!(B, box, T), "tape_unbox")
+    # A derivative of this code must keep the tape, as the reverse pass reads it.
+    API.SetMustCache!(tape)
+    return tape
 end

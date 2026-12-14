@@ -2432,11 +2432,6 @@ function julia_sanitize(
     return val.ref
 end
 
-mutable struct EnzymeTapeToLoad{T}
-    data::T
-end
-Base.eltype(::EnzymeTapeToLoad{T}) where {T} = T
-
 # See get_current_task_from_pgcstack (used from 1.7+)
 current_task_offset() =
     -(unsafe_load(cglobal(:jl_task_gcstack_offset, Cint)) ÷ sizeof(Ptr{Cvoid}))
@@ -3711,16 +3706,7 @@ function enzyme!(
             # 2. get new_primalf and tape
             augmented_primalf =
                 LLVM.Function(API.EnzymeExtractFunctionFromAugmentation(augmented))
-            tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-            utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
-            if utape != C_NULL
-                TapeType = EnzymeTapeToLoad{Compiler.tape_type(LLVMType(utape))}
-                tape = utape
-            elseif tape != C_NULL
-                TapeType = Compiler.tape_type(LLVMType(tape))
-            else
-                TapeType = Cvoid
-            end
+            tape, TapeType, _ = augmented_tape(augmented)
             if expectedTapeType !== UnknownTapeType
                 @assert expectedTapeType === TapeType
             end
@@ -3920,6 +3906,29 @@ function enzyme!(
     end # @dispose logic
 end
 
+"""
+    augmented_tape(augmented) -> (tape, TapeType, anonymous)
+
+Describe the tape of the augmented forward pass `augmented`:
+- `tape` is the LLVM type of the tape that the reverse pass takes, or `C_NULL` if
+  there is no tape.
+- `TapeType` is the Julia type of the tape that the thunks give to and take from
+  Julia ([`julia_tape_type`](@ref)), or `Cvoid` if there is no tape.
+- `anonymous` says that the augmented forward pass returns a pointer to an object
+  that holds the tape (the tape of a recursive function), and not the tape.
+"""
+function augmented_tape(augmented)::Tuple{LLVM.API.LLVMTypeRef, Type, Bool}
+    utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
+    if utape != C_NULL
+        return (utape, julia_tape_type(LLVM.LLVMType(utape), true), true)
+    end
+    tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
+    if tape != C_NULL
+        return (tape, julia_tape_type(LLVM.LLVMType(tape), false), false)
+    end
+    return (tape, Cvoid, false)
+end
+
 function create_abi_wrapper(
         enzymefn::LLVM.Function,
         @nospecialize(TT::Type),
@@ -4081,20 +4090,7 @@ function create_abi_wrapper(
     existed = Array{UInt8}(undef, 3)
     if Mode == API.DEM_ReverseModePrimal
         API.EnzymeExtractReturnInfo(augmented, data, existed)
-        # tape -- todo ??? on wrap
-        if existed[1] != 0
-            tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-        end
-
-        tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-        utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
-        if utape != C_NULL
-            TapeType = EnzymeTapeToLoad{Compiler.tape_type(LLVMType(utape))}
-        elseif tape != C_NULL
-            TapeType = Compiler.tape_type(LLVMType(tape))
-        else
-            TapeType = Cvoid
-        end
+        _, TapeType, anonymous_tape = augmented_tape(augmented)
         push!(sret_types, TapeType)
 
         # primal return
@@ -4209,16 +4205,14 @@ function create_abi_wrapper(
     end
 
     if needs_tape
-        tape = API.EnzymeExtractTapeTypeFromAugmentation(augmented)
-        utape = API.EnzymeExtractUnderlyingTapeTypeFromAugmentation(augmented)
-        if utape != C_NULL
-            tape = utape
-        end
+        tape, TapeType, _ = augmented_tape(augmented)
         if tape != C_NULL
             tape = LLVM.LLVMType(tape)
-            jltape = convert(LLVM.LLVMType, Compiler.tape_type(tape); allow_boxed = true)
+            # A tape that Julia holds by value comes in the calling convention of its
+            # mirror type. Any other tape comes as the pointer of an `EnzymeTapeToLoad`.
+            jltape = convert(LLVM.LLVMType, TapeType; allow_boxed = true)
             push!(T_wrapperargs, jltape)
-            arg_roots = inline_roots_type(tape)
+            arg_roots = TapeType <: EnzymeTapeToLoad ? 0 : inline_roots_type(tape)
             if arg_rooting && arg_roots != 0
                 push!(T_wrapperargs, convert(LLVMType, AnyArray(arg_roots)))
             end
@@ -4466,10 +4460,14 @@ function create_abi_wrapper(
     end
 
     if needs_tape
-        # Fix calling convention within julia that Tuple{Float,Float} ->[2 x float] rather than {float, float}
-        # and that Bool -> i8, not i1
         tparm = params[i]
-        tparm = calling_conv_fixup(builder, tparm, tape)
+        if TapeType <: EnzymeTapeToLoad
+            tparm = emit_tape_unbox!(builder, tparm, tape)
+        else
+            # Fix calling convention within julia that Tuple{Float,Float} ->[2 x float] rather than {float, float}
+            # and that Bool -> i8, not i1
+            tparm = calling_conv_fixup(builder, tparm, tape)
+        end
         push!(realparms, tparm)
         i += 1
     end
@@ -4503,11 +4501,19 @@ function create_abi_wrapper(
             rewrite_union_returns_as_ref(enzymefn, data[3], world, width, enzyme_ctx)
         end
         returnNum = 0
+        # The tape value and its index in the return, if the tape goes to Julia in
+        # an object that this wrapper allocates (see `julia_tape_type`).
+        boxed_tape = nothing
         for i in 1:3
             if existed[i] != 0
                 eval = val
                 if data[i] != -1
                     eval = extract_value!(builder, val, data[i], "revprimal_extract_$(i)")
+                end
+                if i == 1 && TapeType <: EnzymeTapeToLoad && !anonymous_tape
+                    boxed_tape = (eval, returnNum)
+                    returnNum += 1
+                    continue
                 end
                 if i == 2 && actualRetType != literal_rt
                     if Base.isconcretetype(literal_rt) && !Base.isconcretetype(actualRetType)
@@ -4644,6 +4650,29 @@ function create_abi_wrapper(
                 extract_struct_into!(builder, ptr, eval, "revprimal_2_wrap_sret_extract_$returnNum")
                 returnNum += 1
             end
+        end
+        if boxed_tape !== nothing
+            # Allocate the object of the tape after each other call that can allocate.
+            # The `sret` buffer does not root the pointer to the object, and the copy
+            # into the return roots comes only below. The tape value itself is an
+            # SSA value, which the GC lowering of Julia roots up to here.
+            tape_val, tape_num = boxed_tape
+            box = emit_tape_box!(builder, tape_val)
+            ptr = inbounds_gep!(
+                builder,
+                jltype,
+                sret,
+                [
+                    LLVM.ConstantInt(LLVM.IntType(64), 0),
+                    LLVM.ConstantInt(LLVM.IntType(32), tape_num),
+                ],
+                "revprimal_1_wrap_sret_gep_$tape_num"
+            )
+            ptr = pointercast!(
+                builder, ptr, LLVM.PointerType(box.value_type),
+                "revprimal_1_wrap_sret_cast_$tape_num"
+            )
+            store!(builder, box, ptr)
         end
         @assert returnNum == numLLVMReturns
     elseif Mode == API.DEM_ForwardMode
@@ -8311,34 +8340,19 @@ const DumpLLVMCall = Ref(false)
                 pushfirst!(callparams, sret)
             end
 
-            if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType))
+            # An `EnzymeTapeToLoad` tape is behind a pointer, in the layout of its LLVM
+            # type. The reverse wrapper takes that pointer and loads the tape, as it
+            # knows the LLVM type (`emit_tape_unbox!`). Any other tape goes by value,
+            # and Julia must give it the layout of its LLVM type.
+            if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType)) && !(TapeType <: EnzymeTapeToLoad)
                 tape = callparams[end]
-                if TapeType <: EnzymeTapeToLoad
-                    llty = Compiler.from_tape_type(eltype(TapeType))
-
-                    arg_roots = inline_roots_type(llty)
-                    if needs_rooting && arg_roots != 0
-                        throw(AssertionError("Should check about rooted tape calling conv"))
-                    end
-
-                    tape = bitcast!(
-                        builder,
-                        tape,
-                        LLVM.PointerType(llty, tape.value_type.addrspace),
-                    )
-                    tape = load!(builder, llty, tape)
-                    API.SetMustCache!(tape)
-                    callparams[end] = tape
-
-                else
-                    llty = Compiler.from_tape_type(TapeType)
-                    arg_roots = inline_roots_type(llty)
-                    if needs_rooting && arg_roots != 0
-                        tape = callparams[end - 1]
-                    end
-                    if tape.value_type != llty
-                        throw(AssertionError("Mismatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
-                    end
+                llty = Compiler.from_tape_type(TapeType)
+                arg_roots = inline_roots_type(llty)
+                if needs_rooting && arg_roots != 0
+                    tape = callparams[end - 1]
+                end
+                if tape.value_type != llty
+                    throw(AssertionError("Mismatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
                 end
             end
 
