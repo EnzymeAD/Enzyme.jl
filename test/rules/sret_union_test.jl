@@ -37,6 +37,45 @@ end
     @test grads[1] ≈ 2.0
 end
 
+# The tape is an `Int`, a type with a small type tag, or a `Float64`. The header
+# of the tape that the reverse rule gets must hold the tag: `isa` tests for it.
+@noinline union_tape_smalltag(x, b) = b ? x * x : -x
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(union_tape_smalltag)}, ::Type{<:Active}, x::Active, b::Const
+    )
+    primal = EnzymeRules.needs_primal(config) ? union_tape_smalltag(x.val, b.val) : nothing
+    if b.val
+        return EnzymeRules.AugmentedReturn(primal, nothing, 2 * x.val)
+    else
+        return EnzymeRules.AugmentedReturn(primal, nothing, 7)
+    end
+end
+@noinline function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(union_tape_smalltag)}, dret::Active, tape, x::Active, b::Const
+    )
+    dx = if tape isa Int
+        10.0 * tape
+    else
+        tape
+    end
+    return (dx * dret.val, nothing)
+end
+union_tape_smalltag_caller(x, b) = 3 * union_tape_smalltag(x, b)
+
+@testset "Union sret return rule with a small type tag tape" begin
+    @testset "$f" for f in (union_tape_smalltag, union_tape_smalltag_caller)
+        c = f === union_tape_smalltag ? 1.0 : 3.0
+        res = autodiff(ReverseWithPrimal, f, Active, Active(3.0), Const(true))
+        @test res[2] ≈ c * 9.0
+        @test res[1][1] ≈ c * 6.0
+        res = autodiff(ReverseWithPrimal, f, Active, Active(3.0), Const(false))
+        @test res[2] ≈ c * -3.0
+        @test res[1][1] ≈ c * 70.0
+        res = autodiff(Reverse, f, Active, Active(3.0), Const(false))
+        @test res[1][1] ≈ c * 70.0
+    end
+end
+
 # Since Julia 1.14 (julia#55045) a union return also holds members with GC
 # pointers unboxed, with the pointers in a return-roots argument.
 
@@ -389,9 +428,6 @@ end
 
 @testset "Reverse rule for an isbits union return" begin
     @testset "tape $K" for K in (:none, :bits, :gc, :bitsunion, :union, :abstract)
-        # On Julia 1.10 the reverse rule gets a wrong tape from a split union of
-        # `AugmentedReturn`s that has a primal, also if the primal is not a union.
-        K === :union && VERSION < v"1.11" && continue
         k = Val(K)
         # The derivative that the reverse rule returns for `b`.
         dtrue = K === :none ? -100.0 : 300.0
