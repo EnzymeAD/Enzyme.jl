@@ -1997,6 +1997,80 @@ function byref_alloca_type(inst::LLVM.AllocaInst, DL)
     return RT
 end
 
+"""
+    sret_union_only_written_by_calls(inst::LLVM.AllocaInst, calluse::Vector{LLVM.CallInst})
+
+Whether `inst` is only written through its `enzymejl_sret_union_bytes` slot
+(argument 1) of calls in `calluse`, and never escapes or is written elsewhere.
+"""
+function sret_union_only_written_by_calls(inst::LLVM.AllocaInst, calluse::Vector{LLVM.CallInst})::Bool
+    todo = LLVM.Value[inst]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        v = pop!(todo)
+        v in seen && continue
+        push!(seen, v)
+        for u in v.uses
+            usr = u.user
+            if isa(usr, LLVM.AddrSpaceCastInst) || isa(usr, LLVM.BitCastInst) ||
+                    isa(usr, LLVM.GetElementPtrInst) || isa(usr, LLVM.SelectInst) ||
+                    isa(usr, LLVM.PHIInst)
+                push!(todo, usr)
+            elseif isa(usr, LLVM.LoadInst) || isa(usr, LLVM.ICmpInst)
+                continue
+            elseif isa(usr, LLVM.CallInst)
+                cf = usr.called_operand
+                if cf isa LLVM.Function
+                    intr = cf.intrinsic
+                    if intr == LLVM.Intrinsic("llvm.lifetime.start") ||
+                            intr == LLVM.Intrinsic("llvm.lifetime.end") ||
+                            intr == LLVM.Intrinsic("llvm.invariant.start") ||
+                            intr == LLVM.Intrinsic("llvm.invariant.end") ||
+                            intr == LLVM.Intrinsic("llvm.assume") ||
+                            cf.name == "llvm.julia.gc_preserve_begin" ||
+                            cf.name == "llvm.julia.gc_preserve_end"
+                        continue
+                    end
+                    if intr == LLVM.Intrinsic("llvm.memcpy") ||
+                            intr == LLVM.Intrinsic("llvm.memmove")
+                        (usr.operands[1] != v && usr.operands[2] == v) || return false
+                        continue
+                    end
+                end
+                nargs = length(usr.arguments)
+                ops = usr.operands
+                fn_ro = nothing
+                for i in 1:length(ops)
+                    ops[i] == v || continue
+                    i <= nargs || return false
+                    if i == 1 && v == inst && usr in calluse
+                        continue
+                    end
+                    if fn_ro === nothing
+                        fn_ro = any(is_readonly, collect(usr.function_attributes)) ||
+                            (cf isa LLVM.Function && is_readonly(cf))
+                    end
+                    attrs = collect(usr.argument_attributes[i])
+                    if cf isa LLVM.Function && i <= length(cf.parameters)
+                        append!(attrs, collect(cf.parameter_attributes[i]))
+                    end
+                    ro = fn_ro
+                    nc = false
+                    for attr in attrs
+                        (is_sret_like_attr(attr) || attr.kind == "enzymejl_sret_union_bytes") && return false
+                        ro |= is_readonly(attr)
+                        nc |= is_nocapture_attr(attr)
+                    end
+                    (ro && nc) || return false
+                end
+            else
+                return false
+            end
+        end
+    end
+    return true
+end
+
 function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLVM.Function}, job, edges, run_enzyme, mode::API.CDerivativeMode, enzyme_ctx::EnzymeContext)::Tuple{Dict{String, LLVM.Linkage.T}, HandlerState}
     # One memo table for the whole module: the argument and return types of
     # its functions overlap heavily (the same model / array types recur in
@@ -7022,114 +7096,71 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
         if !API.HasFromStack(inst) && isa(inst, LLVM.AllocaInst)
             calluse = LLVM.CallInst[]
-            is_returnroots = false
-            is_sret_union_box = false
-            has_non_union_sret = false
+            sret_kind = :none
             for u in inst.users
                 if isa(u, LLVM.CallInst)
                     for i in 1:2
                         if i >= length(u.operands) || u.operands[i] != inst
                             continue
                         end
-                        hassret = false
+                        kind = :none
                         llvmfn = u.called_operand
                         # the callee can be called with more arguments than it has
                         # parameters (e.g., when its type differs from the call's)
                         if llvmfn isa LLVM.Function && i <= length(llvmfn.parameters)
                             for attr in collect(llvmfn.parameter_attributes[i])
                                 if attr.kind == sretkind
-                                    hassret = true
-                                    has_non_union_sret = true
+                                    kind = :sret
                                     break
-                                end
-                                if attr.kind == "enzymejl_returnRoots"
-                                    hassret = true
-                                    is_returnroots = true
-                                    has_non_union_sret = true
+                                elseif attr.kind == "enzymejl_returnRoots"
+                                    kind = :returnroots
                                     break
-                                end
-                                if attr.kind == "enzymejl_sret_union_bytes"
-                                    hassret = true
-                                    is_sret_union_box = true
+                                elseif attr.kind == "enzymejl_sret_union_bytes"
+                                    kind = :sret_union
                                     break
                                 end
                             end
                         end
-                        if hassret
+                        if kind !== :none
+                            sret_kind = (sret_kind === :none || sret_kind === kind) ? kind : :mixed
                             push!(calluse, u)
                         end
                     end
                 end
             end
-            if length(calluse) > 0
+            if !isempty(calluse)
                 RTs = Union{Nothing, Type}[]
                 for cu in calluse
                     _, RT = enzyme_custom_extract_mi(cu, false)
                     push!(RTs, RT)
                 end
                 alloc_ty = nothing
-                if is_sret_union_box && !has_non_union_sret
-                    only_written_by_calls = let todo = LLVM.Value[inst], seen = Set{LLVM.Value}()
-                        ok = true
-                        while !isempty(todo) && ok
-                            v = pop!(todo)
-                            v in seen && continue
-                            push!(seen, v)
-                            for u in v.uses
-                                usr = u.user
-                                if !mayWriteToMemory(usr)
-                                    if isa(usr, LLVM.AddrSpaceCastInst) || isa(usr, LLVM.BitCastInst) ||
-                                            isa(usr, LLVM.GetElementPtrInst) || isa(usr, LLVM.SelectInst) ||
-                                            isa(usr, LLVM.PHIInst)
-                                        push!(todo, usr)
-                                    end
-                                    continue
-                                end
-                                if isa(usr, LLVM.CallInst)
-                                    usr in calluse && continue
-                                    cf = usr.called_operand
-                                    if cf isa LLVM.Function && (
-                                            cf.intrinsic == LLVM.Intrinsic("llvm.lifetime.start") ||
-                                            cf.intrinsic == LLVM.Intrinsic("llvm.lifetime.end")
-                                        )
-                                        continue
-                                    end
-                                end
-                                ok = false
-                                break
-                            end
-                        end
-                        ok
-                    end
-                    if only_written_by_calls && all(RT -> RT !== nothing && is_sret_union(RT), RTs)
+                sret_union_inactive = false
+                if sret_kind === :sret_union
+                    if sret_union_only_written_by_calls(inst, calluse) &&
+                            all(RT -> RT !== nothing && is_sret_union(RT), RTs)
                         inline_tys = DataType[]
-                        counter = Ref(0)
                         for RT in RTs
-                            counter[] = 0
-                            for_each_uniontype_small(RT, counter) do subty
+                            for_each_uniontype_small(RT) do subty
                                 if !(Base.issingletontype(subty) && isa(subty, DataType))
                                     push!(inline_tys, subty)
                                 end
                             end
-                            counter[] > 127 && break
                         end
-                        if counter[] <= 127
-                            unique!(inline_tys)
-                            if length(inline_tys) == 1
-                                alloc_ty = inline_tys[1]
-                            end
-                            if !isempty(inline_tys) && all(T -> guaranteed_const_nongen(T, job.world), inline_tys)
-                                inst.metadata["enzyme_inactive"] = inactive_md(INACTIVE_GUARANTEED_CONST)
-                            end
+                        unique!(inline_tys)
+                        if length(inline_tys) == 1
+                            alloc_ty = inline_tys[1]
                         end
+                        sret_union_inactive = !isempty(inline_tys) &&
+                            all(T -> guaranteed_const_nongen(T, job.world), inline_tys)
                     end
-                elseif !is_sret_union_box
+                elseif sret_kind === :sret || sret_kind === :returnroots
                     @assert all(RTs[1] == RT for RT in RTs)
                     RT = RTs[1]
                     if RT !== nothing
                         _, sret, returnRoots = get_return_info(RT)
                         if !(sret isa Nothing) && !is_sret_union(RT)
-                            if is_returnroots
+                            if sret_kind === :returnroots
                                 @assert returnRoots !== nothing
                                 alloc_ty = equivalent_rooted_type(RT)
                             else
@@ -7144,6 +7175,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     if EmitTypeNames[]
                         inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(alloc_ty))])
                     end
+                elseif sret_union_inactive
+                    inst.metadata["enzyme_inactive"] = inactive_md(INACTIVE_GUARANTEED_CONST)
                 end
             end
         end
