@@ -29,6 +29,35 @@ function abs_ntuple_type(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{Enzym
     return (arg.operands[2], unbind(T))
 end
 
+"""
+    abs_repeated_tuple_type(arg::LLVM.Value, enzyme_ctx::Union{EnzymeContext, Nothing}) -> Union{Nothing, Tuple{LLVM.Value, Any}}
+
+If `arg` is the call of `repeated_tuple_type(T, count)` that
+`emit_repeated_tuple_type!` emits, with `T` known statically, return `(count, T)`;
+otherwise `nothing`.
+"""
+function abs_repeated_tuple_type(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, Tuple{LLVM.Value, Any}}
+    isa(arg, LLVM.CallInst) || return nothing
+    fn = arg.called_operand
+    (isa(fn, LLVM.Function) && fn.name == "julia.call") || return nothing
+    # julia.call(ijl_apply_generic, repeated_tuple_type, T, ijl_box_int64(count))
+    args = arg.arguments
+    length(args) == 4 || return nothing
+    generic = args[1]
+    isa(generic, LLVM.Function) || return nothing
+    (generic.name == "ijl_apply_generic" || generic.name == "jl_apply_generic") || return nothing
+    legal, f = absint(args[2], enzyme_ctx)
+    (legal && unbind(f) === repeated_tuple_type) || return nothing
+    legal, T = absint(args[3], enzyme_ctx)
+    legal || return nothing
+    box = args[4]
+    isa(box, LLVM.CallInst) || return nothing
+    boxfn = box.called_operand
+    isa(boxfn, LLVM.Function) || return nothing
+    (boxfn.name == "ijl_box_int64" || boxfn.name == "jl_box_int64") || return nothing
+    return (box.operands[1], unbind(T))
+end
+
 # The value of the well-known Julia global called `gname`, if it is one.
 function julia_global(gname::AbstractString)::Union{Some{Any}, Nothing}
     return haskey(JuliaGlobalNameMap, gname) ? Some{Any}(JuliaGlobalNameMap[gname]) : nothing
@@ -200,6 +229,13 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             elseif partial
                 N = TypeVar(Symbol("sarg" * string(count)))
                 return (true, UnionAll(N, NTuple{N, T}))
+            end
+        end
+        repeated = abs_repeated_tuple_type(arg, enzyme_ctx)
+        if repeated !== nothing
+            count, T = repeated
+            if isa(count, LLVM.ConstantInt)
+                return (true, repeated_tuple_type(T, convert(Int, count)))
             end
         end
         if arg.callconv == 37 || nm == "julia.call"

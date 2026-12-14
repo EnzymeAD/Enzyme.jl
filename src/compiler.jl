@@ -2705,10 +2705,19 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
                 arg = arg.operands[3]
 
                 ntuple = abs_ntuple_type(arg, enzyme_ctx)
+                repeated = ntuple === nothing ? abs_repeated_tuple_type(arg, enzyme_ctx) : nothing
                 if ntuple !== nothing
                     Ty = ntuple[2]
                     # count should represent {the total size in bytes, the aligned size of each element}
                     alignsize = LLVM.ConstantInt(totalsize.value_type, Base.aligned_sizeof(Ty))
+                    count = (totalsize, alignsize)
+                    has = true
+                elseif repeated !== nothing
+                    Ty = repeated[2]
+                    # The object holds the fields of `Ty` inline for each element, also if
+                    # Julia does not store `Ty` inline in another object. `aligned_sizeof`
+                    # is the size of a pointer for such a type.
+                    alignsize = LLVM.ConstantInt(totalsize.value_type, sizeof(Ty))
                     count = (totalsize, alignsize)
                     has = true
                 elseif isa(arg, LLVM.CallInst)
@@ -3101,20 +3110,24 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         T_pint8 = LLVM.PointerType(T_int8)
         T_ppint8 = LLVM.PointerType(T_pint8)
 
-        esizeof(X) = X == Any ? sizeof(Int) : sizeof(X)
-
-        TT = Compiler.tape_type(LLVMType)
-        if esizeof(TT) != convert(Int, AlignedSize)
+        # Enzyme uses the object as `Count` values of `LLVMType` in sequence. The type
+        # tag must give the GC that layout (see `heap_tape_type`).
+        N = Count isa LLVM.ConstantInt ? convert(Int, Count) : nothing
+        found = heap_tape_type(mod.datalayout, LLVMType, N)
+        if found === nothing || sizeof(found[1]) != convert(Int, AlignedSize)
+            TT = Compiler.tape_type(LLVMType)
             GPUCompiler.@safe_error "Enzyme aligned size and Julia size disagree" AlignedSize =
-                convert(Int, AlignedSize) esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
+                convert(Int, AlignedSize) sizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
             emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
             return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
         end
-        @assert esizeof(TT) == convert(Int, AlignedSize)
-        if Count isa LLVM.ConstantInt
-            N = convert(Int, Count)
-
-            ETT = N == 1 ? TT : NTuple{N, TT}
+        TT, repeated = found
+        if N !== nothing
+            ETT = if repeated
+                repeated_tuple_type(TT, N)
+            else
+                N == 1 ? TT : NTuple{N, TT}
+            end
             if sizeof(ETT) != N * convert(Int, AlignedSize)
                 GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
                     ETT,
@@ -3131,7 +3144,11 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
             if Count.value_type != T_size_t
                 Count = trunc!(B, Count, T_size_t)
             end
-            tag = emit_ntuple_type!(B, Count, TT)
+            tag = if repeated
+                emit_repeated_tuple_type!(B, Count, TT)
+            else
+                emit_ntuple_type!(B, Count, TT)
+            end
         end
 
         # Check if Julia version has https://github.com/JuliaLang/julia/pull/46914
@@ -3162,9 +3179,10 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         end
 
         if ZI != C_NULL
+            # The zeroing walks `LLVMType` along its mirror type, whatever the tag is.
             unsafe_store!(
                 ZI,
-                zero_allocation(B, TT, LLVMType, obj, AlignedSize, Size, false),
+                zero_allocation(B, Compiler.tape_type(LLVMType), LLVMType, obj, AlignedSize, Size, false),
             ) #=ZeroAll=#
         end
         AS = Tracked
@@ -3274,6 +3292,7 @@ for (k, v) in (
         ("enz_runtime_error_if_differentiable", Enzyme.Compiler.error_if_differentiable),
         ("enz_runtime_error_if_active", Enzyme.Compiler.error_if_active),
         ("enz_add_one_in_place", Enzyme.Compiler.add_one_in_place),
+        ("enz_repeated_tuple_type", Enzyme.Compiler.repeated_tuple_type),
     )
     JuliaEnzymeNameMap[k] = v
 end
