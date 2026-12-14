@@ -9,6 +9,13 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+
+## v0.13.223 - 2026-12-14
+
+### Changed
+
+- The minimum version of Enzyme_jll is 0.0.315.
+
 ### Fixed
 
 - A custom rule got a tape of a type with a small type tag, such as `Int` or `Bool`, as an object that `isa` did not recognize, if its `augmented_primal` returns a union of `AugmentedReturn` types. On Julia 1.10 the reverse rule failed with "fatal error in type inference (type bound)"; on later versions a rule that tests `tape isa Int` could return a wrong gradient [#4233].
@@ -21,8 +28,12 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed [#4086].
 - Julia 1.14: functions and custom rules that return a small `Union` with a member that holds GC pointers, for example `Union{Nothing, Tuple{Float64, Vector{Float64}}}`. Since JuliaLang/julia#55045 Julia returns such a member unboxed, with its pointers in a return-roots argument [#4086].
 - A reverse-mode custom rule for a function that returns an isbits `Union`, for example `Union{Nothing, Float64}`, failed to compile if the augmented rule had to return the primal or the shadow [#4086].
-- A forward-mode custom rule for a function that returns an isbits `Union` gave an `EnzymeNoShadowError` when `autodiff` was called on that function itself.
+- A forward-mode custom rule for a function that returns an isbits `Union` gave an `EnzymeNoShadowError` when `autodiff` was called on that function itself [#4232].
 - Julia 1.14: differentiation of `hcat`, `vcat` and `hvcat` of more than 32 numbers when SparseArrays is loaded. An `invoke` with a `Method` target in the runtime iterate path now uses the signature type of the `Method` [#4123].
+- Julia 1.14: a segmentation fault or wrong results in loops over array elements, for example `zip` of views. The offset of a `MemoryRef` got the `nuw` flag when it was negative [#4180].
+- Julia 1.11 and later: no type for some loads of the elements of a `Memory` at a dynamic index. The type of the memory now gives the element type of its data pointer (`julia.gc_loaded`), and a dynamic index with trailing constant indices selects the right field of the element [#4177].
+- A load and a store that replace a `memcpy` into a stack slot could get a larger alignment than the `memcpy` operands give. They now use the alignment of the source and of the destination of the `memcpy` [#4230].
+- A `MixedActivityError` in forward mode for a store of a field of a constant tuple, for example a batched insertion of a constant. Enzyme now deduces the value and the type of `jl_get_nth_field_checked` of a constant immutable object [#4227].
 
 
 ## v0.13.222 - 2026-12-13
@@ -53,8 +64,6 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Julia 1.14: an `EnzymeRuntimeActivityError` for `+` and `-` of an active `Array` and a constant `Array`. Julia 1.14 uses `map` for these operations. Enzyme now uses the broadcast implementation, as on Julia 1.13 [#4179].
 - Julia 1.14: the error "Attempt to use a freed reference" or a crash if the garbage collector ran between the forward pass and the reverse pass of a custom rule. The tape that the rule returned through a stack slot was not a GC root [#4178].
 - Zero derivatives and wrong primals for `inv`, `1/z` and `sqrt` of a `Complex{Float32}`, in forward and reverse mode [#4150].
-- Julia 1.14: a segmentation fault or wrong results in loops over array elements, for example `zip` of views. The offset of a `MemoryRef` got the `nuw` flag when it was negative.
-- Julia 1.11 and later: no type for some loads of the elements of a `Memory` at a dynamic index. The type of the memory now gives the element type of its data pointer (`julia.gc_loaded`), and a dynamic index with trailing constant indices selects the right field of the element.
 - A crash during garbage collection on Julia 1.12 and later. The return roots of a thunk call were not initialized [#4069].
 - Very long compile times for functions with many basic blocks, for example large KernelAbstractions kernels. SimplifyCFG now runs before each run of the always-inliner [#4050].
 - Julia 1.14: custom rules were not used, because inference inlined the function into its caller. The rewrites of broadcast, FunctionWrappers, `unsafe_copyto!`, `within_autodiff` and `invoke` did not run either [#3344].
@@ -112,8 +121,10 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4156]: https://github.com/EnzymeAD/Enzyme.jl/issues/4156
 [#4157]: https://github.com/EnzymeAD/Enzyme.jl/issues/4157
 [#4164]: https://github.com/EnzymeAD/Enzyme.jl/issues/4164
+[#4177]: https://github.com/EnzymeAD/Enzyme.jl/issues/4177
 [#4178]: https://github.com/EnzymeAD/Enzyme.jl/issues/4178
 [#4179]: https://github.com/EnzymeAD/Enzyme.jl/issues/4179
+[#4180]: https://github.com/EnzymeAD/Enzyme.jl/issues/4180
 [#4183]: https://github.com/EnzymeAD/Enzyme.jl/issues/4183
 [#4190]: https://github.com/EnzymeAD/Enzyme.jl/issues/4190
 [#4197]: https://github.com/EnzymeAD/Enzyme.jl/issues/4197
@@ -129,6 +140,9 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4221]: https://github.com/EnzymeAD/Enzyme.jl/issues/4221
 [#4225]: https://github.com/EnzymeAD/Enzyme.jl/issues/4225
 [#4226]: https://github.com/EnzymeAD/Enzyme.jl/issues/4226
+[#4227]: https://github.com/EnzymeAD/Enzyme.jl/issues/4227
+[#4230]: https://github.com/EnzymeAD/Enzyme.jl/issues/4230
 [#4231]: https://github.com/EnzymeAD/Enzyme.jl/issues/4231
+[#4232]: https://github.com/EnzymeAD/Enzyme.jl/issues/4232
 [#4233]: https://github.com/EnzymeAD/Enzyme.jl/issues/4233
 [#4234]: https://github.com/EnzymeAD/Enzyme.jl/issues/4234
