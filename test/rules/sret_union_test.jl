@@ -313,6 +313,111 @@ union_bits_f64_direct(x, b) = union_bits_f64(x, b)
     @test values(res) == (Float16(300), Float16(600))
 end
 
+# Reverse rules for an isbits union return. The `AugmentedReturn` stores the primal
+# and, for width 1, the shadow inline, each as payload and selector, before the
+# tape. `K` selects the kind of the tape. The reverse rule returns 100 times the
+# tape, so the tests can tell that the tape is intact.
+const UNION_BITS_REV_ANY = Ref{Any}()
+@noinline union_bits_rev(x, b, ::Val{K}) where {K} = b ? x * x : nothing
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(union_bits_rev)}, ::Type{RT},
+        x::Active{FT}, b::Const, k::Const{Val{K}}
+    ) where {RT, FT, K}
+    U = Union{Nothing, FT}
+    P = EnzymeRules.needs_primal(config) ? U : Nothing
+    primal = EnzymeRules.needs_primal(config) ? union_bits_rev(x.val, b.val, k.val) : nothing
+    N = EnzymeRules.width(config)
+    S, shadow = if !EnzymeRules.needs_shadow(config)
+        Nothing, nothing
+    elseif N == 1
+        U, (b.val ? zero(FT) : nothing)
+    else
+        NTuple{N, U}, ntuple(i -> (b.val ? zero(FT) : nothing)::U, Val(N))
+    end
+    if K === :none
+        return EnzymeRules.AugmentedReturn{P, S, Nothing}(primal, shadow, nothing)
+    elseif K === :bits
+        return EnzymeRules.AugmentedReturn{P, S, Float64}(primal, shadow, Float64(x.val))
+    elseif K === :gc
+        return EnzymeRules.AugmentedReturn{P, S, Vector{Float64}}(primal, shadow, Float64[x.val])
+    elseif K === :bitsunion
+        tape::Union{Nothing, Float64} = b.val ? Float64(x.val) : nothing
+        return EnzymeRules.AugmentedReturn{P, S, Union{Nothing, Float64}}(primal, shadow, tape)
+    elseif K === :union
+        # A split union of `AugmentedReturn`s.
+        if b.val
+            return EnzymeRules.AugmentedReturn{P, S, Float64}(primal, shadow, Float64(x.val))
+        else
+            return EnzymeRules.AugmentedReturn{P, S, Int}(primal, shadow, 7)
+        end
+    else
+        # The type of the tape is not inferred: the rule result is boxed.
+        UNION_BITS_REV_ANY[] = b.val ? Float64(x.val) : 7
+        t = UNION_BITS_REV_ANY[]
+        return EnzymeRules.AugmentedReturn{P, S, typeof(t)}(primal, shadow, t)
+    end
+end
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(union_bits_rev)}, ::Type,
+        tape, x::Active{FT}, b::Const, k::Const
+    ) where {FT}
+    t = (tape === nothing ? -1.0 : tape isa Vector ? tape[1] : Float64(tape))::Float64
+    dx = FT(100 * t)
+    N = EnzymeRules.width(config)
+    return (N == 1 ? dx : ntuple(_ -> dx, Val(N)), nothing, nothing)
+end
+# The caller reads the payload of the primal.
+union_bits_rev_caller(x, b, k) = (r = union_bits_rev(x, b, k); r === nothing ? -one(x) : 3 * r)
+# The caller reads only the selector of the primal.
+union_bits_rev_tag(x, b, k) = (r = union_bits_rev(x, b, k); r === nothing ? -one(x) : 3 * x)
+function union_bits_rev_mut!(y, x, b, k)
+    r = union_bits_rev(x[1], b, k)
+    y[1] = r === nothing ? -1.0 : 3 * r
+    return nothing
+end
+
+@testset "Reverse rule for an isbits union return" begin
+    @testset "tape $K" for K in (:none, :bits, :gc, :bitsunion, :union, :abstract)
+        # On Julia 1.10 the reverse rule gets a wrong tape from a split union of
+        # `AugmentedReturn`s that has a primal, also if the primal is not a union.
+        K === :union && VERSION < v"1.11" && continue
+        k = Val(K)
+        # The derivative that the reverse rule returns for `b`.
+        dtrue = K === :none ? -100.0 : 300.0
+        dfalse = K in (:none, :bitsunion) ? -100.0 : K in (:union, :abstract) ? 700.0 : 300.0
+
+        res = autodiff(ReverseWithPrimal, union_bits_rev_caller, Active, Active(3.0), Const(true), Const(k))
+        @test res[2] ≈ 27.0
+        @test res[1][1] ≈ dtrue
+        res = autodiff(ReverseWithPrimal, union_bits_rev_caller, Active, Active(3.0), Const(false), Const(k))
+        @test res[2] ≈ -1.0
+        @test res[1][1] ≈ dfalse
+
+        res = autodiff(ReverseWithPrimal, union_bits_rev_tag, Active, Active(3.0), Const(true), Const(k))
+        @test res[2] ≈ 9.0
+        @test res[1][1] ≈ dtrue + 3.0
+        res = autodiff(ReverseWithPrimal, union_bits_rev_tag, Active, Active(3.0), Const(false), Const(k))
+        @test res[2] ≈ -1.0
+        @test res[1][1] ≈ dfalse
+
+        res = autodiff(ReverseWithPrimal, union_bits_rev_caller, Active, Active(Float16(3)), Const(true), Const(k))
+        @test res[2] ≈ Float16(27)
+        @test res[1][1] ≈ Float16(dtrue)
+
+        for b in (true, false)
+            y = [0.0]
+            autodiff(Reverse, union_bits_rev_mut!, Duplicated(y, [1.0]), Duplicated([3.0], [0.0]), Const(b), Const(k))
+            @test y[1] ≈ (b ? 27.0 : -1.0)
+            y = [0.0]
+            autodiff(
+                Reverse, union_bits_rev_mut!, BatchDuplicated(y, ([1.0], [2.0])),
+                BatchDuplicated([3.0], ([0.0], [0.0])), Const(b), Const(k)
+            )
+            @test y[1] ≈ (b ? 27.0 : -1.0)
+        end
+    end
+end
+
 # The data of the union return is active, but its GC pointers (a `Vector{Int}`)
 # are not: since Julia 1.14 the union buffer and the return roots differ in activity.
 const UnionInactiveRoots = Union{Nothing, Tuple{Float64, Vector{Int}}}

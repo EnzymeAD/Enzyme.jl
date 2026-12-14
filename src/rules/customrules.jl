@@ -3136,6 +3136,27 @@ function enzyme_custom_common_rev(
             res
         end
 
+        # The primal, and for width 1 the shadow, of an isbits union return are
+        # fields of the rule result that it stores inline, as payload and selector.
+        # Read them from its memory, at the offsets of `inline_union_RT`.
+        inline_union_mem = nothing
+        inline_union_RT = nothing
+        if inline_union_return(RealRt, orig) && (needsPrimal || needsShadowJL)
+            if abstract
+                # `res` points to the rule result: it is boxed, or in the union buffer.
+                inline_union_mem = res
+                inline_union_RT = EnzymeRules.AugmentedReturn{
+                    needsPrimal ? RealRt : Nothing,
+                    needsShadowJL ? ShadT : Nothing,
+                    Nothing,
+                }
+            else
+                inline_union_mem = alloca!(alloctx, res.value_type)
+                store!(B, res, inline_union_mem)
+                inline_union_RT = aug_RT
+            end
+        end
+
         idx = 0
         if needsPrimal
             @assert !isghostty(RealRt)
@@ -3144,6 +3165,9 @@ function enzyme_custom_common_rev(
             if boxed_union_return(RealRt, orig)
                 proots = union_return_operand(gutils, orig, B, alloctx, 2, true)
                 normalV = boxed_union_value!(B, orig.value_type, normalV, proots, RealRt).ref
+            elseif inline_union_mem !== nothing
+                pbuf = union_return_operand(gutils, orig, B, alloctx, 1, true)
+                normalV = inline_union_value!(B, orig.value_type, inline_union_mem, fieldoffset(inline_union_RT, 1), pbuf, RealRt).ref
             elseif prim_sret !== nothing
                 val = new_from_original(gutils, orig.operands[1 + orig_swiftself])
 
@@ -3170,6 +3194,24 @@ function enzyme_custom_common_rev(
                 if boxed_union_return(RealRt, orig)
                     droots = union_return_operand(gutils, orig, B, alloctx, 2, false)
                     shadowV = boxed_union_shadow!(B, orig.value_type, shadowV, droots, RealRt, width).ref
+                elseif inline_union_mem !== nothing
+                    dbuf = union_return_operand(gutils, orig, B, alloctx, 1, false)
+                    if width == 1
+                        shadowV = inline_union_value!(B, orig.value_type, inline_union_mem, fieldoffset(inline_union_RT, 2), dbuf, RealRt).ref
+                    else
+                        # The `NTuple` of shadows is not concrete: the rule result holds
+                        # it as a GC pointer, and the tuple holds each shadow boxed.
+                        dtup = if abstract
+                            # The tuple is the only GC pointer of `resV`, which has no tape.
+                            only_tracked_field!(B, resV)
+                        else
+                            T_int8 = LLVM.Int8Type()
+                            T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+                            dtupp = gep!(B, T_int8, bitcast!(B, inline_union_mem, LLVM.PointerType(T_int8)), LLVM.Value[LLVM.ConstantInt(LLVM.Int64Type(), fieldoffset(inline_union_RT, 2))])
+                            load!(B, T_prjlvalue, bitcast!(B, dtupp, LLVM.PointerType(T_prjlvalue)))
+                        end
+                        shadowV = inline_union_shadow!(B, orig.value_type, dtup, dbuf, RealRt, width).ref
+                    end
                 elseif prim_sret !== nothing
                     dval = if is_constant_value(gutils, orig.operands[1 + orig_swiftself])
                         @assert prim_roots !== nothing && VERSION >= v"1.12"
@@ -3222,6 +3264,10 @@ function enzyme_custom_common_rev(
             elseif TapeT isa Union && Base.isbitsunion(TapeT)
                 # The struct holds the tape inline as payload and selector.
                 box_inline_union!(B, alloctx, res, Int(fieldoffset(aug_RT, 3)), TapeT)
+            elseif inline_union_mem !== nothing
+                # An inline union field is more than one element of `res`, so `idx`
+                # is not the element of the tape. The tape is the last field.
+                extract_value!(B, res, length(LLVM.elements(res.value_type)) - 1)
             else
                 extract_value!(B, res, idx)
             end
