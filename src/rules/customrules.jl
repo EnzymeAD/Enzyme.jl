@@ -2135,7 +2135,7 @@ sret_union_tape_bitsunion(@nospecialize(T)) = T isa Union && Base.isbitsunion(T)
 
 Read the selector byte of a tape of the isbits union `U` that is stored at byte
 `offset` of the union buffer `sret`. Return, as LLVM values, the component of `U`
-that the selector names: its type, its size, if it is a singleton, and its
+that the selector names: its type tag, its size, if it is a singleton, and its
 instance (`nothing` if it is not a singleton).
 """
 function bitsunion_tape_select!(B::LLVM.IRBuilder, sret::LLVM.Value, offset::Int, @nospecialize(U::Union))
@@ -2150,7 +2150,7 @@ function bitsunion_tape_select!(B::LLVM.IRBuilder, sret::LLVM.Value, offset::Int
     singleton_val = nothing
     for (j, S) in enumerate(Base.uniontypes(U))
         is_singleton = Base.issingletontype(S)
-        S_jlty = unsafe_to_llvm(B, S)
+        S_jlty = type_tag_to_llvm(B, S)
         S_size = LLVM.ConstantInt(sizeof(S))
         S_singleton = LLVM.ConstantInt(T_int1, is_singleton)
         S_singleton_val = unsafe_to_llvm(B, is_singleton ? S.instance : nothing)
@@ -2939,7 +2939,7 @@ function enzyme_custom_common_rev(
                 end
                 singleton = Base.issingletontype(jlrettype)
                 any_singleton |= singleton
-                m_ty = unsafe_to_llvm(B, jlrettype)
+                m_ty = type_tag_to_llvm(B, jlrettype)
                 m_size = LLVM.ConstantInt(sizeof(jlrettype))
                 m_singleton = LLVM.ConstantInt(T_int1, singleton)
                 m_singleton_val = unsafe_to_llvm(B, singleton ? jlrettype.instance : nothing)
@@ -2964,7 +2964,7 @@ function enzyme_custom_common_rev(
         for_each_uniontype_small(inner, miRT)
 
         isboxed = union_return_isboxed!(B, res)
-        cur = select!(B, isboxed, unsafe_to_llvm(B, UInt8), cur)
+        cur = select!(B, isboxed, type_tag_to_llvm(B, UInt8), cur)
         cur_size = select!(B, isboxed, LLVM.ConstantInt(sizeof(UInt8)), cur_size)
 
         sret_union_tape = emit_allocobj!(B, cur, cur_size, false)

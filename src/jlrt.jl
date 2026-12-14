@@ -71,11 +71,52 @@ function emit_allocobj!(B::LLVM.IRBuilder, @nospecialize(T::DataType), name::Str
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
     # Obtain tag
-    tag = unsafe_to_llvm(B, T)
+    tag = type_tag_to_llvm(B, T)
 
     T_size_t = convert(LLVM.LLVMType, UInt)
     Size = LLVM.ConstantInt(T_size_t, sizeof(T))
     return emit_allocobj!(B, tag, Size, false, name) #=needs_workaround=#
+end
+
+"""
+    small_type_tag(T) -> Union{UInt, Nothing}
+
+Return the header of an object of type `T` if `T` has a small type tag, such
+as `Int64`, `Bool` or `UInt8` (see `enum jl_small_typeof_tags` in julia.h), and
+`nothing` otherwise. The header of such an object holds the tag and not the
+address of `T`.
+"""
+function small_type_tag(@nospecialize(T::DataType))::Union{UInt, Nothing}
+    table = cglobal(:jl_small_typeof, Ptr{Cvoid})
+    ptr = Base.pointer_from_objref(T)
+    # `jl_small_typeof` is indexed by the header, in bytes.
+    for tag in 1:63 # jl_max_tags - 1
+        header = UInt(tag) << 4
+        if unsafe_load(table, header ÷ sizeof(Ptr{Cvoid}) + 1) == ptr
+            return header
+        end
+    end
+    return nothing
+end
+
+"""
+    type_tag_to_llvm(B, T) -> LLVM.Value
+
+Return the type tag to give `emit_allocobj!` for an object of type `T`: the
+value that the header of the object holds. This is the address of `T`
+(`unsafe_to_llvm`), but for a type with a small type tag it is the tag.
+Compiled code compares the header against the tag to test for such a type, so
+an `Int64` whose header holds the address of `Int64` is not an `Int64` to
+`isa`.
+"""
+function type_tag_to_llvm(B::LLVM.IRBuilder, @nospecialize(T::DataType))::LLVM.Value
+    header = small_type_tag(T)
+    header === nothing && return unsafe_to_llvm(B, T)
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_pjlvalue = LLVM.PointerType(T_jlvalue)
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    T_size_t = convert(LLVM.LLVMType, UInt)
+    return LLVM.const_addrspacecast(LLVM.const_inttoptr(LLVM.ConstantInt(T_size_t, header), T_pjlvalue), T_prjlvalue)
 end
 
 declare_pointerfromobjref!(mod::LLVM.Module) = begin
