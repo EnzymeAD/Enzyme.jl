@@ -3910,9 +3910,9 @@ function box_tape_if_not_inline!(builder::LLVM.IRBuilder, @nospecialize(TapeType
     TapeType isa DataType || return tape
     (isconcretetype(TapeType) && !ismutabletype(TapeType)) || return tape
     Base.allocatedinline(TapeType) && return tape
-    isa(value_type(tape), LLVM.PointerType) && return tape
+    isa(tape.value_type, LLVM.PointerType) && return tape
     box = emit_allocobj!(builder, TapeType, "boxedtape")
-    dst = bitcast!(builder, box, LLVM.PointerType(value_type(tape), addrspace(value_type(box))))
+    dst = bitcast!(builder, box, LLVM.PointerType(tape.value_type, box.value_type.addrspace))
     store!(builder, tape, dst)
     emit_writebarrier!(builder, get_julia_inner_types(builder, box, tape))
     return box
