@@ -18,6 +18,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 - Chunked forward-mode `gradient` on GPU arrays fell back to scalar indexing, because `Enzyme.onehot(x, start, endl)` was not defined for `AbstractGPUArray` [#4048], [#4220].
 - Julia 1.14.0-beta2: wrong reverse-mode gradients and crashes for calls that return a small `Union`, for example `foldr`, `mapfoldl` and `sum` over a `Set`. Since JuliaLang/julia#64927, a null pointer in a split union return tells the caller that the value is not boxed.
 - Julia 1.14: differentiation of `hcat`, `vcat` and `hvcat` of more than 32 numbers when SparseArrays is loaded. An `invoke` with a `Method` target in the runtime iterate path now uses the signature type of the `Method` [#4123].
+- Julia 1.14: the error "inlinable function call in a function with debug info must have a !dbg location" for code that calls `Threads.threadid` or `Threads.nthreads`, for example `lock`, `wait` and `Threads.@threads`. Enzyme marked these calls as `speculatable`, and LLVM then moved them without their debug location [#3834].
 
 
 ## v0.13.222 - 2026-12-13
@@ -79,6 +80,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 [#3344]: https://github.com/EnzymeAD/Enzyme.jl/issues/3344
 [#3765]: https://github.com/EnzymeAD/Enzyme.jl/issues/3765
+[#3834]: https://github.com/EnzymeAD/Enzyme.jl/issues/3834
 [#4048]: https://github.com/EnzymeAD/Enzyme.jl/issues/4048
 [#4050]: https://github.com/EnzymeAD/Enzyme.jl/issues/4050
 [#4069]: https://github.com/EnzymeAD/Enzyme.jl/issues/4069
