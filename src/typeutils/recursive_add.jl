@@ -1,22 +1,24 @@
 # Recursively return x + f(y), where y is active, otherwise x
 
-@inline function recursive_add(
+@generated function recursive_add(
         x::T,
         y::T,
         f::F = identity,
         forcelhs::F2 = guaranteed_const,
     ) where {T, F, F2}
-    if forcelhs(T)
-        return x
+    # primitive types and singletons have nothing to add; `new(T)` would be uninitialized
+    if fieldcount(T) == 0
+        return :(return x)
     end
-    return splatnew(
-        T, ntuple(Val(fieldcount(T))) do i
-            Base.@_inline_meta
-            prev = getfield(x, i)
-            next = getfield(y, i)
-            recursive_add(prev, next, f, forcelhs)
-        end
-    )
+    fields = Any[
+        :(recursive_add(getfield(x, $i), getfield(y, $i), f, forcelhs)::$(fieldtype(T, i)))
+            for i in 1:fieldcount(T)
+    ]
+    return quote
+        Base.@_inline_meta
+        forcelhs(T) && return x
+        return $(Expr(:new, T, fields...))
+    end
 end
 
 @inline function recursive_add(
