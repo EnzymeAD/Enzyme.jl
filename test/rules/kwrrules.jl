@@ -111,8 +111,28 @@ module KWReverseRules
     @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Reverse, g4, Active(2.0), Active(42.0))[1]
 
     # Issue #4094: non-constant kwargs NamedTuple with inline roots (Julia 1.12+)
-    g_kw_rooted(x, v) = f_kw(x; vec = v, flag = true)
-    g_kw_str_scale(x, s) = f_kw(x; tag = "abc", scale = s)
+    function f_kw_rooted(x; vec, flag = true)
+        return flag ? x * vec[1] : x
+    end
+    function augmented_primal(config::RevConfigWidth{1}, func::Const{typeof(f_kw_rooted)}, ::Type{<:Active}, x::Active; vec, flag = true)
+        return AugmentedReturn(needs_primal(config) ? func.val(x.val; vec, flag) : nothing, nothing, nothing)
+    end
+    function reverse(config::RevConfigWidth{1}, ::Const{typeof(f_kw_rooted)}, dret::Active, tape, x::Active; vec, flag = true)
+        return (100 + 2 * x.val * dret.val,)
+    end
+
+    function f_kw_str_scale(x; tag = "", scale = 1.0)
+        return isempty(tag) ? x : x * scale
+    end
+    function augmented_primal(config::RevConfigWidth{1}, func::Const{typeof(f_kw_str_scale)}, ::Type{<:Active}, x::Active; tag = "", scale = 1.0)
+        return AugmentedReturn(needs_primal(config) ? func.val(x.val; tag, scale) : nothing, nothing, nothing)
+    end
+    function reverse(config::RevConfigWidth{1}, ::Const{typeof(f_kw_str_scale)}, dret::Active, tape, x::Active; tag = "", scale = 1.0)
+        return (100 + 2 * x.val * dret.val,)
+    end
+
+    g_kw_rooted(x, v) = f_kw_rooted(x; vec = v, flag = true)
+    g_kw_str_scale(x, s) = f_kw_str_scale(x; tag = "abc", scale = s)
     @test autodiff(Reverse, g_kw_rooted, Active, Active(2.0), Const([3.0]))[1][1] ≈ 104.0
     @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Reverse, g_kw_rooted, Active, Active(2.0), Duplicated([3.0], [0.0]))
     @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(set_runtime_activity(Reverse), g_kw_rooted, Active, Active(2.0), Duplicated([3.0], [0.0]))

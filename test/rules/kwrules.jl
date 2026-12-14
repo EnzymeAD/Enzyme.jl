@@ -59,8 +59,24 @@ g4(x, y) = f_kw4(x; y)
 @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Forward, g4, Duplicated(2.0, 1.0), Duplicated(42.0, 1.0))[1]
 
 # Issue #4094: non-constant kwargs NamedTuple with inline roots (Julia 1.12+)
-g_kw_rooted(x, v) = f_kw(x; vec = v, flag = true)
-g_kw_str_scale(x, s) = f_kw(x; tag = "abc", scale = s)
+function f_kw_rooted(x; vec, flag = true)
+    return flag ? x * vec[1] : x
+end
+function forward(config, ::Const{typeof(f_kw_rooted)}, RT::Type{<:Union{Duplicated, DuplicatedNoNeed}}, x::Duplicated; vec, flag = true)
+    primal = flag ? x.val * vec[1] : x.val
+    dval = 10 + 2 * x.val * x.dval
+    return RT <: Duplicated ? Duplicated(primal, dval) : dval
+end
+
+function f_kw_str_scale(x; tag = "", scale = 1.0)
+    return isempty(tag) ? x : x * scale
+end
+function forward(config, ::Const{typeof(f_kw_str_scale)}, ::Type{<:DuplicatedNoNeed}, x::Duplicated; tag = "", scale = 1.0)
+    return 10 + 2 * x.val * x.dval
+end
+
+g_kw_rooted(x, v) = f_kw_rooted(x; vec = v, flag = true)
+g_kw_str_scale(x, s) = f_kw_str_scale(x; tag = "abc", scale = s)
 @test autodiff(Forward, g_kw_rooted, Duplicated(2.0, 1.0), Const([3.0]))[1] ≈ 14.0
 @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(Forward, g_kw_rooted, Duplicated(2.0, 1.0), Duplicated([3.0], [1.0]))
 @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(ForwardWithPrimal, g_kw_rooted, Duplicated(2.0, 1.0), Duplicated([3.0], [1.0]))
