@@ -180,6 +180,18 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             vals = abs_typeof(arg.operands[1], enzyme_ctx, partial)
             return (vals[1], vals[2])
         end
+        if nm == "jl_get_nth_field_checked" || nm == "ijl_get_nth_field_checked"
+            if length(arg.arguments) == 2 && isa(arg.operands[2], LLVM.ConstantInt)
+                idx = convert(Int, arg.operands[2]) + 1
+                legal, obj = absint(arg.operands[1], enzyme_ctx, partial, false, false, phis)
+                if legal
+                    obj = unbind(obj)
+                    if !ismutable(obj) && 1 <= idx <= Base.nfields(obj) && isdefined(obj, idx)
+                        return (true, getfield(obj, idx))
+                    end
+                end
+            end
+        end
         ntuple = abs_ntuple_type(arg, enzyme_ctx)
         if ntuple !== nothing
             count, T = ntuple
@@ -837,6 +849,27 @@ function abs_typeof(
                     return (legal, RT, GPUCompiler.MUT_REF)
                 end
                 return (legal, RT, nothing)
+            end
+        end
+
+        if nm == "jl_get_nth_field_checked" || nm == "ijl_get_nth_field_checked"
+            if length(arg.arguments) == 2 && isa(arg.operands[2], LLVM.ConstantInt)
+                idx = convert(Int, arg.operands[2]) + 1
+                legal, obj = absint(arg.operands[1], enzyme_ctx, partial)
+                if legal
+                    obj = unbind(obj)
+                    if !ismutable(obj) && 1 <= idx <= Base.nfields(obj) && isdefined(obj, idx)
+                        ft = Core.Typeof(getfield(obj, idx))
+                        return (true, ft, ismutabletype(ft) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF)
+                    end
+                end
+                legal, typ, _ = abs_typeof(arg.operands[1], enzyme_ctx, partial, seenphis)
+                if legal && Base.isconcretetype(typ) && 1 <= idx <= fieldcount(typ)
+                    ft = fieldtype(typ, idx)
+                    if partial || Base.isconcretetype(ft)
+                        return (true, ft, ismutabletype(ft) ? GPUCompiler.MUT_REF : GPUCompiler.BITS_REF)
+                    end
+                end
             end
         end
 

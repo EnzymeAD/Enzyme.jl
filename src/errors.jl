@@ -1514,7 +1514,9 @@ function julia_error(
                         return make_batched(ncur, prevbb)
                     end
                     if active_reg(TT, world) == ActiveState &&
-                            (isa(cur, LLVM.ConstantExpr) || isa(cur, LLVM.GlobalVariable)) &&
+                            !(obj0 isa Core.Binding) &&
+                            isa(cur.value_type, LLVM.PointerType) &&
+                            LLVM.addrspace(cur.value_type) == Tracked &&
                             cur == data2
                         if width == 1
                             if mode == API.DEM_ForwardMode
