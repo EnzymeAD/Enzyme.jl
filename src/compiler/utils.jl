@@ -574,10 +574,17 @@ function calling_conv_fixup(
             val
         end
     end
-    if isa(ctype, LLVM.ArrayType) && ctype.length == 1 && ctype.element_type == tape
-        lhs_n = copy(lidxs)
-        push!(lhs_n, 0)
-        return calling_conv_fixup(builder, val, tape, prev, lhs_n, ridxs, emesg)
+    if isa(ctype, LLVM.ArrayType) && ctype.length == 1
+        elty = ctype.element_type
+        # With typed pointers, the element can be a pointer to another type than `tape`
+        # is. The pointer case above then casts it.
+        same_pointer = isa(tape, LLVM.PointerType) && isa(elty, LLVM.PointerType) &&
+            tape.addrspace == elty.addrspace
+        if elty == tape || same_pointer
+            lhs_n = copy(lidxs)
+            push!(lhs_n, 0)
+            return calling_conv_fixup(builder, val, tape, prev, lhs_n, ridxs, emesg)
+        end
     end
 
 
