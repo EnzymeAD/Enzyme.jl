@@ -1401,17 +1401,26 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
         elseif fn == "julia.call" || fn == "julia.call2"
             dest = inst.operands[1]
 
-            if isa(dest, LLVM.Function) && dest.name == "jl_f__apply_iterate"
+            if isa(dest, LLVM.Function) && (dest.name == "jl_f__apply_iterate" || dest.name == "ijl_f__apply_iterate")
                 # Add 1 to account for function being first arg
                 iteroff = 2
 
                 legal, iterlib = absint(inst.operands[iteroff + 1], enzyme_ctx)
                 iterlib = unbind(iterlib)
                 if legal && iterlib == Base.iterate
-                    legal, GT, byref = abs_typeof(inst.operands[4 + 1], enzyme_ctx, true)
+                    all_known_iter = length(inst.arguments) >= 5
+                    GT = Any
+                    for op in @view inst.arguments[5:end]
+                        legal_op, opT, _ = abs_typeof(op, enzyme_ctx, true)
+                        if !legal_op || !(opT <: Vector || opT <: Tuple || opT <: Core.SimpleVector)
+                            all_known_iter = false
+                            break
+                        end
+                        GT = opT
+                    end
                     funcoff = 3
                     legal2, funclib, byref2 = abs_typeof(inst.operands[funcoff + 1], enzyme_ctx)
-                    if legal && (GT <: Vector || GT <: Tuple)
+                    if all_known_iter
                         if legal2
                             tys = Union{Type, Core.TypeofVararg}[funclib, Vararg{Any}]
                             if funclib == typeof(Core.apply_type) ||

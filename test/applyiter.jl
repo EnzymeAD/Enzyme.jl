@@ -561,3 +561,17 @@ end
         @test res[1][2] ≈ 320.0
     end
 end
+
+function apply_type_svec_splat(x)
+    f = Base.inferencebarrier((i, y) -> x)
+    sv = Base.inferencebarrier(Core.svec(Int, Integer))::Core.SimpleVector
+    T = Tuple{typeof(f), sv...}
+    return T isa DataType ? x : 2x
+end
+
+@testset "apply_iterate with Core.SimpleVector" begin
+    @test autodiff(Reverse, apply_type_svec_splat, Active, Active(3.0)) == ((1.0,),)
+    @test autodiff(set_runtime_activity(Reverse), apply_type_svec_splat, Active, Active(3.0)) == ((1.0,),)
+    @test autodiff(Forward, apply_type_svec_splat, Duplicated(3.0, 1.0)) == (1.0,)
+    @test autodiff(set_runtime_activity(Forward), apply_type_svec_splat, Duplicated(3.0, 1.0)) == (1.0,)
+end
