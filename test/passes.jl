@@ -1284,3 +1284,44 @@ end
         end
     end
 end
+
+@testset "memcpy to load/store keeps operand alignment" begin
+    # The full-size memcpy into the stack slot becomes a load and a store. They
+    # must use the memcpy's operand alignment, not the ABI alignment of the
+    # slot's type (8 for double), which the source does not guarantee.
+    @test @filecheck begin
+        @check_label "@f"
+        @check_not "llvm.memcpy"
+        @check "load { double, double }"
+        @check_same "align 1"
+        @check "store { double, double }"
+        @check_same "align 4"
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module, """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noalias nocapture readonly, i64, i1 immarg)
+
+                define double @f(i8* %src) {
+                top:
+                  %slot = alloca { double, double }, align 16
+                  %dst = bitcast { double, double }* %slot to i8*
+                  call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 4 %dst, i8* align 1 %src, i64 16, i1 false)
+                  %p = bitcast { double, double }* %slot to double*
+                  %v = load double, double* %p, align 8
+                  ret double %v
+                }
+                """
+            )
+            Enzyme.Compiler.memcpy_alloca_to_loadstore(
+                mod,
+                Base.get_world_counter(),
+                Enzyme.Compiler.EnzymeContext(Base.get_world_counter()),
+            )
+            string(mod)
+        end
+    end
+end

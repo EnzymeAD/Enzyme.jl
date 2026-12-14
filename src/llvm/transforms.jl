@@ -722,6 +722,18 @@ function erase_memcpy_from_undef!(mod::LLVM.Module)
     return
 end
 
+# Alignment in bytes of argument `idx` (1-based) of a memory intrinsic call,
+# from its `align` parameter attribute; 1 if there is none.
+function memcpy_operand_alignment(call::LLVM.CallInst, idx::Int)
+    attr = LLVM.API.LLVMGetCallSiteEnumAttribute(
+        call,
+        LLVM.API.LLVMAttributeIndex(idx),
+        LLVM.API.LLVMGetEnumAttributeKindForName("align", 5),
+    )
+    attr == C_NULL && return 1
+    return Int(LLVM.API.LLVMGetEnumAttributeValue(attr))
+end
+
 ## given code like
 #  % a = alloca
 #  ...
@@ -840,6 +852,9 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                         bitcast!(B, src, LLVM.PointerType(elty, src.value_type.addrspace))
 
                     src = load!(B, elty, src)
+                    # The memcpy only promises the alignment of its pointer operands
+                    # (default 1), not the ABI alignment of `elty`.
+                    LLVM.alignment!(src, memcpy_operand_alignment(copy, 2))
 
                     T_jlvalue = LLVM.StructType(LLVMType[])
                     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -879,7 +894,8 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                             to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
                     end
                     LLVM.lifetime_start!(B, dst0)
-                    store!(B, src, dst)
+                    st = store!(B, src, dst)
+                    LLVM.alignment!(st, memcpy_operand_alignment(copy, 1))
                     push!(todel, copy)
                 end
                 for lt in lifetimestarts
