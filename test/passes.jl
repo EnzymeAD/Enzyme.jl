@@ -619,6 +619,106 @@ end
     @test !occursin("add nuw", ir)
 end
 
+# EnzymeAD/Enzyme.jl#4093: instcombine sinks the loads of an `Array`'s data pointer (offset 0)
+# and of the data pointer of the `Memory` backing its copy (offset 8) into one load of a phi of
+# the two field addresses. Rooting that phi with a phi of the objects and a phi of the offsets
+# no longer says which offset belongs to which object, and type analysis fails on it.
+# `nodecayed_phis!` has to give each object its own load again instead.
+@testset "nodecayed_phis! load through a phi of fields of different objects" begin
+    function run_nodecayed(body::String)
+        return LLVM.Context(; opaque_pointers = true) do ctx
+            mod = parse(
+                LLVM.Module, """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                declare void @effect()
+
+                $body
+
+                attributes #0 = { "enzymejl_world"="1" }
+                """
+            )
+            Enzyme.Compiler.nodecayed_phis!(mod)
+            LLVM.verify(mod)
+            string(mod)
+        end
+    end
+
+    # `prelude` goes between the phi and the load; `arrattrs` on the object the load of which
+    # becomes speculative, as `top` has another successor.
+    kernel(; arrattrs = "dereferenceable(24)", arroff = 0, prelude = "") = """
+        define ptr @kernel(ptr addrspace(10) $arrattrs %arr, ptr addrspace(10) %mem, i1 %c) #0 {
+        top:
+          %a = addrspacecast ptr addrspace(10) %arr to ptr addrspace(11)
+          $(arroff == 0 ? "" : "%ap = getelementptr inbounds i8, ptr addrspace(11) %a, i64 $arroff")
+          br i1 %c, label %copy, label %merge
+
+        copy:
+          %m = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
+          %mp = getelementptr inbounds i8, ptr addrspace(11) %m, i64 8
+          br label %merge
+
+        merge:
+          %p = phi ptr addrspace(11) [ %mp, %copy ], [ $(arroff == 0 ? "%a" : "%ap"), %top ]
+          $prelude
+          %d = load ptr, ptr addrspace(11) %p, align 8, !tbaa !0
+          ret ptr %d
+        }
+
+        !0 = !{!1, !1, i64 0}
+        !1 = !{!"jtbaa_arrayptr", !2, i64 0}
+        !2 = !{!"jtbaa"}
+        """
+
+    ir = run_nodecayed(kernel())
+    @test !occursin("nodecayed", ir)
+    @test occursin(r"%d = phi ptr \[ %\w+, %copy \], \[ %\w+, %top \]", ir)
+    @test occursin(r"load ptr, ptr addrspace\(11\) %mp, align 8, !tbaa", ir)
+    @test occursin(r"load ptr, ptr addrspace\(11\) %a, align 8, !tbaa", ir)
+
+    # The load from `%arr` would run on the edge to `copy` too: not without knowing that
+    # it is dereferenceable.
+    ir = run_nodecayed(kernel(; arrattrs = ""))
+    @test occursin("nodecayedoff.p = phi i64", ir)
+    @test occursin("%d = load ptr", ir)
+
+    # ... nor for more than the pointer that `dereferenceable` is checked for.
+    ir = run_nodecayed(replace(kernel(), "load ptr," => "load i128,", "ret ptr %d" => "ret ptr null"))
+    @test occursin("nodecayedoff.p = phi i64", ir)
+    @test occursin("%d = load i128", ir)
+
+    # A speculative load reads anything where the program did not read at all.
+    ir = run_nodecayed(replace(kernel(), "!tbaa !0" => "!tbaa !0, !noundef !3", "!2 = " => "!3 = !{}\n!2 = "))
+    @test !occursin("nodecayed", ir)
+    @test occursin(r"load ptr, ptr addrspace\(11\) %mp, align 8, !tbaa !\d+, !noundef", ir)
+    @test occursin(r"load ptr, ptr addrspace\(11\) %a, align 8, !tbaa !\d+\n", ir)
+
+    # Something that may write, throw or not return runs before the load.
+    ir = run_nodecayed(kernel(; prelude = "call void @effect()"))
+    @test occursin("nodecayedoff.p = phi i64", ir)
+    @test occursin("%d = load ptr", ir)
+
+    # The same field of both objects: rooting keeps the layout, nothing to undo.
+    ir = run_nodecayed(kernel(; arroff = 8))
+    @test occursin("nodecayed.p = phi ptr addrspace(10)", ir)
+    @test occursin("%d = load ptr", ir)
+end
+
+@testset "broadcast unalias copy merged with its source (#4093)" begin
+    unalias_bc(us) = getindex.(us, (1,))
+    unalias_first(us) = unalias_bc(us)[1]
+
+    us = [[1.0, 2.0], [3.0, 4.0]]
+    dus = Enzyme.make_zero(us)
+    Enzyme.autodiff(Enzyme.Reverse, unalias_first, Active, Duplicated(us, dus))
+    @test dus == [[1.0, 0.0], [0.0, 0.0]]
+
+    dus = [[1.0, 0.0], [0.0, 0.0]]
+    @test Enzyme.autodiff(Enzyme.Forward, unalias_first, Duplicated(us, dus))[1] == 1.0
+end
+
 
 # --- fix_decayaddr! -----------------------------------------------------------
 
