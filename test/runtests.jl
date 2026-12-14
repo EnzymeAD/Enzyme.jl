@@ -34,6 +34,20 @@ if filter_tests!(testsuite, args)
     if Sys.WORD_SIZE == 32
         delete!(testsuite, "ext/jlarrays")
     end
+
+    # Before Julia 1.14.0-beta3, LLVM loses the debug location of the `threadid` call in
+    # `wait`. The module does not verify, and an assertions build of Julia aborts, so
+    # these files cannot run. Julia fixed that with the LLVM build of
+    # https://github.com/JuliaLang/julia/pull/65588.
+    if v"1.14-" <= VERSION < v"1.14.0-beta3"
+        for name in ("threads", "threads/2", "locks", "ext/jlarrays")
+            haskey(testsuite, name) || continue
+            testsuite[name] = quote
+                using Test
+                @test_broken false
+            end
+        end
+    end
 end
 
 function test_worker(name)

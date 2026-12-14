@@ -226,20 +226,27 @@ Enzyme.@import_rrule(typeof(mysolve3601), SparseMatrixCSC, AbstractVector)
 loss3601(Ain, Fin) = sum(abs2, mysolve3601(Ain, Fin))
 
 @testset "import_rrule sparse cotangent preserves structure (#3601)" begin
-    A = sparse(Diagonal([2.0, 2.0, 2.0]))
-    F = [1.0, 0.0, 3.0]
-    Ap = copy(A)
-    dA = Enzyme.make_zero(Ap)
-    @test dA.rowval === Ap.rowval
-    Enzyme.autodiff(
-        set_runtime_activity(Reverse),
-        Const(loss3601),
-        Active,
-        Duplicated(Ap, dA),
-        Const(F),
-    )
-    @test (length(dA.nzval), length(dA.rowval), dA.colptr[end] - 1) == (3, 3, 3)
-    @test (length(Ap.nzval), length(Ap.rowval), Ap.colptr[end] - 1) == (3, 3, 3)
-    @test Matrix(Ap) == Matrix(A)
-    @test dA.nzval ≈ [-0.25, 0.0, -2.25]
+    # Before Julia 1.14.0-beta3, LLVM loses the debug location of the `threadid` call in
+    # `wait`. The module does not verify, and an assertions build of Julia aborts. Julia
+    # fixed that with the LLVM build of https://github.com/JuliaLang/julia/pull/65588.
+    if v"1.14-" <= VERSION < v"1.14.0-beta3"
+        @test_broken false
+    else
+        A = sparse(Diagonal([2.0, 2.0, 2.0]))
+        F = [1.0, 0.0, 3.0]
+        Ap = copy(A)
+        dA = Enzyme.make_zero(Ap)
+        @test dA.rowval === Ap.rowval
+        Enzyme.autodiff(
+            set_runtime_activity(Reverse),
+            Const(loss3601),
+            Active,
+            Duplicated(Ap, dA),
+            Const(F),
+        )
+        @test (length(dA.nzval), length(dA.rowval), dA.colptr[end] - 1) == (3, 3, 3)
+        @test (length(Ap.nzval), length(Ap.rowval), Ap.colptr[end] - 1) == (3, 3, 3)
+        @test Matrix(Ap) == Matrix(A)
+        @test dA.nzval ≈ [-0.25, 0.0, -2.25]
+    end
 end
