@@ -51,6 +51,10 @@ function rule_backedge_holder_generator(world::UInt, source, self, ft::Type)
 end
 
 @eval Base.@assume_effects :removable :foldable :nothrow @inline function rule_backedge_holder(ft)
+    # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
+    # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
+    # fallback body (fixed by JuliaLang/julia#65531). This empty `:meta` takes the tags.
+    $(Expr(:meta))
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end

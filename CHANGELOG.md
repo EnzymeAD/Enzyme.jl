@@ -33,6 +33,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Julia 1.14.0-beta2: "Unreachable reached" in almost every differentiated function. `Base.@assume_effects` added its tags to the `generated_only` meta of `active_reg_nothrow`, `primal_return_type` and `rule_backedge_holder`, and Julia then compiled their empty fallback bodies. Julia 1.14 after beta2 has the fix [JuliaLang/julia#65531](https://github.com/JuliaLang/julia/pull/65531) [#4231].
 - An LLVM dominance error in reverse mode for `Threads.@threads` when the trailing `Bool` argument of `Base.Threads.threading_run` is computed inside a loop [#4202].
 - An `IllegalTypeAnalysisException` under strict aliasing on the error path of `@sync` (`Base.sync_end(::Channel{Any})`). `Base.CompositeException` and its `push!` and `pushfirst!` methods are now inactive [#4198].
 - Batched forward and reverse differentiation (`width > 1`, including `Enzyme.gradient(Forward, ...)` and `Enzyme.jacobian`) through `Task` creation / `Threads.@spawn` (`jl_new_task`, `Core._task`, `jl_set_task_threadpoolid`, `Base.enq_work`, `Base.wait`) [#4190].
@@ -116,3 +117,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4221]: https://github.com/EnzymeAD/Enzyme.jl/issues/4221
 [#4225]: https://github.com/EnzymeAD/Enzyme.jl/issues/4225
 [#4226]: https://github.com/EnzymeAD/Enzyme.jl/issues/4226
+[#4231]: https://github.com/EnzymeAD/Enzyme.jl/issues/4231
