@@ -404,7 +404,7 @@ function enzyme_custom_setup_args(
         @assert !(isghostty(arg.typ) || Core.Compiler.isconstType(arg.typ))
 
         op = ops[arg.codegen.i]
-        roots_op = nothing
+        roots_op = roots != 0 ? ops[arg.codegen.i + 1] : nothing
 
         activity_state = active_reg(arg.typ, world)
 
@@ -412,17 +412,15 @@ function enzyme_custom_setup_args(
         orig_activep = activep
         any_active_data = mode != API.DEM_ForwardMode && (activity_state == ActiveState || activity_state == MixedState)
 
-        roots_activep = nothing
-
-        if roots != 0
-            roots_op = ops[arg.codegen.i + 1]
-            roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
-
-            kwarg_inactive = isKWCall && arg.arg_jl_i == 2 && EnzymeRules.is_inactive_kwarg_from_sig(Interpreter.simplify_kw(mi.specTypes); world)
-
-            if kwarg_inactive
-                roots_activep = API.DFT_CONSTANT
+        if isKWCall && arg.arg_jl_i == 2
+            if EnzymeRules.is_inactive_kwarg_from_sig(Interpreter.simplify_kw(mi.specTypes); world)
+                activep = API.DFT_CONSTANT
+            elseif activep != API.DFT_CONSTANT || (roots_op !== nothing && API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false) != API.DFT_CONSTANT)
+                kwtup = Duplicated{arg.typ}
+                continue
             end
+        elseif roots_op !== nothing
+            roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
 
             any_active = false
             for ty in non_rooted_types(arg.typ)
@@ -451,7 +449,7 @@ function enzyme_custom_setup_args(
                 any_active_data = false
             end
 
-            if roots_activep != activep && !kwarg_inactive
+            if roots_activep != activep
                 if roots_activep == API.DFT_CONSTANT
                     runtime_activity = API.EnzymeGradientUtilsGetRuntimeActivity(gutils) != 0
                     if !runtime_activity
@@ -630,28 +628,11 @@ function enzyme_custom_setup_args(
         end
 
         if isKWCall && arg.arg_jl_i == 2
-
-            if EnzymeRules.is_inactive_kwarg_from_sig(Interpreter.simplify_kw(mi.specTypes); world)
-                activep = API.DFT_CONSTANT
+            @assert activep == API.DFT_CONSTANT
+            kwtup = arg.typ
+            if B !== nothing
+                push_box_for_argument!(alloctx, B, kwtup, val, roots_val, arg, args, uncacheable, false, ogval, roots_cache)
             end
-
-            # Only constant kw arg tuple's are currently supported
-            if activep == API.DFT_CONSTANT
-                kwtup0 = arg.typ
-                if B !== nothing
-                    push_box_for_argument!(alloctx, B, kwtup0, val, roots_val, arg, args, uncacheable, false, ogval, roots_cache)
-                end
-            else
-                @assert activep == API.DFT_DUP_ARG
-                kwtup0 = Duplicated{arg.typ}
-                if B !== nothing
-                    push_box_for_argument!(alloctx, B, kwtup0, val, roots_val, arg, args, uncacheable, true, ogval, roots_cache)
-                end
-            end
-
-            kwtup = kwtup0
-
-
             continue
         end
 
