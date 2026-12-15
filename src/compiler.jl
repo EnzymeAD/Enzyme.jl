@@ -8623,9 +8623,7 @@ function clear_caches!()
     empty!(READONLY_RULE_CACHE)
     empty!(NOALIAS_CACHE)
     empty!(Interpreter.SigCache)
-    Interpreter.LastFwdWorld[] = Base.IdSet{Type}()
-    Interpreter.LastRevWorld[] = Base.IdSet{Type}()
-    Interpreter.LastInaWorld[] = Base.IdSet{Type}()
+    Base.@lock Interpreter.InterpreterLock empty!(Interpreter.LastRuleWorlds)
 
     # Activity, and the world its `inactive_type` methods were last checked in. Left set, it
     # tells a later session its own worlds need no check.
