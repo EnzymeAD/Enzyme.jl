@@ -63,10 +63,10 @@ end
     return nothing
 end
 @inline function typetree_primitive(::Type{T}) where {T <: Integer}
-    return API.DT_Integer
+    return isprimitivetype(T) ? API.DT_Integer : nothing
 end
 @inline function typetree_primitive(::Type{T}) where {T <: Enum}
-    return API.DT_Integer
+    return isprimitivetype(T) ? API.DT_Integer : nothing
 end
 @inline function typetree_primitive(::Type{Char})
     return API.DT_Integer
@@ -110,8 +110,13 @@ For some types the result is one pointer at offset 0, and `get_offsets` does not
 the fields. Examples are `String` and `DataType`. See [`is_reference_typetree`](@ref).
 """
 function get_offsets(@nospecialize(T::Type))
-    for sT in (Integer, Enum, TypeTreePrimitives...)
-        if T <: sT
+    for sT in (Integer, Enum)
+        if T <: sT && isprimitivetype(T)
+            return ((typetree_primitive(T), 0),)
+        end
+    end
+    for sT in TypeTreePrimitives
+        if T == sT
             return ((typetree_primitive(T), 0),)
         end
     end
@@ -379,12 +384,6 @@ function typetree_in_world(world::UInt, @nospecialize(T::Type), ctx, dl, seen::T
     return Core._call_in_world_total(world, typetree, T, ctx, dl, seen)::TypeTree
 end
 
-function typetree_inner(::Type{<:Integer}, ctx, dl, seen::TypeTreeTable)
-    return TypeTree(API.DT_Integer, -1, ctx)
-end
-function typetree_inner(::Type{<:Enum}, ctx, dl, seen::TypeTreeTable)
-    return TypeTree(API.DT_Integer, -1, ctx)
-end
 for sT in TypeTreePrimitives
     @eval function typetree_inner(::Type{$sT}, ctx, dl, seen::TypeTreeTable)
         return TypeTree($(typetree_primitive(sT)), -1, ctx)
@@ -433,16 +432,23 @@ function typetree_inner(
     return tt
 end
 
+function array_data_typetree(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
+    if !allocatedinline(T) && T != Union{}
+        tt = copy(typetree(T, ctx, dl, seen))
+        merge!(tt, TypeTree(API.DT_Pointer, ctx))
+        only!(tt, -1)
+        merge!(tt, TypeTree(API.DT_Pointer, ctx))
+        only!(tt, -1)
+        return tt
+    end
+    return copy(typetree(Ptr{T}, ctx, dl, seen))
+end
+
 @static if VERSION < v"1.11-"
     function typetree_inner(::Type{<:Array{T}}, ctx, dl, seen::TypeTreeTable) where {T}
         offset = 0
 
-        tt = copy(typetree(Ptr{T}, ctx, dl, seen))
-        if !allocatedinline(T) && T != Union{}
-            st0 = TypeTree(API.DT_Pointer, -1, ctx)
-            only!(st0, -1)
-            merge!(tt, st0)
-        end
+        tt = array_data_typetree(T, ctx, dl, seen)
         shift!(tt, dl, 0, sizeof(Int), offset)
 
         offset += sizeof(Ptr{Cvoid})
@@ -464,13 +470,7 @@ else
             dl,
             seen::TypeTreeTable,
         ) where {kind, T}
-        tt = copy(typetree(Ptr{T}, ctx, dl, seen))
-
-        if !allocatedinline(T) && T != Union{}
-            st0 = TypeTree(API.DT_Pointer, -1, ctx)
-            only!(st0, -1)
-            merge!(tt, st0)
-        end
+        tt = array_data_typetree(T, ctx, dl, seen)
 
         shift!(tt, dl, 0, sizeof(Int), sizeof(Csize_t))
         for i in 0:(sizeof(Csize_t) - 1)
@@ -486,7 +486,12 @@ else
             dl,
             seen::TypeTreeTable,
         ) where {kind, T}
-        tt = copy(typetree(typed_fieldtype(AT, 1), ctx, dl, seen))
+        f1T = typed_fieldtype(AT, 1)
+        tt = if f1T <: Ptr
+            array_data_typetree(T, ctx, dl, seen)
+        else
+            copy(typetree(f1T, ctx, dl, seen))
+        end
         shift!(tt, dl, 0, sizeof(Int), 0)
 
         for f in 2:fieldcount(AT)
@@ -524,6 +529,10 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
     if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in T.parameters)
         return TypeTree()
+    end
+
+    if isprimitivetype(T) && (T <: Integer || T <: Enum)
+        return TypeTree(API.DT_Integer, -1, ctx)
     end
 
     if T <: AbstractFloat
@@ -568,8 +577,8 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
             Int(fieldoffset(T, f + 1))
         end
 
-        # Fill in padding gaps with Anything, unless subT was an integer or Enum
-        padding_T = (subT <: Integer || subT <: Enum) ? API.DT_Integer : API.DT_Anything
+        # Fill in padding gaps with Anything, unless subT was a primitive integer or Enum
+        padding_T = isprimitivetype(subT) && (subT <: Integer || subT <: Enum) ? API.DT_Integer : API.DT_Anything
         for i in endbytes:(nextbytes - 1)
             merge!(tt, TypeTree(padding_T, i, ctx))
         end

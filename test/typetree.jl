@@ -77,8 +77,21 @@ struct Wrapper{T}
     d::T
 end
 
+struct CustomFloatInt <: Integer
+    x::Float64
+end
+
 @testset "TypeTree" begin
     @test tt(MyEnum) == "{[-1]:Integer}"
+    @test tt(Integer) == "{}"
+    @test tt(Signed) == "{}"
+    @test tt(Unsigned) == "{}"
+    @test tt(Enum) == "{}"
+    @test tt(Enum{Int32}) == "{}"
+    @test tt(Union{Int32, Int64}) == "{}"
+    @test tt(Union{Int64, BigInt}) == "{}"
+    @test tt(CustomFloatInt) == "{[-1]:Float@double}"
+    @test tt(Ptr{Integer}) == "{[-1]:Pointer}"
     @test tt(Float16) == "{[-1]:Float@half}"
     @test tt(Float32) == "{[-1]:Float@float}"
     @test tt(Float64) == "{[-1]:Float@double}"
@@ -113,12 +126,18 @@ end
         @static if VERSION < v"1.11-"
             @test tt(Vector{Vector{Float32}}) == "{[0]:Pointer, [0,-1]:Pointer, [0,-1,0]:Pointer, [0,-1,0,-1]:Float@float, [0,-1,8]:Integer, [0,-1,9]:Integer, [0,-1,10]:Integer, [0,-1,11]:Integer, [0,-1,12]:Integer, [0,-1,13]:Integer, [0,-1,14]:Integer, [0,-1,15]:Integer, [0,-1,16]:Integer, [0,-1,17]:Integer, [0,-1,18]:Integer, [0,-1,19]:Integer, [0,-1,20]:Integer, [0,-1,21]:Integer, [0,-1,22]:Integer, [0,-1,23]:Integer, [0,-1,24]:Integer, [0,-1,25]:Integer, [0,-1,26]:Integer, [0,-1,27]:Integer, [0,-1,28]:Integer, [0,-1,29]:Integer, [0,-1,30]:Integer, [0,-1,31]:Integer, [0,-1,32]:Integer, [0,-1,33]:Integer, [0,-1,34]:Integer, [0,-1,35]:Integer, [0,-1,36]:Integer, [0,-1,37]:Integer, [0,-1,38]:Integer, [0,-1,39]:Integer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
             @test tt(Vector{Any}) == "{[0]:Pointer, [0,-1]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
+            @test tt(Vector{Integer}) == "{[0]:Pointer, [0,-1]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
+            @test tt(Vector{Enum}) == "{[0]:Pointer, [0,-1]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
+            @test tt(Vector{BigInt}) == "{[0]:Pointer, [0,-1]:Pointer, [0,-1,0]:Integer, [0,-1,1]:Integer, [0,-1,2]:Integer, [0,-1,3]:Integer, [0,-1,4]:Integer, [0,-1,5]:Integer, [0,-1,6]:Integer, [0,-1,7]:Integer, [0,-1,8]:Pointer, [0,-1,8,-1]:Integer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
+            @test tt(Vector{CustomFloatInt}) == "{[0]:Pointer, [0,-1]:Float@double, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
             @test tt(Vector{Union{}}) == "{[0]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
             @test tt(Vector{Wrapper}) == "{[0]:Pointer, [0,-1]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer, [12]:Integer, [13]:Integer, [14]:Integer, [15]:Integer, [16]:Integer, [17]:Integer, [18]:Integer, [19]:Integer, [20]:Integer, [21]:Integer, [22]:Integer, [23]:Integer, [24]:Integer, [25]:Integer, [26]:Integer, [27]:Integer, [28]:Integer, [29]:Integer, [30]:Integer, [31]:Integer, [32]:Integer, [33]:Integer, [34]:Integer, [35]:Integer, [36]:Integer, [37]:Integer, [38]:Integer, [39]:Integer}"
         else
             @test tt(MemoryRef{Float32}) == "{[-1]:Pointer, [0,-1]:Float@float, [8,0]:Integer, [8,1]:Integer, [8,2]:Integer, [8,3]:Integer, [8,4]:Integer, [8,5]:Integer, [8,6]:Integer, [8,7]:Integer, [8,8]:Pointer, [8,8,-1]:Float@float}"
+            @test tt(MemoryRef{Integer}) == "{[-1]:Pointer, [0,-1]:Pointer, [8,0]:Integer, [8,1]:Integer, [8,2]:Integer, [8,3]:Integer, [8,4]:Integer, [8,5]:Integer, [8,6]:Integer, [8,7]:Integer, [8,8]:Pointer, [8,8,-1]:Pointer}"
             @test tt(Memory{Vector{Float32}}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Pointer, [8,-1,0]:Pointer, [8,-1,0,-1]:Float@float, [8,-1,8]:Pointer, [8,-1,8,0]:Integer, [8,-1,8,1]:Integer, [8,-1,8,2]:Integer, [8,-1,8,3]:Integer, [8,-1,8,4]:Integer, [8,-1,8,5]:Integer, [8,-1,8,6]:Integer, [8,-1,8,7]:Integer, [8,-1,8,8]:Pointer, [8,-1,8,8,-1]:Float@float, [8,-1,16]:Integer, [8,-1,17]:Integer, [8,-1,18]:Integer, [8,-1,19]:Integer, [8,-1,20]:Integer, [8,-1,21]:Integer, [8,-1,22]:Integer, [8,-1,23]:Integer}"
         end
+        @test tt(BigInt) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Integer}"
     else
         @test tt(UnionMember) == "{[0]:Float@float, [4]:Pointer, [8]:Integer, [9]:Integer, [10]:Integer, [11]:Integer}"
         @test tt(LList2{Float64}) == "{[0]:Pointer, [4]:Float@double}"
@@ -141,6 +160,10 @@ end
 
 
             @test tt(Memory{Any}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Pointer}"
+            @test tt(Memory{Integer}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Pointer}"
+            @test tt(Memory{Enum}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Pointer}"
+            @test tt(Memory{BigInt}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Pointer, [8,-1,0]:Integer, [8,-1,1]:Integer, [8,-1,2]:Integer, [8,-1,3]:Integer, [8,-1,4]:Integer, [8,-1,5]:Integer, [8,-1,6]:Integer, [8,-1,7]:Integer, [8,-1,8]:Pointer, [8,-1,8,-1]:Integer}"
+            @test tt(Memory{CustomFloatInt}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Float@double}"
             @test tt(Memory{Union{}}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer}"
 
             @test tt(Memory{Float64}) == "{[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Integer, [5]:Integer, [6]:Integer, [7]:Integer, [8]:Pointer, [8,-1]:Float@double}"
@@ -164,6 +187,9 @@ end
     @test Enzyme.get_offsets(Float32) == ((Enzyme.API.DT_Float, 0),)
     @test Enzyme.get_offsets(Float64) == ((Enzyme.API.DT_Double, 0),)
     @test Enzyme.get_offsets(Int) == ((Enzyme.API.DT_Integer, 0),)
+    @test Enzyme.get_offsets(CustomFloatInt) == [(Enzyme.API.DT_Double, 0)]
+    @test Enzyme.get_offsets(BigInt) == [(Enzyme.API.DT_Integer, 0), (Enzyme.API.DT_Integer, 4), (Enzyme.API.DT_Pointer, 8)]
+    @test Enzyme.get_offsets(Union{}) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Char) == ((Enzyme.API.DT_Integer, 0),)
     @test Enzyme.get_offsets(Ptr) == ((Enzyme.API.DT_Pointer, 0),)
     @test Enzyme.get_offsets(Ptr{Char}) == ((Enzyme.API.DT_Pointer, 0),)
@@ -355,4 +381,17 @@ end
         @test byvalue_ptr_truetype(Integer, 8) === nothing
         @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", $I 0}"
     end
+end
+
+@testset "autodiff with Vector{Integer}" begin
+    function eval_poly(x::Float64, exps::Vector{Integer})
+        s = 0.0
+        for e in exps
+            s += x^e
+        end
+        return s
+    end
+    exps = Integer[1, 2, 3]
+    @test autodiff(Forward, eval_poly, Duplicated(2.0, 1.0), Const(exps))[1] ≈ 1.0 + 4.0 + 12.0
+    @test autodiff(Reverse, eval_poly, Active(2.0), Const(exps))[1][1] ≈ 1.0 + 4.0 + 12.0
 end
