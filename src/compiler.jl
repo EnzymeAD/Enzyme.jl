@@ -138,6 +138,32 @@ struct EnzymeCompilerParams{Params <: AbstractCompilerParams} <: AbstractEnzymeC
 
     # Whether to enforce that a zero derivative propagates as a zero (and never a nan)
     strongZero::Bool
+
+    # Where the memory for the tape (such as the caches of loops) comes from (see `set_preallocated_tape`):
+    # `NoTapeBuffer`, `WithTapeBuffer`, or `TapeBufferSize`.
+    preallocatedTape::Int
+end
+
+# The derivative allocates the memory for its tape.
+const NoTapeBuffer = 0
+# The derivative takes a buffer for its tape as its last argument.
+const WithTapeBuffer = 1
+# In place of the derivative, compile the function that returns the number of bytes
+# that buffer needs for the given arguments.
+const TapeBufferSize = 2
+
+function EnzymeCompilerParams(
+        params::AbstractCompilerParams, TT, mode, width, rt, run_enzyme, abiwrap,
+        modifiedBetween, returnPrimal, shadowInit,
+        expectedTapeType, ABI,
+        err_if_func_written, runtimeActivity, strongZero
+    )
+    return EnzymeCompilerParams(
+        params, TT, mode, width, rt, run_enzyme, abiwrap,
+        modifiedBetween, returnPrimal, shadowInit,
+        expectedTapeType, ABI,
+        err_if_func_written, runtimeActivity, strongZero, NoTapeBuffer
+    )
 end
 
 # FIXME: Should this take something like PTXCompilerParams/CUDAParams?
@@ -149,7 +175,8 @@ function EnzymeCompilerParams(
         TT, mode, width, rt, run_enzyme, abiwrap,
         modifiedBetween, returnPrimal, shadowInit,
         expectedTapeType, ABI,
-        err_if_func_written, runtimeActivity, strongZero
+        err_if_func_written, runtimeActivity, strongZero,
+        preallocatedTape::Int = NoTapeBuffer
     )
     params = PrimalCompilerParams(mode)
     return EnzymeCompilerParams(
@@ -167,7 +194,8 @@ function EnzymeCompilerParams(
         ABI,
         err_if_func_written,
         runtimeActivity,
-        strongZero
+        strongZero,
+        preallocatedTape
     )
 end
 
@@ -268,6 +296,7 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         print(io, default, "_", mode_word(params.mode), "_w", params.width)
         params.runtimeActivity && print(io, "_ra")
         params.strongZero && print(io, "_sz")
+        params.preallocatedTape != NoTapeBuffer && print(io, "_pc", params.preallocatedTape)
         # The options below exist only in Enzyme.jl.
         print(io, "_r", annotation_tag(params.rt), "_a")
         for T in params.TT.parameters
@@ -661,6 +690,19 @@ struct PrimalErrorThunk{PT, FA, RT, TT, Width, ReturnPrimal} <: AbstractThunk{FA
     adjoint::PT
 end
 
+"""
+    TapeSizeThunk
+
+Returns the number of bytes that the cache buffer of a derivative needs for the given
+arguments. Call it with the function and the arguments of the derivative, without the seed
+of an active return. See `Enzyme.tape_size_thunk`.
+"""
+struct TapeSizeThunk{PT, FA, RT, TT, Width} <: AbstractThunk{FA, RT, TT, Width}
+    size::PT
+end
+
+const TapeBuffer = EnzymeCore.TapeBuffer
+
 @inline return_type(::AbstractThunk{FA, RT}) where {FA, RT} = RT
 @inline return_type(
     ::Type{AugmentedForwardThunk{PT, FA, RT, TT, Width, ReturnPrimal, TapeType}},
@@ -684,6 +726,7 @@ end
 @inline fn_type(::Type{<:AugmentedForwardThunk{<:Any, FA}}) where {FA} = FA
 @inline fn_type(::Type{<:AdjointThunk{<:Any, FA}}) where {FA} = FA
 @inline fn_type(::Type{<:PrimalErrorThunk{<:Any, FA}}) where {FA} = FA
+@inline fn_type(::Type{<:TapeSizeThunk{<:Any, FA}}) where {FA} = FA
 
 using .JIT
 
@@ -3392,6 +3435,7 @@ function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::A
         params.err_if_func_written,
         params.runtimeActivity,
         params.strongZero,
+        params.preallocatedTape,
     )
 end
 
@@ -3501,6 +3545,10 @@ function enzyme!(
     rt = job.config.params.rt
     runtimeActivity = job.config.params.runtimeActivity
     strongZero = job.config.params.strongZero
+    preallocatedTape = job.config.params.preallocatedTape
+    if preallocatedTape == TapeBufferSize && !wrap
+        throw(AssertionError("The size of the cache buffer requires the ABI wrapper"))
+    end
     @assert eltype(rt) != Union{}
 
     shadow_init = job.config.params.shadowInit
@@ -3678,6 +3726,7 @@ function enzyme!(
                 strongZero,
                 width,
                 parallel,
+                preallocatedTape != NoTapeBuffer,
             ) #=atomicAdd=#
 
             # 2. get new_primalf and tape
@@ -3710,7 +3759,8 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
-                    enzyme_ctx,
+                    enzyme_ctx;
+                    tapesize = preallocatedTape == TapeBufferSize,
                 )
             end
 
@@ -3737,6 +3787,7 @@ function enzyme!(
                     uncacheable_args,
                     augmented,
                     parallel,
+                    preallocatedTape != NoTapeBuffer,
                 ),
             ) #=atomicAdd=#
             if wrap
@@ -3752,7 +3803,8 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
-                    enzyme_ctx,
+                    enzyme_ctx;
+                    tapesize = preallocatedTape == TapeBufferSize,
                 ) #=returnPrimal=#
             end
         elseif mode == API.DEM_ReverseModeCombined
@@ -3777,6 +3829,7 @@ function enzyme!(
                     uncacheable_args,
                     C_NULL,
                     parallel,
+                    preallocatedTape != NoTapeBuffer,
                 ),
             ) #=atomicAdd=#
             augmented_primalf = nothing
@@ -3793,7 +3846,8 @@ function enzyme!(
                     shadow_init,
                     interp,
                     runtimeActivity,
-                    enzyme_ctx,
+                    enzyme_ctx;
+                    tapesize = preallocatedTape == TapeBufferSize,
                 )
             end
         elseif mode == API.DEM_ForwardMode
@@ -3892,6 +3946,15 @@ function enzyme!(
     end # @dispose logic
 end
 
+# The value of the string attribute `name` of `f`, or `nothing` if `f` does not have it.
+function string_function_attribute(f::LLVM.Function, name::String)
+    for attr in collect(LLVM.function_attributes(f))
+        attr isa LLVM.StringAttribute || continue
+        LLVM.kind(attr) == name && return LLVM.value(attr)
+    end
+    return nothing
+end
+
 function create_abi_wrapper(
         enzymefn::LLVM.Function,
         @nospecialize(TT::Type),
@@ -3904,10 +3967,15 @@ function create_abi_wrapper(
         shadow_init::Bool,
         interp,
         runtime_activity::Bool,
-        enzyme_ctx::EnzymeContext,
+        enzyme_ctx::EnzymeContext;
+        tapesize::Bool = false,
     )
     world = enzyme_world()
     is_adjoint = Mode == API.DEM_ReverseModeGradient || Mode == API.DEM_ReverseModeCombined
+    # With `tapesize`, the wrapper takes the arguments of the derivative, without the seed
+    # of an active return and without the cache buffer, and returns the number of bytes the
+    # cache buffer needs, as a `Tuple{Int}`.
+    takes_tapebuffer = !tapesize && string_function_attribute(enzymefn, "enzyme_tapebuffer") !== nothing
     is_split = Mode == API.DEM_ReverseModeGradient || Mode == API.DEM_ReverseModePrimal
     needs_tape = Mode == API.DEM_ReverseModeGradient
 
@@ -4039,7 +4107,7 @@ function create_abi_wrapper(
                     convert(LLVMType, actualRetType; allow_boxed = !(rettype <: Active)),
                 ),
             )
-            push!(T_wrapperargs, dretTy)
+            tapesize || push!(T_wrapperargs, dretTy)
             # TODO(wmoses,vchuravy) if a parameter is removed, it is not possible to know if it was byref or not, we will assume it is byref for now.
             # Note that getting this wrong can result in segfaults, invalid IR, or worse.
             arg_roots = inline_roots_type(actualRetType)
@@ -4151,6 +4219,9 @@ function create_abi_wrapper(
         Tuple{sret_types...}
     end
 
+    if tapesize
+        combinedReturn = Tuple{Int}
+    end
     uses_sret = is_sret(combinedReturn)
 
     jltype = convert(LLVM.LLVMType, combinedReturn)
@@ -4189,19 +4260,27 @@ function create_abi_wrapper(
         if tape != C_NULL
             tape = LLVM.LLVMType(tape)
             jltape = convert(LLVM.LLVMType, Compiler.tape_type(tape); allow_boxed = true)
-            push!(T_wrapperargs, jltape)
-            arg_roots = inline_roots_type(tape)
-            if arg_rooting && arg_roots != 0
-                push!(T_wrapperargs, convert(LLVMType, AnyArray(arg_roots)))
+            # The size of the tape buffer of the reverse pass is asked for before the forward
+            # pass has run, so its wrapper does not take the tape.
+            if !tapesize
+                push!(T_wrapperargs, jltape)
+                arg_roots = inline_roots_type(tape)
+                if arg_rooting && arg_roots != 0
+                    push!(T_wrapperargs, convert(LLVMType, AnyArray(arg_roots)))
+                end
             end
         else
             needs_tape = false
         end
     end
 
+    if takes_tapebuffer
+        push!(T_wrapperargs, last(LLVM.parameters(enzymefn.function_type)))
+    end
+
     T_ret = returnRoots ? T_void : jltype
     FT = LLVM.FunctionType(T_ret, T_wrapperargs)
-    llvm_f = LLVM.Function(mod, safe_name(enzymefn.name * "wrap"), FT)
+    llvm_f = LLVM.Function(mod, safe_name(enzymefn.name * (tapesize ? "wrap_tapesize" : "wrap")), FT)
     API.EnzymeCloneFunctionDISubprogramInto(llvm_f, enzymefn)
     dl = mod.datalayout
 
@@ -4433,16 +4512,43 @@ function create_abi_wrapper(
 
     if is_adjoint &&
             (rettype <: Active || rettype <: MixedDuplicated || rettype <: BatchMixedDuplicated)
-        push!(realparms, params[i])
-        i += 1
+        if tapesize
+            # The size does not depend on the seed.
+            push!(realparms, LLVM.null(LLVM.parameters(enzymefn.function_type)[length(realparms) + 1]))
+        else
+            push!(realparms, params[i])
+            i += 1
+        end
     end
 
-    if needs_tape
+    if needs_tape && tapesize
+        push!(realparms, LLVM.UndefValue(LLVM.parameters(enzymefn.function_type)[length(realparms) + 1]))
+    elseif needs_tape
         # Fix calling convention within julia that Tuple{Float,Float} ->[2 x float] rather than {float, float}
         # and that Bool -> i8, not i1
         tparm = params[i]
         tparm = calling_conv_fixup(builder, tparm, tape)
         push!(realparms, tparm)
+        i += 1
+    end
+
+    if tapesize
+        sizename = string_function_attribute(enzymefn, "enzyme_tapesize")
+        bytes = if sizename === nothing
+            LLVM.ConstantInt(LLVM.Int64Type(), 0)
+        else
+            sizefn = LLVM.functions(mod)[sizename]
+            if needs_tape && !isempty(LLVM.uses(last(LLVM.parameters(sizefn))))
+                throw(AssertionError("The size of the tape buffer of the reverse pass of $(LLVM.name(enzymefn)) depends on the tape"))
+            end
+            call!(builder, sizefn.function_type, sizefn, realparms)
+        end
+        ret!(builder, insert_value!(builder, LLVM.UndefValue(jltype), bytes, 0))
+        @goto wrapper_finished
+    end
+
+    if takes_tapebuffer
+        push!(realparms, params[i])
         i += 1
     end
 
@@ -4794,6 +4900,7 @@ function create_abi_wrapper(
         ret!(builder)
     end
 
+    @label wrapper_finished
     reinsert_gcmarker!(llvm_f)
     verifier_msg = verification_error(llvm_f)
     if verifier_msg !== nothing
@@ -7737,6 +7844,22 @@ end
     args...,
 )
 
+@inline (thunk::TapeSizeThunk{PT, FA, RT, TT, Width})(
+    fn,
+    args...,
+) where {PT, FA, Width, RT, TT} = enzyme_call(
+    Val(false),
+    thunk.size,
+    TapeSizeThunk{PT, FA, RT, TT, Width},
+    Val(Width),
+    Val(false),
+    TT,
+    RT,
+    fn,
+    Cvoid,
+    args...,
+)[1]
+
 include("typeutils/recursive_add.jl")
 
 @inline function default_adjoint(T)
@@ -7782,7 +7905,10 @@ const DumpLLVMCall = Ref(false)
     argtt = tt.parameters[1]
     rettype = rt.parameters[1]
     argtypes = DataType[argtt.parameters...]
-    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:N]
+    # A trailing `TapeBuffer` is the memory for the tape.
+    takes_tapebuffer = N > 0 && args[N] <: TapeBuffer
+    nargs = takes_tapebuffer ? N - 1 : N
+    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:nargs]
 
     if false && CC <: PrimalErrorThunk
         primargs = [
@@ -7833,7 +7959,7 @@ const DumpLLVMCall = Ref(false)
         end
 
         truety = Tuple{argtys...}
-        if length(argtys) != length(args) + 1
+        if length(argtys) != nargs + 1
             return quote
                 throw(ThunkCallError($CC, $fn, $args, $truety, $hint))
             end
@@ -7862,8 +7988,11 @@ const DumpLLVMCall = Ref(false)
                 end
             end
             narrowed = Expr[]
-            for i in 1:length(args)
+            for i in 1:nargs
                 push!(narrowed, :(args[$i]::$(argtys[i + 1])))
+            end
+            if takes_tapebuffer
+                push!(narrowed, :(args[$N]))
             end
             return quote
                 Base.@_inline_meta
@@ -8087,6 +8216,11 @@ const DumpLLVMCall = Ref(false)
         i += 1
     end
 
+    if takes_tapebuffer
+        push!(types, Core.LLVMPtr{UInt8, 0})
+        push!(ccexprs, :(args[$N].ptr))
+    end
+
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8105,6 +8239,10 @@ const DumpLLVMCall = Ref(false)
 
         if !(CC <: PrimalErrorThunk)
             @assert i == length(argexprs) + 1
+        end
+
+        if CC <: TapeSizeThunk
+            push!(sret_types, Int)
         end
 
         # Tape
@@ -8243,7 +8381,9 @@ const DumpLLVMCall = Ref(false)
             end
 
             if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType))
-                tape = callparams[end]
+                # The tape buffer, when there is one, follows the tape.
+                tapeidx = length(callparams) - (takes_tapebuffer ? 1 : 0)
+                tape = callparams[tapeidx]
                 if TapeType <: EnzymeTapeToLoad
                     llty = Compiler.from_tape_type(eltype(TapeType))
 
@@ -8259,13 +8399,13 @@ const DumpLLVMCall = Ref(false)
                     )
                     tape = load!(builder, llty, tape)
                     API.SetMustCache!(tape)
-                    callparams[end] = tape
+                    callparams[tapeidx] = tape
 
                 else
                     llty = Compiler.from_tape_type(TapeType)
                     arg_roots = inline_roots_type(llty)
                     if needs_rooting && arg_roots != 0
-                        tape = callparams[end - 1]
+                        tape = callparams[tapeidx - 1]
                     end
                     if tape.value_type != llty
                         throw(AssertionError("MisMatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
@@ -8419,6 +8559,77 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
 end
 
 const DumpPrePostOpt = Ref(false)
+# Compile the tape size functions `roots` of `mod`, a module for any target, for the host,
+# and return their addresses. The size function is integer arithmetic on the values of the
+# arguments, so it does not depend on the target. Takes ownership of `mod`.
+function host_tape_size_functions!(@nospecialize(job::CompilerJob), mod::LLVM.Module, roots::Vector{LLVM.Function})
+    names = String[LLVM.name(root) for root in roots]
+    for f in collect(LLVM.functions(mod))
+        (f in roots || isempty(LLVM.blocks(f))) && continue
+        LLVM.linkage!(f, LLVM.API.LLVMInternalLinkage)
+    end
+    for root in roots
+        LLVM.linkage!(root, LLVM.API.LLVMExternalLinkage)
+    end
+    if haskey(LLVM.globals(mod), "llvm.used")
+        eraseInst(mod, LLVM.globals(mod)["llvm.used"])
+    end
+    if haskey(LLVM.globals(mod), "llvm.compiler.used")
+        eraseInst(mod, LLVM.globals(mod)["llvm.compiler.used"])
+    end
+    LLVM.@dispose pb = PassBuilder() begin
+        add!(pb, ModulePassManager()) do mpm
+            add!(mpm, GlobalDCEPass())
+        end
+        LLVM.run!(pb, mod)
+    end
+
+    tm = JIT.get_tm()
+    LLVM.triple!(mod, LLVM.triple(tm))
+    LLVM.datalayout!(mod, string(LLVM.DataLayout(tm)))
+    for f in collect(LLVM.functions(mod))
+        if isempty(LLVM.blocks(f))
+            LLVM.isintrinsic(f) && continue
+            users = collect(LLVM.uses(f))
+            # The marker of the task, which the size function does not use.
+            if all(u -> (c = LLVM.user(u); c isa LLVM.CallInst && isempty(LLVM.uses(c))), users) &&
+                    occursin("pgcstack", LLVM.name(f))
+                for u in users
+                    erase!(LLVM.user(u))
+                end
+                continue
+            end
+            isempty(users) && continue
+            throw(
+                GPUCompiler.InternalCompilerError(
+                    job,
+                    "The size of the tape buffer cannot be computed on the host: it depends on a call to $(LLVM.name(f))",
+                ),
+            )
+        end
+        LLVM.callconv!(f, LLVM.API.LLVMCCallConv)
+        for attr in collect(LLVM.function_attributes(f))
+            if attr isa LLVM.StringAttribute && LLVM.kind(attr) in ("target-cpu", "target-features")
+                delete!(LLVM.function_attributes(f), attr)
+            end
+        end
+        for bb in LLVM.blocks(f), inst in LLVM.instructions(bb)
+            if inst isa LLVM.CallInst
+                LLVM.callconv!(inst, LLVM.API.LLVMCCallConv)
+            end
+        end
+    end
+
+    jit_dylib = JIT.add!(mod)
+    return map(names) do name
+        ptr = pointer(JIT.lookup(jit_dylib, name))
+        if ptr === C_NULL
+            throw(GPUCompiler.InternalCompilerError(job, "Failed to compile the tape size function"))
+        end
+        ptr
+    end
+end
+
 const DumpPostOpt = Ref(false)
 
 # actual compilation
@@ -8642,6 +8853,7 @@ end
         ErrIfFuncWritten::Bool,
         RuntimeActivity::Bool,
         StrongZero::Bool,
+        TapeOpts::Int,
         edges::Union{Nothing, Vector{Any}}
     )
     target = Compiler.EnzymeTarget()
@@ -8659,7 +8871,8 @@ end
         ABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        TapeOpts
     ) #=abiwrap=#
     tmp_job = if World isa Nothing
         jb = Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -8713,7 +8926,8 @@ end
         ABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        TapeOpts
     ) #=abiwrap=#
     job = if World isa Nothing
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
@@ -8739,6 +8953,20 @@ end
             return (ErrT(compile_result.adjoint), ErrT(compile_result.adjoint))
         else
             return ErrT(compile_result.adjoint)
+        end
+    elseif TapeOpts == TapeBufferSize
+        size_thunk(entry) = TapeSizeThunk{
+            typeof(entry),
+            FA,
+            rt2,
+            Tuple{params.TT.parameters[2:end]...},
+            width,
+        }(entry)
+        if Mode == API.DEM_ReverseModeCombined
+            return size_thunk(compile_result.adjoint)
+        else
+            # The forward pass and the reverse pass each take a buffer.
+            return (size_thunk(compile_result.primal), size_thunk(compile_result.adjoint))
         end
     elseif Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
         TapeType = compile_result.TapeType
@@ -8798,7 +9026,8 @@ end
         ::Type{ABI},
         ::Val{ErrIfFuncWritten},
         ::Val{RuntimeActivity},
-        ::Val{StrongZero}
+        ::Val{StrongZero},
+        ::Val{TapeOpts}
     ) where {
         FA <: Annotation,
         A <: Annotation,
@@ -8812,6 +9041,7 @@ end
         ErrIfFuncWritten,
         RuntimeActivity,
         StrongZero,
+        TapeOpts,
     }
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
@@ -8832,6 +9062,7 @@ end
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
+            TapeOpts,
             nothing
         )
     finally
@@ -8840,16 +9071,26 @@ end
     end
 end
 
+# By default the derivative allocates the memory for its tape.
+@inline thunk(
+    first::Union{Core.MethodInstance, Val{0}}, fa::Type, a::Type, tt::Type, mode::Val, width::Val,
+    modifiedbetween::Val, returnprimal::Val, shadowinit::Val, abi::Type,
+    erriffuncwritten::Val, runtimeactivity::Val, strongzero::Val
+) = thunk(
+    first, fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, abi,
+    erriffuncwritten, runtimeactivity, strongzero, Val(NoTapeBuffer)
+)
+
 function thunk end
 
-function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type))
+function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, TapeOpts::Int, @nospecialize(self), @nospecialize(fakeworld), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(abi::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(tapeopts::Type))
     @nospecialize
 
     slotnames = Core.svec(
         Symbol("#self#"),
         :fakeworld, :fa, :a, :tt, :mode, :width,
         :modifiedbetween, :returnprimal, :shadowinit,
-        :abi, :erriffuncwritten, :runtimeactivity, :strongzero
+        :abi, :erriffuncwritten, :runtimeactivity, :strongzero, :tapeopts
     )
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
 
@@ -8888,6 +9129,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
+            TapeOpts,
             edges
         )
     finally
@@ -8931,14 +9173,14 @@ import GPUCompiler: deferred_codegen_jobs
 
 function deferred_id_codegen end
 
-function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ExpectedTapeType::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, @nospecialize(self), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(expectedtapetype::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type))
+function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ExpectedTapeType::Type), ErrIfFuncWritten::Bool, RuntimeActivity::Bool, StrongZero::Bool, TapeOpts::Int, @nospecialize(self), @nospecialize(fa::Type), @nospecialize(a::Type), @nospecialize(tt::Type), @nospecialize(mode::Type), @nospecialize(width::Type), @nospecialize(modifiedbetween::Type), @nospecialize(returnprimal::Type), @nospecialize(shadowinit::Type), @nospecialize(expectedtapetype::Type), @nospecialize(erriffuncwritten::Type), @nospecialize(runtimeactivity::Type), @nospecialize(strongzero::Type), @nospecialize(tapeopts::Type))
     @nospecialize
 
     slotnames = Core.svec(
         Symbol("#self#"),
         :fa, :a, :tt, :mode, :width, :modifiedbetween,
         :returnprimal, :shadowinit, :expectedtapetype,
-        :erriffuncwritten, :runtimeactivity, :strongzero
+        :erriffuncwritten, :runtimeactivity, :strongzero, :tapeopts
     )
 
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
@@ -8990,7 +9232,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         FFIABI,
         ErrIfFuncWritten,
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        TapeOpts
     ) #=abiwrap=#
     job =
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false), world)
@@ -9021,9 +9264,10 @@ end
         @nospecialize(expectedtapetype::Type),
         @nospecialize(erriffuncwritten::Val),
         @nospecialize(runtimeactivity::Val),
-        @nospecialize(strongzero::Val)
+        @nospecialize(strongzero::Val),
+        @nospecialize(tapeopts::Val = Val(NoTapeBuffer))
     )
-    id = deferred_id_codegen(fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, expectedtapetype, erriffuncwritten, runtimeactivity, strongzero)
+    id = deferred_id_codegen(fa, a, tt, mode, width, modifiedbetween, returnprimal, shadowinit, expectedtapetype, erriffuncwritten, runtimeactivity, strongzero, tapeopts)
     return _deferred_codegen_call(Val(id))
 end
 
