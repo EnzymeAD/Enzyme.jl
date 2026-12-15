@@ -824,114 +824,7 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
     return rewrite_abi_converter_calls!(mod)
 end
 
-# The rule caches compare signature types by identity. `hash(::Type)` is `jl_type_hash`, which
-# falls back to a hash shared by many types when a signature contains a `Union` (for instance
-# every `Tuple{typeof(isnothing), Union{Nothing, ...}}`), so a `Dict` keyed on the signature
-# degrades into linear scans calling `jl_types_equal` on each colliding entry. Identity is
-# enough for a cache: an equal type that is not identical only misses, and the value is
-# recomputed.
-const FRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
-const RRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
-const INACTIVE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
-const ATTRIBUTE_PRESERVING_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
-const READONLY_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
-const NOALIAS_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
-
-function cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)
-    key = (specTypes, world)
-    val = get(ATTRIBUTE_PRESERVING_RULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        ATTRIBUTE_PRESERVING_RULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_attribute_preserving_rule_from_sig(specTypes; world)
-    ATTRIBUTE_PRESERVING_RULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_readonly_rule(specTypes::Type, world::UInt)
-    key = (specTypes, world)
-    val = get(READONLY_RULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        READONLY_RULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_readonly_rule_from_sig(specTypes; world)
-    READONLY_RULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_frule(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(FRULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        FRULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_frule_from_sig(specTypes; world, method_table)
-    FRULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_rrule(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(RRULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        RRULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_rrule_from_sig(specTypes; world, method_table)
-    RRULE_CACHE[key] = res
-    return res
-end
-
-function cached_is_inactive(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(INACTIVE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        INACTIVE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.is_inactive_from_sig(specTypes; world, method_table)
-    INACTIVE_CACHE[key] = res
-    return res
-end
-
-function cached_noalias(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(NOALIAS_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        NOALIAS_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.noalias_from_sig(specTypes; world, method_table)
-    NOALIAS_CACHE[key] = res
-    return res
-end
+include("rule_deps.jl")
 
 include("compiler/optimize.jl")
 include("compiler/interpreter.jl")
@@ -1813,7 +1706,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         )
         return
     end
-    if EnzymeRules.is_inactive_from_sig(specTypes; world, method_table)
+    if cached_is_inactive(specTypes, world, method_table)
         push!(edges, mi)
         handleCustom(
             state,
@@ -1830,7 +1723,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         )
         return
     end
-    if EnzymeRules.is_inactive_noinl_from_sig(specTypes; world, method_table)
+    if cached_is_inactive_noinl(specTypes, world, method_table)
         push!(edges, mi)
         handleCustom(
             state,
@@ -8642,13 +8535,8 @@ function clear_caches!()
     empty!(Enzyme.tape_cache)
     empty!(Enzyme.captured_constants)
 
-    # Which rules apply, memoized against the world the methods were read in.
-    empty!(FRULE_CACHE)
-    empty!(RRULE_CACHE)
-    empty!(INACTIVE_CACHE)
-    empty!(ATTRIBUTE_PRESERVING_RULE_CACHE)
-    empty!(READONLY_RULE_CACHE)
-    empty!(NOALIAS_CACHE)
+    # Which rules apply, with the worlds of this session the answers hold in.
+    clear_rule_caches!()
     empty!(Interpreter.SigCache)
     Base.@lock Interpreter.InterpreterLock empty!(Interpreter.LastRuleWorlds)
 
