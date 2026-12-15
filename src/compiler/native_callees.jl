@@ -194,16 +194,41 @@ end
     # and the optimizer emits an `:invoke` of the native CodeInstance (see
     # `compileable_specialization` below). Codegen turns that into a stub that
     # `bind_native_callees!` points at the native entry.
-    function Core.Compiler.typeinf_edge(interp::Interpreter.EnzymeInterpreter, method::Method, @nospecialize(atype), sparams::Core.SimpleVector, caller::Core.Compiler.AbsIntState, edgecycle::Bool, edgelimited::Bool)
-        CC = Core.Compiler
-        if use_native_callees(interp)
-            mi = CC.specialize_method(method, atype, sparams)
-            native = mi isa Core.MethodInstance ? native_entry(interp, mi) : nothing
-            if native !== nothing
-                return CC.return_cached_result(interp, method, native[1], caller, edgecycle, edgelimited)
+    #
+    # Julia 1.14 passes `typeinf_edge` whether the edge recursed, and `return_cached_result`
+    # the source of the cached result when the caller may inline it: a native callee is
+    # never inlined, so it has none.
+    @static if hasmethod(Core.Compiler.typeinf_edge, Tuple{Core.Compiler.AbstractInterpreter, Method, Any, Core.SimpleVector, Core.Compiler.AbsIntState, Bool, Bool, Bool})
+        function Core.Compiler.typeinf_edge(interp::Interpreter.EnzymeInterpreter, method::Method, @nospecialize(atype), sparams::Core.SimpleVector, caller::Core.Compiler.AbsIntState, edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
+            CC = Core.Compiler
+            if use_native_callees(interp)
+                mi = CC.specialize_method(method, atype, sparams)
+                native = mi isa Core.MethodInstance ? native_entry(interp, mi) : nothing
+                if native !== nothing
+                    return CC.return_cached_result(interp, method, native[1], nothing, caller, edgecycle, edgelimited, edgerecursed)
+                end
             end
+            return @invoke CC.typeinf_edge(interp::CC.AbstractInterpreter, method::Method, atype::Any, sparams::Core.SimpleVector, caller::CC.AbsIntState, edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
         end
-        return @invoke CC.typeinf_edge(interp::CC.AbstractInterpreter, method::Method, atype::Any, sparams::Core.SimpleVector, caller::CC.AbsIntState, edgecycle::Bool, edgelimited::Bool)
+    else
+        function Core.Compiler.typeinf_edge(interp::Interpreter.EnzymeInterpreter, method::Method, @nospecialize(atype), sparams::Core.SimpleVector, caller::Core.Compiler.AbsIntState, edgecycle::Bool, edgelimited::Bool)
+            CC = Core.Compiler
+            if use_native_callees(interp)
+                mi = CC.specialize_method(method, atype, sparams)
+                native = mi isa Core.MethodInstance ? native_entry(interp, mi) : nothing
+                if native !== nothing
+                    return CC.return_cached_result(interp, method, native[1], caller, edgecycle, edgelimited)
+                end
+            end
+            return @invoke CC.typeinf_edge(interp::CC.AbstractInterpreter, method::Method, atype::Any, sparams::Core.SimpleVector, caller::CC.AbsIntState, edgecycle::Bool, edgelimited::Bool)
+        end
+    end
+
+    # The world the optimizer inlines for: Julia 1.14 keeps it in the interpreter only.
+    @static if hasfield(Core.Compiler.InliningState, :world)
+        inlining_world(state::Core.Compiler.InliningState) = state.world
+    else
+        inlining_world(state::Core.Compiler.InliningState) = Core.Compiler.get_inference_world(state.interp)
     end
 
     # The optimizer emits an `:invoke` of the CodeInstance it finds in the cache of `interp`
@@ -216,7 +241,7 @@ end
         case = @invoke CC.compileable_specialization(code::Union{Core.MethodInstance, Core.CodeInstance}, effects::CC.Effects, et::CC.InliningEdgeTracker, info::CC.CallInfo, state::CC.InliningState)
         if case isa CC.InvokeCase && case.invoke isa Core.MethodInstance && use_native_callees(state.interp)
             native = native_entry(state.interp, case.invoke)
-            if native !== nothing && native[1].min_world <= state.world <= native[1].max_world
+            if native !== nothing && native[1].min_world <= inlining_world(state) <= native[1].max_world
                 return CC.InvokeCase(native[1], case.effects, case.info)
             end
         end
@@ -234,12 +259,24 @@ end
             CC = Core.Compiler
             codeinfos = Pair{Core.CodeInstance, Core.CodeInfo}[]
             skipped = enzyme_context().native_callees
+            owner = CC.cache_owner(interp)
+            resolve = @static if isdefined(CompilerCaching, :resolve_dynamic_invokes)
+                CompilerCaching.resolve_dynamic_invokes(interp)
+            else
+                true
+            end
+            foreign = @static if isdefined(CompilerCaching, :collect_foreign_callees)
+                CompilerCaching.collect_foreign_callees(interp)
+            else
+                true
+            end
             visited = Base.IdSet{Core.CodeInstance}()
             workqueue = Core.CodeInstance[root]
             while !isempty(workqueue)
                 callee = pop!(workqueue)
                 callee in visited && continue
                 push!(visited, callee)
+                (foreign || callee === root || callee.owner === owner) || continue
                 if callee !== root
                     native = native_callee(interp, callee)
                     if native !== nothing
@@ -250,13 +287,18 @@ end
                 end
                 src = CompilerCaching.get_source(callee)
                 if src === nothing
-                    CompilerCaching.typeinf!(interp, CC.get_ci_mi(callee))
+                    # A CodeInstance of another owner (one `interp` took from a cache
+                    # inferred under other rules, say) gets its source inferred for it:
+                    # inferring its MethodInstance again would give `interp` one of its own.
+                    if callee.owner === owner
+                        CompilerCaching.typeinf!(interp, CC.get_ci_mi(callee))
+                    else
+                        CompilerCaching.infer_source!(interp, callee)
+                    end
                     src = CompilerCaching.get_source(callee)
                     src === nothing && continue
                 end
-                @static if isdefined(CompilerCaching, :resolve_invoke_targets)
-                    src = CompilerCaching.resolve_invoke_targets(interp, src)
-                end
+                resolve && (src = CompilerCaching.resolve_invoke_targets(interp, src))
                 push!(codeinfos, callee => src)
                 for stmt in src.code
                     if stmt isa Expr && stmt.head === :(=)
@@ -324,14 +366,15 @@ end
     Return the CodeInstance, or MethodInstance, a `tojlinvoke` function of Julia's codegen
     invokes. Codegen emits one for each CodeInstance called but not emitted: it loads the
     CodeInstance or its MethodInstance from a `julia.constgv` global and passes it to
-    `ijl_invoke`. The value of a global left a declaration (see [`emit_unresolved_llvm`](@ref))
+    `ijl_invoke`, or since Julia 1.14 to `jl_invoke_target` for a CodeInstance that is not
+    Julia's own, such as one `EnzymeInterpreter` inferred. The value of a global left a declaration (see [`emit_unresolved_llvm`](@ref))
     is the one `ctx` records for it (see [`slot_value`](@ref)).
     """
     function stub_callee(tojlinvoke::LLVM.Function, ctx::EnzymeContext)
         for bb in tojlinvoke.blocks, inst in bb.instructions
             inst isa LLVM.CallInst || continue
             fn = inst.called_operand
-            (fn isa LLVM.Function && fn.name in ("ijl_invoke", "jl_invoke")) || continue
+            (fn isa LLVM.Function && fn.name in ("ijl_invoke", "jl_invoke", "ijl_invoke_target", "jl_invoke_target")) || continue
             v = inst.arguments[4]
             while v isa LLVM.ConstantExpr || v isa LLVM.AddrSpaceCastInst || v isa LLVM.BitCastInst
                 v = v.operands[1]
@@ -377,8 +420,13 @@ end
         julia_call = mod.functions["julia.call"]
         enzyme_ctx = enzyme_context()
         skipped = enzyme_ctx.native_callees
-        for tojl in collect(mod.functions)
-            startswith(tojl.name, "tojlinvoke") || continue
+        # Gather the `tojlinvoke` functions first: the loop erases the stubs that call them,
+        # which are functions of `mod` too.
+        tojls = LLVM.Function[]
+        for f in mod.functions
+            startswith(f.name, "tojlinvoke") && push!(tojls, f)
+        end
+        for tojl in tojls
             callee = stub_callee(tojl, enzyme_ctx)
             callee === nothing && continue
             native = get(skipped, callee, nothing)

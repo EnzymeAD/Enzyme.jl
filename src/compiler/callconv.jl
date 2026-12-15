@@ -417,7 +417,20 @@ function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Co
         interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
         ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
         ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)
-        return ci isa Core.CodeInstance ? ci : nothing
+        ci isa Core.CodeInstance || return nothing
+        # Since Julia 1.14, a method whose cached CodeInstance lost its source (one inferred
+        # for a caller only, say) is inferred again, and when it is recursive `typeinf_ext`
+        # returns the CodeInstance of that inference, which is valid for `world` only and
+        # not in the cache of `mi`. The JIT compiles the cached one its calls refer to,
+        # and never the one returned: take the cached one, which a native call runs too.
+        if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, ci))
+            cache = Enzyme._call_in_world(tw, CC.code_cache, interp)
+            cached = Enzyme._call_in_world(tw, CC.get, cache, mi, nothing)
+            cached isa Core.CodeInstance || return nothing
+            ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, cached, CC.SOURCE_MODE_ABI)
+            ci isa Core.CodeInstance || return nothing
+        end
+        return ci
     else
         # The runtime's own compilation entry: infer with the native
         # interpreter, hand the result to the JIT, and return the

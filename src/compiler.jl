@@ -456,7 +456,7 @@ if VERSION >= v"1.11.0-DEV.1552"
     # a hook whose name differs between its majors.
     function enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
         return EnzymeCacheToken(
-            method_tables(_method_table_view(job)),
+            method_tables(_method_table_view(job))::Tuple,
             job.world,
             job.config.params.mode == API.DEM_ForwardMode,
             job.config.params.mode != API.DEM_ForwardMode,
