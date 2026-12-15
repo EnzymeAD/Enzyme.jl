@@ -207,10 +207,10 @@ end
 nc_construle_use(x, c) = x * nc_construle(c)
 nc_construle_active(x) = 2 * nc_construle(x)
 
-# A return with GC roots, returned through an sret buffer. Activity analysis gives the
-# buffer a shadow although the argument is constant, so the return is not constant: the
-# call needs a rule, and none applies. Its stub is still compiled (see
-# `bind_ruled_stub!`).
+# A return with GC roots, returned through an sret buffer. Activity analysis finds the
+# buffer constant when the argument is (Enzyme_jll 0.0.315 and later; older versions gave
+# it a shadow), so no rule applies to a constant call and Enzyme calls the primal. Its
+# stub is still compiled (see `bind_ruled_stub!`).
 struct NCRooted
     v::Vector{Float64}
     s::Float64
@@ -231,7 +231,7 @@ nc_rooted_use(x, c) = (r = nc_rooted(c); x * r.s * r.v[2])
 
 # A return with GC roots and inline data, from a function Julia does not inline, so that
 # its stub, which returns through the sret and roots of its own parameters, stays a call.
-# As for `nc_rooted`, the return is not constant.
+# As for `nc_rooted`, the return is constant.
 @noinline nc_mixed(c) = (view(c, :), (1, 2, 3, 4))
 
 function EnzymeRules.forward(config, ::Const{typeof(nc_mixed)}, ::Type, c::Duplicated)
@@ -298,6 +298,15 @@ nc_ignore_use(x, c) = x * nc_ignore(c)
     # d/dc c^2
     @test autodiff(Forward, nc_rronly_grad, Duplicated(3.0, 1.0))[1] ≈ 6.0
 
+    # A constant call whose return has GC roots, through an sret buffer, and inline data:
+    # no rule applies, and Enzyme calls the primal. d/dx = 6c^2
+    @test autodiff(Forward, nc_rooted_use, Duplicated(1.5, 1.0), Const(2.0))[1] ≈ 24.0
+    @test autodiff(Reverse, nc_rooted_use, Active, Active(1.5), Const(2.0))[1][1] ≈ 24.0
+    # d/dx = 4c[2]
+    c = [1.0, 2.0]
+    @test autodiff(ForwardWithPrimal, nc_mixed_use, Duplicated(1.5, 1.0), Const(c)) == (8.0, 12.0)
+    @test autodiff(ReverseWithPrimal, nc_mixed_use, Active, Active(1.5), Const(c)) == ((8.0, nothing), 12.0)
+
     # d/dx = 3c natively, 2c emitted
     native = v"1.12-beta3" <= VERSION < v"1.14-"
     @test autodiff(Forward, nc_within_use, Duplicated(1.0, 1.0), Const(2.0))[1] ≈ (native ? 6.0 : 4.0)
@@ -321,14 +330,4 @@ end
     @test autodiff(Forward, nc_construle_use, Duplicated(1.0, 1.0), Const(2.0))[1] ≈ 200.0
     # No rule applies to an active call.
     @test_throws MethodError autodiff(Forward, nc_construle_active, Duplicated(2.0, 1.0))
-
-    # A call whose return is not constant needs a rule, although its arguments are.
-    @test_throws MethodError autodiff(Forward, nc_rooted_use, Duplicated(1.5, 1.0), Const(2.0))
-    # Before Julia 1.12 the rule handler rejects the mixed activity of the return first
-    # (see `enzyme_custom_setup_ret`).
-    rooted_rev_error = VERSION < v"1.12" ? Enzyme.Compiler.MixedReturnException : MethodError
-    @test_throws rooted_rev_error autodiff(Reverse, nc_rooted_use, Active, Active(1.5), Const(2.0))
-    c = [1.0, 2.0]
-    @test_throws MethodError autodiff(ForwardWithPrimal, nc_mixed_use, Duplicated(1.5, 1.0), Const(c))
-    @test_throws MethodError autodiff(ReverseWithPrimal, nc_mixed_use, Active, Active(1.5), Const(c))
 end
