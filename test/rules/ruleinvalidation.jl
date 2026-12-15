@@ -48,14 +48,10 @@ for m in methods(inactive, Tuple{typeof(issue696), Vararg{Any}})
     Base.delete_method(m)
 end
 
-# Deleting the `inactive` method invalidates its callers only since Julia 1.13.1
-# (JuliaLang/julia#63227).
-if VERSION >= v"1.13.1-DEV"
-    @test autodiff(Forward, issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
-    @test autodiff(Forward, call_issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
-else
-    @test_broken autodiff(Forward, issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
-    @test_broken autodiff(Forward, call_issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
-end
+# The thunk has an edge on the `inactive` method it was built from, so deleting the method
+# invalidates it (an edge on the signature alone does so only since Julia 1.13.1,
+# JuliaLang/julia#63227).
+@test autodiff(Forward, issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
+@test autodiff(Forward, call_issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
 
 end # module
