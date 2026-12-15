@@ -397,7 +397,6 @@ end
     # The methods must use their generator, not the empty fallback body (JuliaLang/julia#65531).
     for (f, tt) in (
             (Enzyme.Compiler.active_reg_nothrow, Tuple{Type{Float64}}),
-            (Enzyme.Compiler.Interpreter.rule_backedge_holder, Tuple{typeof(sin)}),
             (Enzyme.Compiler.primal_return_type, Tuple{typeof(Reverse), Type{typeof(sin)}, Type{Tuple{Float64}}}),
         )
         @test Base.hasgenerator(first(methods(f)))

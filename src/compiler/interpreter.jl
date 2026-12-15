@@ -26,39 +26,6 @@ else
     import Core.Compiler: get_world_counter, get_world_counter as get_inference_world
 end
 
-function rule_backedge_holder end
-
-function rule_backedge_holder_generator(world::UInt, source, self, ft::Type)
-    @nospecialize
-
-    code = Any[Core.Compiler.ReturnNode(world)]
-    ci = Core.Compiler.create_fresh_codeinfo(rule_backedge_holder, source, world, Core.svec(Symbol("#self#"), :ft), code)
-
-    edges = Any[]
-
-    if ft == typeof(EnzymeRules.augmented_primal)
-        sig = Tuple{typeof(EnzymeRules.augmented_primal), <:RevConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}
-    elseif ft == typeof(EnzymeRules.forward)
-        sig = Tuple{typeof(EnzymeRules.forward), <:FwdConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}
-    else
-        sig = Tuple{typeof(EnzymeRules.inactive), Vararg{Annotation}}
-    end
-    add_edge!(edges, sig)
-
-    ci.edges = edges
-
-    return ci
-end
-
-@eval Base.@assume_effects :removable :foldable :nothrow @inline function rule_backedge_holder(ft)
-    # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
-    # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
-    # fallback body (fixed by JuliaLang/julia#65531). This empty `:meta` takes the tags.
-    $(Expr(:meta))
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, rule_backedge_holder_generator))
-end
-
 struct EnzymeInterpreter{T} <: AbstractInterpreter
     @static if HAS_INTEGRATED_CACHE
         token::Any
