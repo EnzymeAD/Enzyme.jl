@@ -8,13 +8,12 @@
 # - An answer is a record ([`RuleAnswer`](@ref)): the value, the lookups it made (misses
 #   included) and the worlds the lookups hold in. The records are kept in a table
 #   (`RuleAnswerCache`), where an entry answers the worlds of its range.
-# - A compilation notes the answers it used in its context (`EnzymeContext.rule_deps`).
-#   The answers its inference used are among them only when inference ran for it; an
-#   inference result taken from the cache makes no query.
+# - A compilation notes the answers it used in its context (`EnzymeContext.rule_deps`),
+#   those its inference used included (`collect_inference_rule_deps!`).
 # - The code built from the compilation (the generated `thunk`) takes native edges for the
-#   lookups of those answers and is bounded by the worlds they hold in (`add_rule_edges!`),
-#   in addition to the edges on every rule (`add_compilation_edges!`), which stand for the
-#   answers that are not known.
+#   lookups of those answers and is bounded by the worlds they hold in (`add_rule_edges!`).
+#   Julia then invalidates the code when a method changes one of the lookups, and verifies
+#   them when a package image loads.
 
 import EnzymeCore.EnzymeRules: FwdConfig, RevConfig
 
@@ -259,20 +258,107 @@ function record_rule_lookup!(@nospecialize(ft::Type), @nospecialize(tt::Type), w
     return nothing
 end
 
+## what the inference results of the `EnzymeInterpreter` depend on
+
+# The interpreter decides inlining from rule answers (`Interpreter.enzyme_call_kind`), so
+# the code of an inference result depends on them, and so does everything compiled from
+# it. An inference result is cached, and a later compilation that takes it from the cache
+# makes none of its queries. So each result carries the signatures its frame (and the
+# constant-propagation frames under it) looked up, as an `EnzymeRuleDeps` among its
+# `analysis_results`: it is kept with the `CodeInstance`, also in a package image. A
+# compilation asks them again for every `CodeInstance` its code is built from
+# (`collect_inference_rule_deps!`), in its own world: the answers are the ones inference
+# used, since the cache token of the interpreter carries the set of rules (see
+# `EnzymeCacheToken`), and they are its own from there on.
+#
+# The `CodeInstance`s a result is built from are those its edges list, which a
+# `CodeInstance` keeps since Julia 1.12. Before, nothing tells what an inference result
+# was built from, and code keeps the edges of every rule (`add_coarse_rule_edges!`).
+const HAS_PRECISE_RULE_EDGES = VERSION >= v"1.12.0-DEV.1531"
+
+struct EnzymeRuleDeps
+    sigs::Vector{Any}
+end
+
+# The rule signatures an Enzyme-owned `CodeInstance` (or an inference result) carries.
+function rule_deps_of(@nospecialize(x))::Union{Nothing, EnzymeRuleDeps}
+    @static if HAS_PRECISE_RULE_EDGES
+        results = x.analysis_results
+        while results isa Core.Compiler.AnalysisResults && isdefined(results, :next)
+            r = results.result
+            r isa EnzymeRuleDeps && return r
+            results = results.next
+        end
+    end
+    return nothing
+end
+
+"""
+    collect_inference_rule_deps!(ctx, interp, mi)
+
+Note in the compilation context `ctx` the rule answers the code inferred for `mi` under
+`interp` depends on: those of its `CodeInstance` and of every Enzyme-owned `CodeInstance`
+it reaches through its edges, whose code may have been inlined into it.
+
+When that cannot be told, `ctx.rule_coarse` is set, and the code built from the
+compilation takes the edges of every rule.
+"""
+function collect_inference_rule_deps!(ctx::EnzymeContext, @nospecialize(interp), mi::Core.MethodInstance)
+    @static if HAS_PRECISE_RULE_EDGES
+        root = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+        if !(root isa Core.CodeInstance)
+            ctx.rule_coarse = true
+            return nothing
+        end
+        world = interp.world
+        view = Core.Compiler.method_table(interp)
+        seen = ctx.rule_cis
+        stack = Core.CodeInstance[root]
+        while !isempty(stack)
+            ci = pop!(stack)
+            ci in seen && continue
+            push!(seen, ci)
+            deps = rule_deps_of(ci)
+            if deps !== nothing
+                for sig in deps.sigs
+                    answer = rule_sig_answer(sig, world, view)
+                    isempty(answer.lookups) || push!(ctx.rule_deps, answer)
+                end
+            end
+            isdefined(ci, :edges) || continue
+            for edge in ci.edges
+                if edge isa Core.MethodInstance
+                    edge = Core.Compiler.get(Core.Compiler.code_cache(interp), edge, nothing)
+                end
+                if edge isa Core.CodeInstance && edge.owner isa EnzymeCacheToken && !(edge in seen)
+                    push!(stack, edge)
+                end
+            end
+        end
+    else
+        ctx.rule_coarse = true
+    end
+    return nothing
+end
+
 ## the edges of code built from rule answers
 
 """
     RuleDeps
 
-The rule answers a compilation used (`answers`, [`RuleAnswer`](@ref)s).
+The rule answers a compilation used (`answers`, [`RuleAnswer`](@ref)s), for
+[`add_rule_edges!`](@ref). `coarse` says that they are not all of them: the code then
+depends on every rule.
 """
-struct RuleDeps
-    answers::Base.IdSet{Any}
+mutable struct RuleDeps
+    const answers::Base.IdSet{Any}
+    coarse::Bool
 end
-RuleDeps() = RuleDeps(Base.IdSet{Any}())
+RuleDeps() = RuleDeps(Base.IdSet{Any}(), !HAS_PRECISE_RULE_EDGES)
 
 function Base.union!(deps::RuleDeps, other::RuleDeps)
     union!(deps.answers, other.answers)
+    deps.coarse |= other.coarse
     return deps
 end
 
@@ -458,7 +544,7 @@ function add_rule_group_edge!(edges::Vector{Any}, @nospecialize(group::Type), wo
 end
 
 """
-    add_rule_edges!(edges, deps, world, min_world, max_world)
+    add_rule_edges!(edges, deps, Mode, world, min_world, max_world)
 
 Add the edges that keep code built in `world` from the rule answers `deps` current, and
 narrow `min_world` and `max_world` to the worlds the answers hold in; the caller bounds
@@ -470,10 +556,13 @@ every method of the rule function in that table before Julia 1.12, and none sinc
 then keeps the edges on a signature for the internal method table only, and does not
 verify one on an overlay table when a package image loads (JuliaLang/julia#63959). So a
 rule a back-end defines in its overlay table after the code is built goes unnoticed
-there. `deps` need not have all the answers the code depends on: the caller also takes
-the edges on every rule (`add_compilation_edges!`).
+there. When `deps` does not have all the answers the code depends on, the edges are those
+of every rule (`add_coarse_rule_edges!`).
 """
-function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, Mode::API.CDerivativeMode, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    if deps.coarse
+        add_coarse_rule_edges!(edges, Mode, world, min_world, max_world)
+    end
     seen = Base.IdSet{Any}()
     for answer in deps.answers
         answer = answer::RuleAnswer

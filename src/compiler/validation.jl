@@ -1001,6 +1001,7 @@ function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr{Cvoid}, FT::LLVM.Fun
     merge_julia_value_table!(enzyme_ctx, pmod, cached.value_table)
     # The code built here contains the thunk's, and is only as current as its rule answers.
     union!(enzyme_ctx.rule_deps, cached.rule_deps.answers)
+    enzyme_ctx.rule_coarse |= cached.rule_deps.coarse
     LLVM.link!(mod, pmod)
 
     replaceWith = mod.functions[pname]
