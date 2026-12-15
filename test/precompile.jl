@@ -226,6 +226,69 @@ end
     end
 end
 
+# A hook method may forward to the hook of another type, and the result then depends on the
+# call it forwards to as well. Julia verifies an edge on a method instance as a dispatch
+# only, which a method for the inner type does not change, so the edge has to be the
+# inferred code of the hook call.
+const FORWARDING_TYPES = """
+module EnzymePrecompileForwardingTypes
+struct Inner end
+# The parameter is not a field: only the hook reaches `Inner`.
+struct Wrap{T}
+    x::Float64
+end
+end
+"""
+
+const FORWARDING_AT_BUILD = """
+module EnzymePrecompileForwarding
+using Enzyme, EnzymePrecompileForwardingTypes
+using EnzymePrecompileForwardingTypes: Inner, Wrap
+
+Enzyme.EnzymeRules.inactive_type(::Type{Wrap{T}}) where {T} = Enzyme.EnzymeRules.inactive_type(T)
+wrap_is_const() = Enzyme.Compiler.guaranteed_const(Wrap{Inner})
+
+# Compiled as the package precompiles, so the image carries the code.
+const AT_BUILD = wrap_is_const()
+end
+"""
+
+const FORWARDING_INNER = """
+module EnzymePrecompileForwardingInner
+using Enzyme
+using EnzymePrecompileForwardingTypes: Inner
+Enzyme.EnzymeRules.inactive_type(::Type{Inner}) = true
+end
+"""
+
+@testset "a forwarding hook compiled into a package image" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymePrecompileForwardingTypes.jl"), FORWARDING_TYPES)
+        write(joinpath(load_path, "EnzymePrecompileForwarding.jl"), FORWARDING_AT_BUILD)
+        write(joinpath(load_path, "EnzymePrecompileForwardingInner.jl"), FORWARDING_INNER)
+
+        code = """
+        using Enzyme, EnzymePrecompileForwarding
+        print(EnzymePrecompileForwarding.AT_BUILD, " ", EnzymePrecompileForwarding.wrap_is_const())
+        """
+        for _ in 1:2
+            ok, fields = run_child(load_path, code)
+            @test ok
+            ok && @test fields == ["false", "false"]
+        end
+
+        # With the method for the inner type loaded first, the code in the image no longer
+        # holds.
+        code = """
+        using Enzyme, EnzymePrecompileForwardingInner, EnzymePrecompileForwarding
+        print(EnzymePrecompileForwarding.AT_BUILD, " ", EnzymePrecompileForwarding.wrap_is_const())
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        ok && @test fields == ["false", "true"]
+    end
+end
+
 @testset "Enzyme's own precompilation" begin
     precompile_test_harness() do load_path
         # Enzyme differentiates in its `@compile_workload`, and the caches that fills are

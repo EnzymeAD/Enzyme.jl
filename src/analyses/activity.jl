@@ -607,8 +607,15 @@ function add_hook_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UIn
         if ci !== nothing
             min_world[] = max(min_world[], lo[], ci.min_world)
             max_world[] = min(max_world[], hi[], ci.max_world)
-            return add_edge!(edges, mi)
+            @static if VERSION >= v"1.12-"
+                push!(edges, ci)
+                return edges
+            else
+                return add_edge!(edges, mi)
+            end
         end
+        # The call did not fold: replacing or deleting the matched method has to be seen too.
+        add_edge!(edges, mi)
     end
     hook = (sig::DataType).parameters[1]
     return add_method_set_edge!(edges, Tuple{hook, Type}, world, min_world, max_world)

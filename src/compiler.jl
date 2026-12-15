@@ -8980,13 +8980,52 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     code = Any[Core.Compiler.ReturnNode(result)]
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
-    add_compilation_edges!(edges, Mode)
-    # The thunk is only as current as the activity results its compilation used, and holds
-    # in the worlds they (and the method lookup above) hold in.
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
     bound_worlds!(ci, min_world, max_world)
     return ci
+end
+
+"""
+    bound_by_method_set!(sig, world, min_world, max_world)
+
+Narrow the worlds to those the set of methods matching `sig` in `world` holds in.
+"""
+function bound_by_method_set!(
+        @nospecialize(sig::Type), world::UInt,
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    min_world[] = max(min_world[], lo[])
+    max_world[] = min(max_world[], hi[])
+    return nothing
+end
+
+"""
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+
+Add the edges of code Enzyme compiled in `Mode` in `world`, and narrow the worlds to those
+the rule lookups hold in. The edges invalidate the code when a rule is added later; the
+bounds keep code compiled in an older world out of the worlds a rule was added or deleted
+in since.
+"""
+function add_compilation_edges!(
+        edges::Vector{Any}, Mode::API.CDerivativeMode, world::UInt,
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    i = length(edges) + 1
+    add_compilation_edges!(edges, Mode)
+    while i <= length(edges)
+        # `add_edge!` pushes the signature and the method table, in an order that depends
+        # on the Julia version.
+        a = edges[i]
+        bound_by_method_set!((a isa Type ? a : edges[i + 1])::Type, world, min_world, max_world)
+        i += 2
+    end
+    return edges
 end
 
 """
@@ -9107,7 +9146,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     # runs in the world of the one it is linked into, and hands that one their dependencies
     # (`compile_unhooked`).
     edges = Any[mi]
-    add_compilation_edges!(edges, Mode)
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
     bound_worlds!(ci, min_world, max_world)

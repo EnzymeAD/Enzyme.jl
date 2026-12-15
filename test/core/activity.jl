@@ -319,6 +319,41 @@ opaque_hook_activity() = Enzyme.Compiler.active_reg_nothrow(OpaqueHook)
     @test opaque_hook_activity() == C.ActiveState
 end
 
+# Replacing or deleting that method is no new method of the hook, so the edge on the set
+# of methods does not see it: the code also depends on the method the call matched. Nothing
+# else is defined between the two calls, so only that edge can carry the change.
+struct OpaqueHookReplaced
+    x::Float64
+end
+struct OpaqueHookDeleted
+    x::Float64
+end
+const opaque_hook_replaced_answer = Ref{Any}(false)
+const opaque_hook_deleted_answer = Ref{Any}(true)
+Enzyme.EnzymeRules.inactive_type(::Type{OpaqueHookReplaced}) = opaque_hook_replaced_answer[]::Bool
+Enzyme.EnzymeRules.inactive_type(::Type{OpaqueHookDeleted}) = opaque_hook_deleted_answer[]::Bool
+opaque_hook_replaced_activity() = Enzyme.Compiler.active_reg_nothrow(OpaqueHookReplaced)
+opaque_hook_deleted_activity() = Enzyme.Compiler.active_reg_nothrow(OpaqueHookDeleted)
+opaque_hook_f(x, s) = x * s.x
+opaque_hook_replaced_gradient() = Enzyme.gradient(Reverse, opaque_hook_f, 2.0, OpaqueHookReplaced(3.0))[2]
+opaque_hook_deleted_gradient() = Enzyme.gradient(Reverse, opaque_hook_f, 2.0, OpaqueHookDeleted(3.0))[2]
+opaque_hook_deleted_methods() = methods(Enzyme.EnzymeRules.inactive_type, Tuple{Type{OpaqueHookDeleted}})
+
+@testset "replacing or deleting a hook method inference cannot fold" begin
+    C = Enzyme.Compiler
+    @test opaque_hook_replaced_activity() == C.ActiveState
+    @test opaque_hook_replaced_gradient() == OpaqueHookReplaced(2.0)
+    @eval Enzyme.EnzymeRules.inactive_type(::Type{OpaqueHookReplaced}) = !(opaque_hook_replaced_answer[]::Bool)
+    @test Base.invokelatest(opaque_hook_replaced_activity) == C.AnyState
+    @test Base.invokelatest(opaque_hook_replaced_gradient) === nothing
+
+    @test opaque_hook_deleted_activity() == C.AnyState
+    @test opaque_hook_deleted_gradient() === nothing
+    Base.delete_method(only(opaque_hook_deleted_methods()))
+    @test Base.invokelatest(opaque_hook_deleted_activity) == C.ActiveState
+    @test Base.invokelatest(opaque_hook_deleted_gradient) == OpaqueHookDeleted(2.0)
+end
+
 mutable struct InactiveScopedBox
     val::Int
 end
