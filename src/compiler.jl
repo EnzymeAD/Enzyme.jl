@@ -8217,7 +8217,7 @@ const DumpLLVMCall = Ref(false)
     end
 
     if takes_tapebuffer
-        push!(types, Core.LLVMPtr{UInt8, 0})
+        push!(types, fieldtype(args[N], :ptr))
         push!(ccexprs, :(args[$N].ptr))
     end
 
@@ -8442,6 +8442,14 @@ const DumpLLVMCall = Ref(false)
                 # Only this function calls the thunk, so the inliner can drop it afterwards.
                 lfn.linkage = LLVM.Linkage.Internal
                 FT = lfn.function_type
+                # The derivative takes the tape buffer in the address space of global memory
+                # of its target, which need not be the one of the pointer passed.
+                if takes_tapebuffer
+                    buffer_type = last(LLVM.parameters(FT))
+                    if callparams[end].value_type != buffer_type
+                        callparams[end] = addrspacecast!(builder, callparams[end], buffer_type)
+                    end
+                end
             end
 
             r = call!(builder, FT, lfn, callparams)

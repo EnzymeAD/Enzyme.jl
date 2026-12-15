@@ -701,9 +701,14 @@ The memory for the tape (such as the caches of loops) of a derivative compiled w
 [`set_preallocated_tape`](@ref). Pass it as the last argument of the thunk. It must have at
 least the number of bytes that the thunk from [`tape_size_thunk`](@ref) returns for the
 same arguments, and be aligned to 16 bytes.
+
+`ptr` is a `Ptr`, or a `Core.LLVMPtr` in the address space of the memory, such as the
+pointer of a GPU array. The derivative takes the buffer in the address space of global
+memory of its target (address space 1 on SPIR-V, where address space 0 is private memory),
+and the pointer is converted to that address space.
 """
-struct TapeBuffer
-    ptr::Core.LLVMPtr{UInt8, 0}
+struct TapeBuffer{AS}
+    ptr::Core.LLVMPtr{UInt8, AS}
 end
 TapeBuffer(ptr::Ptr) = TapeBuffer(reinterpret(Core.LLVMPtr{UInt8, 0}, ptr))
 
