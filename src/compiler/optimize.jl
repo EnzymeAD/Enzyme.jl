@@ -283,7 +283,7 @@ const aggressiveSimplifyCFGOptions = (
     hoist_common_insts = true,
 )
 
-function addOptimizationPasses!(mpm::LLVM.PassManager)
+function addOptimizationPasses!(mpm::LLVM.PassManager; final::Bool = true)
     add!(mpm, FunctionPassManager()) do fpm
         add!(fpm, ReinsertGCMarkerPass())
     end
@@ -373,7 +373,9 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         add!(fpm, JLInstSimplifyPass())
         add!(fpm, JumpThreadingPass())
         add!(fpm, DSEPass())
-        add!(fpm, SafeAtomicToRegularStorePass())
+        if final
+            add!(fpm, SafeAtomicToRegularStorePass())
+        end
 
         # More dead allocation (store) deletion before loop optimization
         # consider removing this:
@@ -686,7 +688,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
             add!(aam, BasicAA())
         end
         add!(pb, ModulePassManager()) do mpm
-            addOptimizationPasses!(mpm)
+            addOptimizationPasses!(mpm; final = machine)
             if machine
                 # TODO enable validate_return_roots
                 # validate_return_roots!(mod)
