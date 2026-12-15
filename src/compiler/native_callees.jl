@@ -7,7 +7,7 @@
 # Julia compiles it natively for the primal anyway.
 #
 # The same holds for the primal of a function with a custom rule, on Julia 1.12 and
-# 1.13: Enzyme calls the rule, not the primal, unless no rule applies to a constant call
+# later: Enzyme calls the rule, not the primal, unless no rule applies to a constant call
 # (its function, arguments and return are all constant, see `has_rule`), and then it
 # calls the primal as is. So such a callee is called natively too, through a declaration
 # the rule handlers recognize as they recognize an emitted one (see

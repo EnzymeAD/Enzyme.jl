@@ -170,7 +170,7 @@ end
 
 # Primals of functions with custom rules. Enzyme calls the rule when one applies. When none
 # does and the call is constant (its function, arguments and return are all constant),
-# Enzyme calls the primal as is; on Julia 1.12 and 1.13 natively instead of emitted. Any
+# Enzyme calls the primal as is; on Julia 1.12 and later natively instead of emitted. Any
 # other call without a rule throws a `MethodError`.
 
 using Enzyme: EnzymeRules
@@ -308,13 +308,13 @@ nc_ignore_use(x, c) = x * nc_ignore(c)
     @test autodiff(ReverseWithPrimal, nc_mixed_use, Active, Active(1.5), Const(c)) == ((8.0, nothing), 12.0)
 
     # d/dx = 3c natively, 2c emitted
-    native = v"1.12-beta3" <= VERSION < v"1.14-"
+    native = v"1.12-beta3" <= VERSION
     @test autodiff(Forward, nc_within_use, Duplicated(1.0, 1.0), Const(2.0))[1] ≈ (native ? 6.0 : 4.0)
 end
 
 # Emitted, the primal leaves `ignore_derivatives` to the Enzyme pipeline, which lowers it
 # only in the code it differentiates.
-@static if v"1.12-beta3" <= VERSION < v"1.14-"
+@static if v"1.12-beta3" <= VERSION
     @testset "Natively called primals of functions with rules are ordinary Julia code" begin
         # d/dx = c^2
         @test autodiff(Forward, nc_ignore_use, Duplicated(1.0, 1.0), Const(2.0))[1] ≈ 4.0
