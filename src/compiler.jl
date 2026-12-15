@@ -6386,9 +6386,10 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
         compile_unhooked_impl(output, job)
     end
     # The code a compilation in progress builds contains this one's, and is only as current
-    # as the activity results this one used.
+    # as the activity results and the rule answers this one used.
     if isassigned(ENZYME_CONTEXT)
         union!(ENZYME_CONTEXT[].activity_deps, enzyme_ctx.activity_deps)
+        union!(ENZYME_CONTEXT[].rule_deps, enzyme_ctx.rule_deps)
     end
     # A host derivative compiled on behalf of another job is linked into that job's module:
     # the module of the compilation in progress, for `autodiff_deferred` in the function it
@@ -7580,7 +7581,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         nothing
     end
-    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps)
+    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps, rule_deps = RuleDeps(enzyme_ctx.rule_deps))
 end
 
 # Compiler result
@@ -7592,6 +7593,8 @@ struct CompileResult{AT, PT}
     # The hook calls the activity results of the compilation depend on, for
     # `add_activity_edges!`: they also tell the worlds the result holds in.
     activity_deps::Vector{Any}
+    # The rule answers the compilation used, for `add_rule_edges!`.
+    rule_deps::RuleDeps
 end
 
 @inline (thunk::PrimalErrorThunk{PT, FA, RT, TT, Width, ReturnPrimal})(
@@ -8346,14 +8349,15 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any})
+function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any}, rule_deps::RuleDeps)
     if job.config.params.ABI <: InlineABI
         return CompileResult(
             Val((Symbol(mod), Symbol(adjoint_name))),
             Val((Symbol(mod), Symbol(primal_name))),
             TapeType,
             edges,
-            activity_deps
+            activity_deps,
+            rule_deps
         )
     end
 
@@ -8385,14 +8389,14 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         end
     end
 
-    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges, activity_deps)
+    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges, activity_deps, rule_deps)
 end
 
 const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}, RuleDeps}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
@@ -8457,7 +8461,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, flatten_activity_deps(meta.activity_deps))
+    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, flatten_activity_deps(meta.activity_deps), meta.rule_deps)
 end
 
 const cache = Dict{UInt, CompileResult}()
@@ -8468,13 +8472,16 @@ const cache = Dict{UInt, CompileResult}()
 What `autodiff_cache` keeps of a thunk for a later compilation to import (see
 [`import_cached_autodiff!`](@ref)): the name of the function to call (`entry`), the bitcode
 of the module before post-optimization (`bitcode`), which refers to Julia values by name, and
-those values (`value_table`, see [`JuliaValueTable`](@ref)).
+those values (`value_table`, see [`JuliaValueTable`](@ref)). The code that imports the
+thunk is only as current as the rule answers the thunk was compiled from (`rule_deps`).
 """
 struct CachedThunk
     entry::String
     bitcode::String
     value_table::JuliaValueTable
+    rule_deps::RuleDeps
 end
+CachedThunk(entry::String, bitcode::String, value_table::JuliaValueTable) = CachedThunk(entry, bitcode, value_table, RuleDeps())
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
@@ -8488,15 +8495,15 @@ const cache_lock = ReentrantLock()
     return try
         obj = get(cache, key, nothing)
         if obj === nothing
-            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
-            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
+            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps, rule_deps = _thunk(job)
+            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps, rule_deps)
             # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
             LLVM.dispose(mod)
             if obj.adjoint isa Ptr{Nothing}
-                autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
+                autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table, rule_deps)
             end
             if obj.primal isa Ptr{Nothing} && primal_name isa String
-                autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+                autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table, rule_deps)
             end
             cache[key] = obj
         end
@@ -8603,7 +8610,8 @@ end
         RuntimeActivity::Bool,
         StrongZero::Bool,
         edges::Union{Nothing, Vector{Any}},
-        activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
+        activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing,
+        rule_deps::Union{Nothing, RuleDeps} = nothing
     )
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
@@ -8703,6 +8711,7 @@ end
         end
     end
     activity_deps === nothing || union!(activity_deps, compile_result.activity_deps)
+    rule_deps === nothing || union!(rule_deps, compile_result.rule_deps)
     if !run_enzyme
         ErrT = PrimalErrorThunk{typeof(compile_result.adjoint), FA, rt2, TT, width, ReturnPrimal}
         if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
@@ -8837,6 +8846,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     edges = Any[]
     add_edge!(edges, mi)
     activity_deps = Base.IdSet{Any}()
+    rule_deps = RuleDeps()
 
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
@@ -8858,7 +8868,8 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             RuntimeActivity,
             StrongZero,
             edges,
-            activity_deps
+            activity_deps,
+            rule_deps
         )
     finally
         deactivate(ctx)
