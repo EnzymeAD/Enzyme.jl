@@ -313,14 +313,16 @@ function _chol_trisolve!(C::Cholesky, ::Val{:U}, B)
     return C.uplo == 'U' ? _trisolve!(UpperTriangular(C.factors), B) :
         _trisolve!(UpperTriangular(C.factors'), B)
 end
-function _chol_trimul_sub!(dB, C::Cholesky, ::Val{:L}, B, tmp)
-    return C.uplo == 'L' ? _trimul_sub!(dB, LowerTriangular(C.factors), B, tmp) :
-        _trimul_sub!(dB, LowerTriangular(C.factors'), B, tmp)
+function _chol_trimul_sub!(dB, uplo::Char, factors, ::Val{:L}, B, tmp)
+    return uplo == 'L' ? _trimul_sub!(dB, LowerTriangular(factors), B, tmp) :
+        _trimul_sub!(dB, LowerTriangular(factors'), B, tmp)
 end
-function _chol_trimul_sub!(dB, C::Cholesky, ::Val{:U}, B, tmp)
-    return C.uplo == 'U' ? _trimul_sub!(dB, UpperTriangular(C.factors), B, tmp) :
-        _trimul_sub!(dB, UpperTriangular(C.factors'), B, tmp)
+function _chol_trimul_sub!(dB, uplo::Char, factors, ::Val{:U}, B, tmp)
+    return uplo == 'U' ? _trimul_sub!(dB, UpperTriangular(factors), B, tmp) :
+        _trimul_sub!(dB, UpperTriangular(factors'), B, tmp)
 end
+_chol_trimul_sub!(dB, C::Cholesky, v::Union{Val{:L}, Val{:U}}, B, tmp) =
+    _chol_trimul_sub!(dB, C.uplo, C.factors, v, B, tmp)
 
 # y = inv(A) B
 # dY = inv(A) [ dB - dA y ]
@@ -344,29 +346,44 @@ function EnzymeRules.forward(
         end
     else
         N = EnzymeRules.width(config)
+        rta = EnzymeRules.runtime_activity(config)
         retval = B.val
+        uplo = fact.val.uplo
 
         # Scratch for the products with the factors' shadows, shared by all lanes
-        tmp = fact isa Const ? nothing : similar(B.val)
+        fact_inactive = fact isa Const || (
+            rta && (
+                N == 1 ? (fact.dval === fact.val || fact.dval.factors === fact.val.factors) :
+                    all(df -> df === fact.val || df.factors === fact.val.factors, fact.dval)
+            )
+        )
+        tmp = fact_inactive ? nothing : similar(B.val)
 
         _chol_trisolve!(fact.val, Val(:L), B.val)
         ntuple(Val(N)) do b
             Base.@_inline_meta
             dB = N == 1 ? B.dval : B.dval[b]
+            rta && dB === B.val && return nothing
             if !(fact isa Const)
                 dfact = N == 1 ? fact.dval : fact.dval[b]
-                _chol_trimul_sub!(dB, dfact, Val(:L), B.val, tmp)
+                if !(rta && (dfact === fact.val || dfact.factors === fact.val.factors))
+                    _chol_trimul_sub!(dB, uplo, dfact.factors, Val(:L), B.val, tmp)
+                end
             end
             _chol_trisolve!(fact.val, Val(:L), dB)
+            return nothing
         end
 
         _chol_trisolve!(fact.val, Val(:U), B.val)
         dretvals = ntuple(Val(N)) do b
             Base.@_inline_meta
             dB = N == 1 ? B.dval : B.dval[b]
+            rta && dB === B.val && return dB
             if !(fact isa Const)
                 dfact = N == 1 ? fact.dval : fact.dval[b]
-                _chol_trimul_sub!(dB, dfact, Val(:U), B.val, tmp)
+                if !(rta && (dfact === fact.val || dfact.factors === fact.val.factors))
+                    _chol_trimul_sub!(dB, uplo, dfact.factors, Val(:U), B.val, tmp)
+                end
             end
             _chol_trisolve!(fact.val, Val(:U), dB)
             return dB
