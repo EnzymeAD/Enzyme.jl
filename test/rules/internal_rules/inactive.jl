@@ -40,10 +40,10 @@ function composite_exception_active_payload(x::Vector{Float64}, flag1::Bool, fla
 end
 
 @testset "Inactive CompositeException" begin
-    @test EnzymeRules.is_inactive_from_sig(Tuple{Core.Typeof(Base.CompositeException)})
-    @test EnzymeRules.is_inactive_from_sig(Tuple{Core.Typeof(Base.CompositeException), Vector{Any}})
-    @test EnzymeRules.is_inactive_from_sig(Tuple{typeof(Base.push!), Base.CompositeException, TaskFailedException})
-    @test EnzymeRules.is_inactive_from_sig(Tuple{typeof(Base.pushfirst!), Base.CompositeException, CompExVec})
+    @test EnzymeRules.is_inactive_from_sig(Tuple{Core.Typeof(Base.CompositeException)}; world = Base.get_world_counter())
+    @test EnzymeRules.is_inactive_from_sig(Tuple{Core.Typeof(Base.CompositeException), Vector{Any}}; world = Base.get_world_counter())
+    @test EnzymeRules.is_inactive_from_sig(Tuple{typeof(Base.push!), Base.CompositeException, TaskFailedException}; world = Base.get_world_counter())
+    @test EnzymeRules.is_inactive_from_sig(Tuple{typeof(Base.pushfirst!), Base.CompositeException, CompExVec}; world = Base.get_world_counter())
 
     t = Task(() -> nothing)
     v = Any[]

@@ -163,7 +163,7 @@ rdiff(f, x::MockModule.MockType) = autodiff(Reverse, f, Active, Active(x))[1][1]
 
     @testset "unread GC-tracked struct field read by rrule" begin
         @test Enzyme.EnzymeRules.has_readonly_rule(MockModule.mock_function, MockModule.MockType(1.0f0))
-        @test !Enzyme.EnzymeRules.has_attribute_preserving_rule_from_sig(Tuple{typeof(MockModule.mock_function), MockModule.MockType})
+        @test !Enzyme.EnzymeRules.has_attribute_preserving_rule_from_sig(Tuple{typeof(MockModule.mock_function), MockModule.MockType}; world = Base.get_world_counter())
     end
 end
 

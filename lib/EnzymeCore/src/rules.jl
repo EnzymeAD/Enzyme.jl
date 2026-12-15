@@ -437,7 +437,7 @@ end
 
 function has_frule_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance} = nothing
     )::Bool
@@ -447,7 +447,7 @@ end
 
 function has_rrule_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance} = nothing
     )::Bool
@@ -465,7 +465,7 @@ end
 # Also add appropriate backedges to the caller `MethodInstance` if given.
 function isapplicable(
         @nospecialize(f), @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance} = nothing
     )::Bool
@@ -524,7 +524,7 @@ function inactive end
 
 function is_inactive_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )
@@ -541,7 +541,7 @@ function inactive_noinl end
 
 function is_inactive_noinl_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )
@@ -559,7 +559,7 @@ function inactive_kwarg end
 
 function is_inactive_kwarg_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )
@@ -578,7 +578,7 @@ function inactive_arg end
 
 function is_inactive_arg_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )
@@ -595,7 +595,7 @@ function noalias end
 
 function noalias_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )

@@ -14,7 +14,7 @@ function has_attribute_preserving_rule end
 
 function has_attribute_preserving_rule_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )
@@ -34,7 +34,7 @@ function has_readonly_rule end
 
 function has_readonly_rule_from_sig(
         @nospecialize(TT);
-        world::UInt = Base.get_world_counter(),
+        world::UInt,
         method_table::Union{Nothing, Core.Compiler.MethodTableView} = nothing,
         caller::Union{Nothing, Core.MethodInstance, Core.Compiler.MethodLookupResult} = nothing
     )

@@ -43,8 +43,8 @@ function reverse(::RevConfig{false, false, 1}, ::Const{typeof(f_ip)}, ::Type{<:C
 end
 
 @testset "has_rrule" begin
-    @test has_rrule_from_sig(Base.signature_type(f, Tuple{Float64}))
-    @test has_rrule_from_sig(Base.signature_type(f_ip, Tuple{Vector{Float64}}))
+    @test has_rrule_from_sig(Base.signature_type(f, Tuple{Float64}); world = Base.get_world_counter())
+    @test has_rrule_from_sig(Base.signature_type(f_ip, Tuple{Vector{Float64}}); world = Base.get_world_counter())
 end
 
 
@@ -690,8 +690,8 @@ function readonly_rule_const_call(u)
 end
 
 @testset "has_readonly_rule preserves unread GC-tracked struct fields" begin
-    @test EnzymeRules.has_readonly_rule_from_sig(Tuple{typeof(readonly_rule_partial), ReadonlyRuleArg, Vector{Float64}})
-    @test !EnzymeRules.has_attribute_preserving_rule_from_sig(Tuple{typeof(readonly_rule_partial), ReadonlyRuleArg, Vector{Float64}})
+    @test EnzymeRules.has_readonly_rule_from_sig(Tuple{typeof(readonly_rule_partial), ReadonlyRuleArg, Vector{Float64}}; world = Base.get_world_counter())
+    @test !EnzymeRules.has_attribute_preserving_rule_from_sig(Tuple{typeof(readonly_rule_partial), ReadonlyRuleArg, Vector{Float64}}; world = Base.get_world_counter())
     ir = sprint(
         io -> Enzyme.Compiler.enzyme_code_llvm(
             io, readonly_rule_const_prob_loss, Active, Tuple{Duplicated{Vector{Float64}}};
@@ -799,10 +799,12 @@ end
 @static if VERSION >= v"1.12-"
     @testset "Forward-over-Reverse through rrule without frule" begin
         @test EnzymeRules.has_rrule_from_sig(
-            Tuple{typeof(rrule_only_op!), Vector{Float64}, Vector{Float64}, Vector{Float64}, Bool}
+            Tuple{typeof(rrule_only_op!), Vector{Float64}, Vector{Float64}, Vector{Float64}, Bool};
+            world = Base.get_world_counter()
         )
         @test !EnzymeRules.has_frule_from_sig(
-            Tuple{typeof(rrule_only_op!), Vector{Float64}, Vector{Float64}, Vector{Float64}, Bool}
+            Tuple{typeof(rrule_only_op!), Vector{Float64}, Vector{Float64}, Vector{Float64}, Bool};
+            world = Base.get_world_counter()
         )
 
         w0 = [0.6, -0.4]
