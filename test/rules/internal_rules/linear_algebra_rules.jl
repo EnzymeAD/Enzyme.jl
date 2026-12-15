@@ -730,3 +730,48 @@ end
         @test dX2 ≈ dXref2
     end
 end
+
+@testset "Cholesky ldiv! forward runtime activity and shadow uplo" begin
+    for uplo in (:U, :L), m in (0, 2)
+        A0 = Float64[2.2 -0.3 0.1; 0.4 1.8 -0.2; -0.1 0.5 2.5]
+        A = A0' * A0 + 2I
+        C = cholesky(Symmetric(A, uplo))
+        dF = Float64[0.2 -0.1 0.3; 0.4 -0.2 0.1; -0.3 0.2 0.5]
+        B0 = m == 0 ? Float64[1.0, -0.5, 0.25] : Float64[1.0 0.2; -0.5 0.8; 0.25 -0.4]
+        dB0 = m == 0 ? Float64[-0.2, 0.3, 0.1] : Float64[-0.2 0.4; 0.3 -0.1; 0.1 0.5]
+
+        # Mismatched shadow `uplo` metadata must still read the primal's triangle.
+        other_uplo = C.uplo == 'U' ? 'L' : 'U'
+        B_ref, dB_ref = copy(B0), copy(dB0)
+        autodiff(ForwardWithPrimal, Const(ldiv!), Duplicated, Duplicated(C, Cholesky(copy(dF), C.uplo, 0)), Duplicated(B_ref, dB_ref))
+        B_mis, dB_mis = copy(B0), copy(dB0)
+        autodiff(
+            ForwardWithPrimal,
+            Const(ldiv!),
+            Duplicated,
+            Duplicated(C, Cholesky(copy(dF), other_uplo, 0)),
+            Duplicated(B_mis, dB_mis),
+        )
+        @test B_mis ≈ B_ref
+        @test dB_mis ≈ dB_ref
+
+        # Runtime activity: aliased factor shadow behaves like Const(C).
+        B_ca, dB_ca = copy(B0), copy(dB0)
+        autodiff(ForwardWithPrimal, Const(ldiv!), Duplicated, Const(C), Duplicated(B_ca, dB_ca))
+        B_ra, dB_ra = copy(B0), copy(dB0)
+        autodiff(set_runtime_activity(ForwardWithPrimal), Const(ldiv!), Duplicated, Duplicated(C, C), Duplicated(B_ra, dB_ra))
+        @test B_ra ≈ B_ca
+        @test dB_ra ≈ dB_ca
+
+        # Runtime activity: aliased RHS shadow leaves RHS equal to primal solution.
+        B_rb = copy(B0)
+        autodiff(
+            set_runtime_activity(ForwardWithPrimal),
+            Const(ldiv!),
+            Duplicated,
+            Duplicated(C, Cholesky(copy(dF), C.uplo, 0)),
+            Duplicated(B_rb, B_rb),
+        )
+        @test B_rb ≈ B_ca
+    end
+end
