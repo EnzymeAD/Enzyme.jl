@@ -1506,6 +1506,121 @@ function idx_jl_getfield_rev(
     return nothing
 end
 
+# Whether a value of type `T` is never `ActiveState` or `MixedState`.
+function field_definitely_nonactive(@nospecialize(T::Type), world::UInt)::Bool
+    if T isa Union
+        return field_definitely_nonactive(T.a, world) && field_definitely_nonactive(T.b, world)
+    end
+    # The reverse of a `getfield` asks `active_reg_nothrow` of the type of the
+    # value it read, which is concrete. A value of an abstract type may be active.
+    if !Base.isconcretetype(T)
+        return false
+    end
+    rt = active_reg(T, world)
+    return rt == AnyState || rt == DupState
+end
+
+# Whether the reverse of the `getfield` call `orig` may add to the shadow of
+# `obj`: `rt_jl_getfield_rev` and `idx_jl_getfield_rev` only do so if `obj` is
+# active, and the value of its `field` is `ActiveState` or `MixedState`. `field`
+# is the 0-based index of the field if `is_nthfield`, and its name or 1-based
+# index otherwise.
+function getfield_needs_rev(
+        gutils::GradientUtils,
+        orig::LLVM.CallInst,
+        @nospecialize(obj::LLVM.Value),
+        @nospecialize(field::LLVM.Value),
+        is_nthfield::Bool,
+        enzyme_ctx::EnzymeContext,
+    )::Bool
+    if is_constant_value(gutils, orig) || is_constant_value(gutils, obj)
+        return false
+    end
+    found, OT, _ = abs_typeof(obj, enzyme_ctx, true)
+    if !found
+        return true
+    end
+    # The field, if it is constant
+    name = nothing
+    if is_nthfield
+        if field isa LLVM.ConstantInt
+            name = convert(Int, field) + 1
+        end
+    else
+        legal, val = absint(field, enzyme_ctx)
+        if legal
+            name = unbind(val)
+        end
+    end
+    world = enzyme_world()
+    return any(Base.uniontypes(OT)) do T
+        # `getfield` of a `Module` reads a global.
+        if !Base.isconcretetype(T) || T === Module
+            return true
+        end
+        idx = name isa Symbol ? Base.fieldindex(T, name, false) : name
+        if idx isa Int
+            # Reading a field which does not exist throws.
+            return 1 <= idx <= fieldcount(T) && !field_definitely_nonactive(fieldtype(T, idx), world)
+        end
+        return !all(i -> field_definitely_nonactive(fieldtype(T, i), world), 1:fieldcount(T))
+    end
+end
+
+# Whether the reverse rule of the `getfield` call `orig` emits its call to
+# `rt_jl_getfield_rev` or `idx_jl_getfield_rev`.
+function getfield_emits_rev(
+        gutils::GradientUtils,
+        orig::LLVM.CallInst,
+        @nospecialize(obj::LLVM.Value),
+        @nospecialize(field::LLVM.Value),
+        is_nthfield::Bool,
+        enzyme_ctx::EnzymeContext,
+    )::Bool
+    if !getfield_needs_rev(gutils, orig, obj, field, is_nthfield, enzyme_ctx)
+        return false
+    end
+    needsShadowP = Ref{UInt8}(0)
+    needsPrimalP = Ref{UInt8}(0)
+    API.EnzymeGradientUtilsGetReturnDiffeType(
+        gutils,
+        orig,
+        needsPrimalP,
+        needsShadowP,
+        API.DEM_ReverseModePrimal,
+    )
+    return needsShadowP[] != 0
+end
+
+# DifferentialUseAnalysis takes a `getfield` call for an inactive instruction,
+# whose operands the reverse pass does not use. Tell it what the reverse rule
+# reads.
+function getfield_diffuse(
+        orig::LLVM.CallInst,
+        gutils::GradientUtils,
+        @nospecialize(val::LLVM.Value),
+        isshadow::Bool,
+        mode::API.CDerivativeMode,
+        @nospecialize(obj::LLVM.Value),
+        @nospecialize(field::LLVM.Value),
+        is_nthfield::Bool,
+    )
+    if mode != API.DEM_ReverseModeGradient && mode != API.DEM_ReverseModeCombined
+        return (false, true)
+    end
+    # It reads the shadow of the object and the primal of the field,
+    if val == (isshadow ? obj : field) &&
+            getfield_emits_rev(gutils, orig, obj, field, is_nthfield, enzyme_context())
+        return (true, false)
+    end
+    # and nothing else. The reverse pass of split mode does not compute the
+    # shadow of the result from them either: it takes it from the tape.
+    if mode == API.DEM_ReverseModeGradient
+        return (false, false)
+    end
+    return (false, true)
+end
+
 function common_jl_getfield_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool
     enzyme_ctx = enzyme_context()
     if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
@@ -1586,7 +1701,9 @@ function common_jl_getfield_augfwd(offset, B, orig, gutils, normalR, shadowR, ta
     end
 
     unsafe_store!(shadowR, shadowres.ref)
-    unsafe_store!(tapeR, cal.ref)
+    if getfield_needs_rev(gutils, orig, ops[2], ops[3], false, enzyme_ctx)
+        unsafe_store!(tapeR, cal.ref)
+    end
     return false
 end
 
@@ -1595,40 +1712,24 @@ function common_jl_getfield_rev(offset, B, orig, gutils, tape)
     if is_constant_value(gutils, orig)
         return
     end
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        API.DEM_ReverseModePrimal,
-    )
-    if needsShadowP[] == 0
+    ops = @view orig.operands[offset:end]
+    if !getfield_emits_rev(gutils, orig, ops[2], ops[3], false, enzyme_ctx)
         return
     end
 
-    ops = @view orig.operands[offset:end]
     width = get_width(gutils)
 
     mod = orig.parent.parent.parent
 
-    if !is_constant_value(gutils, ops[2])
-        inp = invert_pointer(gutils, ops[2], B)
-        inp = lookup_value(gutils, inp, B)
-        if width == 1
-            inps = [inp]
-        else
-            inps = LLVM.Value[]
-            for w in 1:width
-                push!(inps, extract_value!(B, inp, w - 1))
-            end
-        end
-    else
-        inp = new_from_original(gutils, ops[2])
-        inp = lookup_value(gutils, inp, B)
+    inp = invert_pointer(gutils, ops[2], B)
+    inp = lookup_value(gutils, inp, B)
+    if width == 1
         inps = [inp]
+    else
+        inps = LLVM.Value[]
+        for w in 1:width
+            push!(inps, extract_value!(B, inp, w - 1))
+        end
     end
 
     vals = LLVM.Value[]
@@ -1641,7 +1742,7 @@ function common_jl_getfield_rev(offset, B, orig, gutils, tape)
     sym = emit_apply_type!(B, Base.Val, LLVM.Value[sym], enzyme_ctx)
     push!(vals, sym)
 
-    push!(vals, unsafe_to_llvm(B, Val(is_constant_value(gutils, ops[2]))))
+    push!(vals, unsafe_to_llvm(B, Val(false)))
 
     for v in inps[2:end]
         push!(vals, v)
@@ -1653,6 +1754,22 @@ function common_jl_getfield_rev(offset, B, orig, gutils, tape)
 
     debug_from_orig!(gutils, cal, orig)
     return nothing
+end
+
+function common_jl_getfield_diffuse(
+        offset,
+        orig::LLVM.CallInst,
+        gutils::GradientUtils,
+        @nospecialize(val::LLVM.Value),
+        isshadow::Bool,
+        mode::API.CDerivativeMode,
+    )
+    ops = @view orig.arguments[offset:end]
+    # `getfield` throws without an object and a field.
+    if length(ops) < 3
+        return (false, true)
+    end
+    return getfield_diffuse(orig, gutils, val, isshadow, mode, ops[2], ops[3], false)
 end
 
 @register_fwd function jl_nthfield_fwd(B, orig, gutils, normalR, shadowR)
@@ -1784,7 +1901,9 @@ end
     end
 
     unsafe_store!(shadowR, shadowres.ref)
-    unsafe_store!(tapeR, cal.ref)
+    if getfield_needs_rev(gutils, orig, orig.operands[1], orig.operands[2], true, enzyme_ctx)
+        unsafe_store!(tapeR, cal.ref)
+    end
     return false
 end
 @register_rev function jl_nthfield_rev(B, orig, gutils, tape)
@@ -1792,20 +1911,7 @@ end
     if is_constant_value(gutils, orig)
         return
     end
-
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        API.DEM_ReverseModePrimal,
-    )
-    needsPrimal = needsPrimalP[] != 0
-    needsShadow = needsShadowP[] != 0
-
-    if !needsShadow
+    if !getfield_emits_rev(gutils, orig, orig.operands[1], orig.operands[2], true, enzyme_ctx)
         return
     end
 
@@ -1813,21 +1919,15 @@ end
 
     mod = orig.parent.parent.parent
 
-    if !is_constant_value(gutils, orig.operands[1])
-        inp = invert_pointer(gutils, orig.operands[1], B)
-        inp = lookup_value(gutils, inp, B)
-        if width == 1
-            inps = [inp]
-        else
-            inps = LLVM.Value[]
-            for w in 1:width
-                push!(inps, extract_value!(B, inp, w - 1))
-            end
-        end
-    else
-        inp = new_from_original(gutils, orig.operands[1])
-        inp = lookup_value(gutils, inp, B)
+    inp = invert_pointer(gutils, orig.operands[1], B)
+    inp = lookup_value(gutils, inp, B)
+    if width == 1
         inps = [inp]
+    else
+        inps = LLVM.Value[]
+        for w in 1:width
+            push!(inps, extract_value!(B, inp, w - 1))
+        end
     end
 
     vals = LLVM.Value[]
@@ -1841,7 +1941,7 @@ end
     sym = emit_apply_type!(B, Base.Val, LLVM.Value[sym], enzyme_ctx)
     push!(vals, sym)
 
-    push!(vals, unsafe_to_llvm(B, Val(is_constant_value(gutils, orig.operands[1]))))
+    push!(vals, unsafe_to_llvm(B, Val(false)))
 
     for v in inps[2:end]
         push!(vals, v)
@@ -1855,6 +1955,10 @@ end
     return nothing
 end
 
+@register_diffuse function jl_nthfield_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    return getfield_diffuse(orig, gutils, val, isshadow, mode, orig.operands[1], orig.operands[2], true)
+end
+
 @register_fwd function jl_getfield_fwd(B, orig, gutils, normalR, shadowR)
     common_jl_getfield_fwd(1, B, orig, gutils, normalR, shadowR)
 end
@@ -1863,6 +1967,9 @@ end
 end
 @register_rev function jl_getfield_rev(B, orig, gutils, tape)
     common_jl_getfield_rev(1, B, orig, gutils, tape)
+end
+@register_diffuse function jl_getfield_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
+    return common_jl_getfield_diffuse(1, orig, gutils, val, isshadow, mode)
 end
 
 function common_setfield_fwd(offset, B, orig, gutils, normalR, shadowR)
