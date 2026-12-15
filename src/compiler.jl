@@ -821,34 +821,21 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
     return rewrite_abi_converter_calls!(mod)
 end
 
-"""
-    TypeIdKey(T)
-
-Wraps a signature type so that a `Dict` key compares it by identity.
-
-`hash(::Type)` is `jl_type_hash`, which falls back to a hash shared by many types when a
-signature contains a `Union` (for instance every `Tuple{typeof(isnothing), Union{Nothing, ...}}`).
-Keyed on the type itself, the rule caches below then degrade into linear scans that call
-`jl_types_equal` on each colliding entry, which takes most of a millisecond per lookup once
-inference of a large program has filled them. Identity is enough for a cache: an equal type
-that is not identical only misses, and the cached value is recomputed.
-"""
-struct TypeIdKey
-    T::Type
-end
-Base.hash(k::TypeIdKey, h::UInt) = hash(objectid(k.T), h)
-Base.isequal(a::TypeIdKey, b::TypeIdKey) = a.T === b.T
-Base.:(==)(a::TypeIdKey, b::TypeIdKey) = a.T === b.T
-
-const FRULE_CACHE = Dict{Tuple{TypeIdKey, UInt, Any}, Bool}()
-const RRULE_CACHE = Dict{Tuple{TypeIdKey, UInt, Any}, Bool}()
-const INACTIVE_CACHE = Dict{Tuple{TypeIdKey, UInt, Any}, Bool}()
-const ATTRIBUTE_PRESERVING_RULE_CACHE = Dict{Tuple{TypeIdKey, UInt}, Bool}()
-const READONLY_RULE_CACHE = Dict{Tuple{TypeIdKey, UInt}, Bool}()
-const NOALIAS_CACHE = Dict{Tuple{TypeIdKey, UInt, Any}, Bool}()
+# The rule caches compare signature types by identity. `hash(::Type)` is `jl_type_hash`, which
+# falls back to a hash shared by many types when a signature contains a `Union` (for instance
+# every `Tuple{typeof(isnothing), Union{Nothing, ...}}`), so a `Dict` keyed on the signature
+# degrades into linear scans calling `jl_types_equal` on each colliding entry. Identity is
+# enough for a cache: an equal type that is not identical only misses, and the value is
+# recomputed.
+const FRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const RRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const INACTIVE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const ATTRIBUTE_PRESERVING_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
+const READONLY_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
+const NOALIAS_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
 
 function cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)
-    key = (TypeIdKey(specTypes), world)
+    key = (specTypes, world)
     val = get(ATTRIBUTE_PRESERVING_RULE_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
@@ -864,7 +851,7 @@ function cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)
 end
 
 function cached_has_readonly_rule(specTypes::Type, world::UInt)
-    key = (TypeIdKey(specTypes), world)
+    key = (specTypes, world)
     val = get(READONLY_RULE_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
@@ -880,7 +867,7 @@ function cached_has_readonly_rule(specTypes::Type, world::UInt)
 end
 
 function cached_has_frule(specTypes::Type, world::UInt, method_table)
-    key = (TypeIdKey(specTypes), world, method_table)
+    key = (specTypes, world, method_table)
     val = get(FRULE_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
@@ -896,7 +883,7 @@ function cached_has_frule(specTypes::Type, world::UInt, method_table)
 end
 
 function cached_has_rrule(specTypes::Type, world::UInt, method_table)
-    key = (TypeIdKey(specTypes), world, method_table)
+    key = (specTypes, world, method_table)
     val = get(RRULE_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
@@ -912,7 +899,7 @@ function cached_has_rrule(specTypes::Type, world::UInt, method_table)
 end
 
 function cached_is_inactive(specTypes::Type, world::UInt, method_table)
-    key = (TypeIdKey(specTypes), world, method_table)
+    key = (specTypes, world, method_table)
     val = get(INACTIVE_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
@@ -928,7 +915,7 @@ function cached_is_inactive(specTypes::Type, world::UInt, method_table)
 end
 
 function cached_noalias(specTypes::Type, world::UInt, method_table)
-    key = (TypeIdKey(specTypes), world, method_table)
+    key = (specTypes, world, method_table)
     val = get(NOALIAS_CACHE, key, nothing)
     if val !== nothing
         return val::Bool
