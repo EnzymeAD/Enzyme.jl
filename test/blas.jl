@@ -55,6 +55,58 @@ using Test
             end
         end
     end
+
+    @testset "trmm! forward" begin
+        @testset for T in (Float64, ComplexF64),
+                side in ('L', 'R'), uplo in ('U', 'L'), transa in ('N', 'T', 'C'), diag in ('N', 'U'),
+                Tα in (Const, Duplicated),
+                TA in (Const, Duplicated, BatchDuplicated),
+                TB in (Duplicated, BatchDuplicated)
+
+            are_activities_compatible(TB, Tα, TA, TB) || continue
+            m, k = 4, 3
+            A = randn(T, side == 'L' ? m : k, side == 'L' ? m : k)
+            B = randn(T, m, k)
+            test_forward(
+                BLAS.trmm!, TB, side, uplo, transa, diag, (T(0.7), Tα), (A, TA), (B, TB);
+                atol = 0, rtol = sqrt(eps(real(T)))
+            )
+        end
+    end
+
+    @testset "trmv! forward" begin
+        @testset for T in (Float64, ComplexF64),
+                uplo in ('U', 'L'), trans in ('N', 'T', 'C'), diag in ('N', 'U'),
+                TA in (Const, Duplicated, BatchDuplicated),
+                Tx in (Duplicated, BatchDuplicated)
+
+            are_activities_compatible(Tx, TA, Tx) || continue
+            A = randn(T, 4, 4)
+            x = randn(T, 4)
+            test_forward(
+                BLAS.trmv!, Tx, uplo, trans, diag, (A, TA), (x, Tx);
+                atol = 0, rtol = sqrt(eps(real(T)))
+            )
+        end
+    end
+
+    @testset "trtrs! forward" begin
+        @testset for T in (Float64, ComplexF64),
+                uplo in ('U', 'L'), trans in ('N', 'T', 'C'), diag in ('N', 'U'),
+                nrhs in (nothing, 3),
+                TA in (Const, Duplicated, BatchDuplicated),
+                TB in (Duplicated, BatchDuplicated)
+
+            are_activities_compatible(TB, TA, TB) || continue
+            # Well-conditioned also for diag == 'N'
+            A = randn(T, 4, 4) + 4I
+            B = nrhs === nothing ? randn(T, 4) : randn(T, 4, nrhs)
+            test_forward(
+                LAPACK.trtrs!, TB, uplo, trans, diag, (A, TA), (B, TB);
+                atol = 0, rtol = sqrt(eps(real(T)))
+            )
+        end
+    end
 end
 
 @testset "Native triangular BLAS derivatives (no fallback)" begin
@@ -188,4 +240,34 @@ end
         @test no_blas_fallback(() -> Enzyme.gradient(Forward, Const(f_mulv), U, Const(v))[1]) ≈
             Enzyme.gradient(Reverse, Const(f_mulv), U, Const(v))[1]
     end
+end
+
+# With runtime activity, an array whose shadow is itself is constant, but a scalar whose tangent
+# equals its value is not.
+@testset "trmm! forward with runtime activity" begin
+    A = [2.0 1.0; 0.0 3.0]
+    B = [1.0 2.0; 3.0 4.0]
+    function tangent(α, A, dB)
+        f!(α, A, B) = (BLAS.trmm!('L', 'U', 'N', 'N', α, A, B); nothing)
+        autodiff(set_runtime_activity(Forward), f!, α, A, Duplicated(copy(B), dB))
+        return dB
+    end
+
+    # Segfaults on Julia 1.11
+    skip = v"1.11" <= VERSION < v"1.12"
+    @test tangent(Duplicated(1.0, 1.0), Const(A), zeros(2, 2)) ≈ UpperTriangular(A) * B skip = skip
+    if skip
+        @test_skip tangent(Const(1.0), Duplicated(A, A), ones(2, 2)) ≈ UpperTriangular(A) * ones(2, 2)
+    else
+        # Runtime activity is not implemented in the native forward-mode BLAS rules
+        @test tangent(Const(1.0), Duplicated(A, A), ones(2, 2)) ≈ UpperTriangular(A) * ones(2, 2) broken = VERSION >= v"1.12"
+    end
+end
+
+# https://github.com/EnzymeAD/Enzyme.jl/issues/1991
+@testset "Triangular solve in forward mode" begin
+    x, L, µ = [0.6, 0.98], [1.0 0.5; 0.5 1.0], [-0.79, 0.47]
+    f(x, L, µ) = LowerTriangular(L) \ (x .- µ)
+    J = @test_nowarn Enzyme.gradient(Forward, f, x, Const(L), Const(µ))[1]
+    @test J ≈ inv(LowerTriangular(L))
 end
