@@ -52,7 +52,23 @@ function shift!(tt::TypeTree, dl, offset, maxSize, addOffset)
 end
 
 function merge!(dst::TypeTree, src::TypeTree; consume = true)
-    API.EnzymeMergeTypeTree(dst, src)
+    _, legal = API.EnzymeCheckedMergeTypeTree(dst, src)
+    if !legal
+        dst_str = string(dst)
+        src_str = string(src)
+        if consume
+            LLVM.dispose(src)
+        end
+        throw(
+            Compiler.EnzymeInternalError{Nothing, Nothing}(
+                "Illegal TypeTree merge: dst=$dst_str src=$src_str",
+                nothing,
+                nothing,
+                nothing,
+                nothing,
+            )
+        )
+    end
     if consume
         LLVM.dispose(src)
     end

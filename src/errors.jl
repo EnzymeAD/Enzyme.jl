@@ -842,10 +842,14 @@ function Base.showerror(io::IO, ece::EnzymeInternalError)
             print(io, ece.ir)
         end
         print(io, '\n', ece.msg, '\n')
+    elseif ece.ir === nothing && !isempty(ece.msg)
+        print(io, '\n', ece.msg, '\n')
     else
         for msg in split(ece.msg, '\n')
-            if occursin("Illegal replace ficticious phi for", msg)
-                print('\n', msg, '\n')
+            if occursin("Illegal replace ficticious phi for", msg) ||
+                    occursin("Illegal TypeTree", msg) ||
+                    occursin("Illegal ConcreteType", msg)
+                print(io, '\n', msg, '\n')
             end
         end
     end
