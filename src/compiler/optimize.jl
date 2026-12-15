@@ -617,6 +617,23 @@ function fixup_callconv!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
             end
         end
     end
+    # Since LLVM 22, `enzyme-fixup-julia` turns the lifetime markers of the sret and
+    # return-roots allocas it replaces into calls of the placeholders
+    # `llvm.enzyme.lifetime_start/end`, because the replacement is not an alloca
+    # (EnzymeAD/Enzyme#3904). Enzyme lowers these only while it preprocesses a function for
+    # differentiation, which is over by now, and no symbol of that name exists to link
+    # against. A marker on the replacement would be invalid, so drop them.
+    for name in ("llvm.enzyme.lifetime_start", "llvm.enzyme.lifetime_end")
+        haskey(mod.functions, name) || continue
+        fn = mod.functions[name]
+        for u in collect(fn.uses)
+            ci = u.user
+            if ci isa LLVM.CallInst && LLVM.called_operand(ci) == fn
+                erase!(ci)
+            end
+        end
+        isempty(fn.uses) && eraseInst(mod, fn)
+    end
     # Since LLVM 22, lifetime intrinsics must refer directly to an alloca (or
     # poison). Argument promotion above may leave them on other pointers.
     if LLVM.version() >= v"22"
