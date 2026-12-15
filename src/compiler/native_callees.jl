@@ -592,10 +592,15 @@ end
         for bb in stub.blocks, inst in bb.instructions
             isempty(inst.uses) || LLVM.replace_uses!(inst, LLVM.UndefValue(inst.value_type))
         end
-        for bb in collect(stub.blocks)
+        # Erase every instruction before deleting any block: a branch in a later block is
+        # a use of an earlier block, which LLVM requires to be gone when the block is.
+        blocks = collect(stub.blocks)
+        for bb in blocks
             for inst in reverse(collect(bb.instructions))
                 LLVM.API.LLVMInstructionEraseFromParent(inst)
             end
+        end
+        for bb in blocks
             LLVM.API.LLVMDeleteBasicBlock(bb)
         end
 
