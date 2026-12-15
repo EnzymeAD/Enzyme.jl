@@ -775,3 +775,73 @@ end
         @test B_rb ≈ B_ca
     end
 end
+
+@testset "Complex triangular ldiv! reverse with overwritten inputs and runtime activity" begin
+    function fwd_grad(f, M0, B0)
+        gM = zeros(ComplexF64, size(M0))
+        gB = zeros(ComplexF64, size(B0))
+        for (X0, gX, isM) in ((M0, gM, true), (B0, gB, false))
+            for i in eachindex(X0)
+                dX = zeros(ComplexF64, size(X0))
+                dX[i] = 1.0
+                r = if isM
+                    autodiff(Forward, Const(f), Duplicated(copy(M0), dX), Const(copy(B0)))[1]
+                else
+                    autodiff(Forward, Const(f), Const(copy(M0)), Duplicated(copy(B0), dX))[1]
+                end
+                dX[i] = im
+                imv = if isM
+                    autodiff(Forward, Const(f), Duplicated(copy(M0), dX), Const(copy(B0)))[1]
+                else
+                    autodiff(Forward, Const(f), Const(copy(M0)), Duplicated(copy(B0), dX))[1]
+                end
+                gX[i] = r + im * imv
+            end
+        end
+        return gM, gB
+    end
+
+    for T in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular),
+            sizeB in ((3,), (3, 2))
+        M0 = ComplexF64[
+            2.1 + 0.3im -0.4 + 0.2im 0.1 - 0.5im
+            0.3 + 0.1im 1.9 - 0.2im -0.2 + 0.4im
+            -0.1 + 0.6im 0.5 - 0.1im 2.4 + 0.2im
+        ]
+        B0 = sizeB == (3,) ? ComplexF64[1.0 - 0.2im, -0.5 + 0.7im, 0.3 + 0.4im] :
+            ComplexF64[1.0 - 0.2im 0.2 + 0.9im; -0.5 + 0.7im -0.8 + 0.1im; 0.3 + 0.4im 0.6 - 0.3im]
+        W = conj.(B0) .* 0.5 .+ ComplexF64(0.1, -0.2)
+        function f_ow(M, B)
+            Y = fill(ComplexF64(7.0, -3.0), size(B))
+            ldiv!(Y, T(M), B)
+            s = sum(real, W .* Y)
+            # Overwrite both Y and M after ldiv! so both must be cached properly.
+            Y .= ComplexF64(-9.0, 4.0)
+            M .= ComplexF64(5.0, -2.0)
+            return s
+        end
+        gM_ref, gB_ref = fwd_grad(f_ow, M0, B0)
+        dM = zeros(ComplexF64, size(M0))
+        dB = zeros(ComplexF64, size(B0))
+        autodiff(Reverse, Const(f_ow), Active, Duplicated(copy(M0), dM), Duplicated(copy(B0), dB))
+        @test dM ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
+        @test dB ≈ gB_ref atol = 1.0e-10 rtol = 1.0e-10
+
+        # Runtime activity: aliasing shadow with primal must leave the aliased input untouched.
+        M_rt = copy(M0)
+        B_rt = copy(B0)
+        Y_rt = similar(B0)
+        dY_rt = conj.(W)
+        dM_rt = zeros(ComplexF64, size(M0))
+        autodiff(
+            set_runtime_activity(Reverse),
+            Const(ldiv!),
+            Const,
+            Duplicated(Y_rt, dY_rt),
+            Duplicated(T(M_rt), T(dM_rt)),
+            Duplicated(B_rt, B_rt),
+        )
+        @test B_rt == B0
+        @test dM_rt ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
+    end
+end

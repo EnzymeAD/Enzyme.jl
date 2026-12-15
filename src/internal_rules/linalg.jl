@@ -232,21 +232,26 @@ function EnzymeRules.augmented_primal(
         A::Annotation{AT},
         B::Annotation{BT},
     ) where {RT, YT <: Array, AT <: EnzymeTriangulars, BT <: Array}
-    cache_Y = EnzymeRules.overwritten(config)[1] ? copy(Y.val) : Y.val
-    cache_A = EnzymeRules.overwritten(config)[2] ? copy(A.val) : A.val
-    cache_A = compute_lu_cache(cache_A, B.val)
-    cache_B = EnzymeRules.overwritten(config)[3] ? copy(B.val) : nothing
+    # EnzymeRules.overwritten(config)[3] only tracks the top-level wrapper
+    # reference, not mutations to A.val.data (see Enzyme.jl#3955), so copy A.val
+    # whenever Y is active.
+    cache_A = !(Y isa Const) ? copy(A.val) : A.val
     primal = EnzymeRules.needs_primal(config) ? Y.val : nothing
     shadow = EnzymeRules.needs_shadow(config) ? Y.dval : nothing
     func.val(Y.val, A.val, B.val)
+    cache_Y = if !(Y isa Const) && !(A isa Const) && EnzymeRules.overwritten(config)[2]
+        copy(Y.val)
+    else
+        Y.val
+    end
     return EnzymeRules.AugmentedReturn{
         EnzymeRules.primal_type(config, RT),
         EnzymeRules.shadow_type(config, RT),
-        Tuple{typeof(cache_Y), typeof(cache_A), typeof(cache_B)},
+        Tuple{typeof(cache_Y), typeof(cache_A)},
     }(
         primal,
         shadow,
-        (cache_Y, cache_A, cache_B),
+        (cache_Y, cache_A),
     )
 end
 
@@ -260,17 +265,24 @@ function EnzymeRules.reverse(
         B::Annotation{BT},
     ) where {YT <: Array, RT, AT <: EnzymeTriangulars, BT <: Array}
     if !isa(Y, Const)
-        (cache_Yout, cache_A, cache_B) = cache
-        for b in 1:EnzymeRules.width(config)
-            dY = EnzymeRules.width(config) == 1 ? Y.dval : Y.dval[b]
+        (cache_Yout, cache_A) = cache
+        rta = EnzymeRules.runtime_activity(config)
+        N = EnzymeRules.width(config)
+        for b in 1:N
+            dY = N == 1 ? Y.dval : Y.dval[b]
+            rta && dY === Y.val && continue
             z = _trisolve(adjoint(cache_A), dY)
             if !isa(B, Const)
-                dB = EnzymeRules.width(config) == 1 ? B.dval : B.dval[b]
-                dB .+= z
+                dB = N == 1 ? B.dval : B.dval[b]
+                if !(rta && dB === B.val)
+                    dB .+= z
+                end
             end
             if !isa(A, Const)
-                dA = EnzymeRules.width(config) == 1 ? A.dval : A.dval[b]
-                dA.data .-= _zero_unused_elements!(z * adjoint(cache_Yout), A.val)
+                dA = N == 1 ? A.dval : A.dval[b]
+                if !(rta && dA === A.val)
+                    dA.data .-= _zero_unused_elements!(z * adjoint(cache_Yout), cache_A)
+                end
             end
             dY .= zero(eltype(dY))
         end
