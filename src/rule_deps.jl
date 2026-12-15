@@ -1,14 +1,20 @@
-# Which rules apply to a call, and which answers a compilation used.
+# Which rules apply to a call, and what keeps code built from the answer current.
 #
 # Whether a call of signature `specTypes` has a rule of some kind (`forward`,
 # `augmented_primal`, `inactive`, ...) is a method lookup. Code Enzyme compiles bakes the
-# answer in. This follows the model of the activity results (src/analyses/activity.jl):
+# answer in, so it has to be invalidated when a method defined or deleted later changes the
+# answer. This follows the model of the activity results (src/analyses/activity.jl):
 #
 # - An answer is a record ([`RuleAnswer`](@ref)): the value, the lookups it made (misses
 #   included) and the worlds the lookups hold in. The records are kept in a table
 #   (`RuleAnswerCache`), where an entry answers the worlds of its range.
-# - A compilation notes the answers it used in its context (`EnzymeContext.rule_deps`), and
-#   hands them on with its result ([`RuleDeps`](@ref)).
+# - A compilation notes the answers it used in its context (`EnzymeContext.rule_deps`).
+#   The answers its inference used are among them only when inference ran for it; an
+#   inference result taken from the cache makes no query.
+# - The code built from the compilation (the generated `thunk`) takes native edges for the
+#   lookups of those answers and is bounded by the worlds they hold in (`add_rule_edges!`),
+#   in addition to the edges on every rule (`add_compilation_edges!`), which stand for the
+#   answers that are not known.
 
 import EnzymeCore.EnzymeRules: FwdConfig, RevConfig
 
@@ -179,7 +185,8 @@ The [`RuleAnswer`](@ref) to whether a method matches `sig` in `world`, looked up
 method table view `view` (`nothing` for the internal table): from `RuleAnswerCache`, or
 from the lookup when the table has no entry that holds in `world`.
 
-Inside a compilation the answer is noted in the compilation's context.
+Inside a compilation the answer is noted in the compilation's context, and the code built
+from the compilation gets its edges (`add_rule_edges!`).
 """
 function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::RuleAnswer
     tables = rule_tables(view)
@@ -252,7 +259,7 @@ function record_rule_lookup!(@nospecialize(ft::Type), @nospecialize(tt::Type), w
     return nothing
 end
 
-## the answers a compilation used
+## the edges of code built from rule answers
 
 """
     RuleDeps
@@ -267,6 +274,257 @@ RuleDeps() = RuleDeps(Base.IdSet{Any}())
 function Base.union!(deps::RuleDeps, other::RuleDeps)
     union!(deps.answers, other.answers)
     return deps
+end
+
+function same_methods(matches::Vector, methods::Vector{Any})
+    length(matches) == length(methods) || return false
+    for match in matches
+        found = false
+        for m in methods
+            if (match::Core.MethodMatch).method === m
+                found = true
+                break
+            end
+        end
+        found || return false
+    end
+    return true
+end
+
+"""
+    add_rule_lookup_edges!(edges, sig, table, world, min_world, max_world)
+
+Add the edges for code that depends on the methods of `table` (`nothing` for the internal
+method table) that match `sig` in `world`:
+
+- the signature in its method table, so that a method defined later that matches it
+  where none did invalidates the code;
+- each method that matched, as the method instance of the match, so that a method that
+  takes over from it, or its deletion, invalidates the code;
+- since Julia 1.12, both as the record of the lookup, which Julia verifies against the
+  loaded methods when a package image loads (it does not verify an edge on a bare
+  signature).
+
+An edge only catches methods defined after the code is cached. `min_world` and `max_world`
+are narrowed to the worlds the lookup holds in; the caller bounds the code it returns
+with them ([`bound_worlds!`](@ref)).
+"""
+function add_rule_lookup_edges!(edges::Vector{Any}, @nospecialize(sig), table::Union{Nothing, Core.MethodTable}, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    matches = lookup_rule_methods(sig, table, world, min_world, max_world)
+    mt = table === nothing ? ccall(:jl_method_table_for, Any, (Any,), sig) : table
+    @static if VERSION < v"1.12-"
+        push!(edges, mt)
+        push!(edges, sig)
+    else
+        push!(edges, sig)
+        push!(edges, mt)
+    end
+    if !(matches isa Vector)
+        # Not a lookup Julia answers in full: the code holds in `world` only.
+        min_world[] = max(min_world[], world)
+        max_world[] = min(max_world[], world)
+        return edges
+    end
+    @static if VERSION >= v"1.12-"
+        push!(edges, length(matches))
+        push!(edges, sig)
+    end
+    for match in matches
+        match = match::Core.MethodMatch
+        push!(
+            edges, ccall(
+                :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+                (Any, Any, Any), match.method, match.spec_types, match.sparams
+            )
+        )
+    end
+    return edges
+end
+
+# Julia keeps the edges on a signature (`add_rule_lookup_edges!`) in one list per method
+# table and walks the list to add one, and again for every method defined in the table. A
+# compilation looks up some thousand rule signatures, nearly all of which find nothing.
+# With an edge for each of them on each piece of code, adding the edges of a thunk costs
+# more than compiling it after a handful of thunks, and grows with every thunk after.
+#
+# So the edge on a signature is taken once per session, by the code of a generated function
+# (`rule_edge`), and the code built from rule answers takes an edge on that code, which
+# costs nothing to add: Julia invalidates it with the code it depends on. And it is taken
+# on the group of the lookup instead of on the lookup: all the lookups of the rules of one
+# function share it. The group is a property of the functions a compilation calls, whereas
+# the signatures grow with every type they are called with. A rule for a function a piece
+# of code does not call leaves the code alone; a rule for one it calls invalidates it,
+# also when it is for other argument types.
+
+"""
+    rule_group_sig(sig)
+
+The signature the edges of a rule lookup of `sig` are taken on: every method of the rule
+function for the function the lookup is about, whatever its other arguments. `sig` is a
+subtype of it, so a method that changes the lookup changes the group. `nothing` when the
+function cannot be told from `sig`; the edges are then taken on `sig` itself.
+
+    Tuple{typeof(inactive), typeof(f), Float64}
+        -> Tuple{typeof(inactive), typeof(f), Vararg{Any}}
+    Tuple{typeof(forward), FwdConfig, Annotation{typeof(f)}, Type{<:Annotation}, Annotation{Float64}}
+        -> Tuple{typeof(forward), Any, Annotation{typeof(f)}, Vararg{Any}}
+"""
+function rule_group_sig(@nospecialize(sig))
+    (sig isa DataType && sig <: Tuple && !Base.has_free_typevars(sig)) || return nothing
+    params = sig.parameters
+    isempty(params) && return nothing
+    prefix = Any[]
+    i = 1
+    if params[1] === typeof(Core.kwcall) && length(params) >= 3
+        # A rule called with keyword arguments: `kwcall(kwargs, rule, args...)`.
+        push!(prefix, params[1])
+        push!(prefix, Any)
+        i = 3
+    end
+    R = params[i]
+    Base.isvarargtype(R) && return nothing
+    push!(prefix, R)
+    group = if (R === typeof(EnzymeRules.forward) || R === typeof(EnzymeRules.augmented_primal) || R === typeof(EnzymeRules.reverse)) &&
+            length(params) >= i + 2 && !Base.isvarargtype(params[i + 1]) && !Base.isvarargtype(params[i + 2])
+        # `rule(config, func::Annotation{F}, ...)`
+        func = params[i + 2]
+        if func isa DataType && func <: Annotation && !isempty(func.parameters)
+            func = Annotation{func.parameters[1]}
+        end
+        Tuple{prefix..., Any, func, Vararg{Any}}
+    elseif length(params) >= i + 1 && !Base.isvarargtype(params[i + 1])
+        # `rule(func::F, ...)`
+        Tuple{prefix..., params[i + 1], Vararg{Any}}
+    else
+        Tuple{prefix..., Vararg{Any}}
+    end
+    return sig <: group ? group : nothing
+end
+
+function rule_edge end
+
+function rule_edge_generator(world::UInt, source::Union{Method, LineNumberNode}, S, self, _)
+    @nospecialize
+    code = Any[Core.Compiler.ReturnNode(nothing)]
+    ci = create_fresh_codeinfo(rule_edge, source, world, Core.svec(Symbol("#self#"), :S), code)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    ci.edges = add_rule_lookup_edges!(Any[], S, nothing, world, min_world, max_world)
+    bound_worlds!(ci, min_world, max_world)
+    return ci
+end
+
+# The generated wrapper `rule_edge` is defined in src/late_generated.jl; see the note there.
+#
+# Its code holds the edges on the rule signature `S` in the internal method table (see
+# above). It returns nothing: what matters is the `CodeInstance` Julia keeps of each
+# specialization, with the edges, and with the world range the lookup holds in: open when
+# it is made, and closed by the invalidation of one of its edges. A piece of code that
+# takes an edge on the instance that holds in its world is invalidated with it. The
+# instances precompile, and are verified against the loaded methods when the image loads.
+# `RuleEdgeMethod`, the method of `rule_edge`, is defined with it.
+
+"""
+    add_rule_group_edge!(edges, group, world, min_world, max_world)
+
+Add the edge for code that depends on the methods matching the rule signature `group` in
+the internal method table in `world`: an edge on the code of `rule_edge(group)` that
+holds in `world`, which has the edges of the lookup (`add_rule_lookup_edges!`).
+`min_world` and `max_world` are narrowed to the worlds it holds in.
+"""
+function add_rule_group_edge!(edges::Vector{Any}, @nospecialize(group::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    sig = Tuple{typeof(rule_edge), Type{group}}
+    mi = ccall(
+        :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+        (Any, Any, Any), RuleEdgeMethod, sig, Core.svec(group)
+    )
+    ci = constant_code_instance(mi, world)
+    if ci === nothing
+        Core.Compiler.return_type(sig, world)
+        ci = constant_code_instance(mi, world)
+    end
+    if ci === nothing
+        # Inference kept no code for the call: take the edges of the lookup here.
+        return add_rule_lookup_edges!(edges, group, nothing, world, min_world, max_world)
+    end
+    min_world[] = max(min_world[], ci.min_world)
+    max_world[] = min(max_world[], ci.max_world)
+    @static if VERSION >= v"1.12-"
+        push!(edges, ci)
+    else
+        push!(edges, mi)
+    end
+    return edges
+end
+
+"""
+    add_rule_edges!(edges, deps, world, min_world, max_world)
+
+Add the edges that keep code built in `world` from the rule answers `deps` current, and
+narrow `min_world` and `max_world` to the worlds the answers hold in; the caller bounds
+the code it returns with them ([`bound_worlds!`](@ref)).
+
+For each lookup in the internal method table, the edge is the one of its group
+([`add_rule_group_edge!`](@ref)). A lookup in an overlay method table has an edge on
+every method of the rule function in that table before Julia 1.12, and none since: Julia
+then keeps the edges on a signature for the internal method table only, and does not
+verify one on an overlay table when a package image loads (JuliaLang/julia#63959). So a
+rule a back-end defines in its overlay table after the code is built goes unnoticed
+there. `deps` need not have all the answers the code depends on: the caller also takes
+the edges on every rule (`add_compilation_edges!`).
+"""
+function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    seen = Base.IdSet{Any}()
+    for answer in deps.answers
+        answer = answer::RuleAnswer
+        # An answer made in another world (that of a thunk this code contains, say) has to
+        # be the answer in this one.
+        holds = answer.min_world <= world <= answer.max_world
+        for lookup in answer.lookups
+            table = lookup.table
+            if !(table === nothing || table isa Core.MethodTable)
+                # Not a lookup that can be told to hold in another world.
+                min_world[] = max(min_world[], world)
+                max_world[] = min(max_world[], world)
+                continue
+            end
+            if !holds
+                matches = lookup_rule_methods(lookup.sig, table, world, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)))
+                if !(matches isa Vector) || !same_methods(matches, lookup.methods)
+                    min_world[] = max(min_world[], world)
+                    max_world[] = min(max_world[], world)
+                end
+            end
+            if table === nothing
+                group = rule_group_sig(lookup.sig)
+                key = group === nothing ? lookup.sig : group
+                if !(key in seen)
+                    push!(seen, key)
+                    if group === nothing
+                        add_rule_lookup_edges!(edges, lookup.sig, nothing, world, min_world, max_world)
+                    else
+                        add_rule_group_edge!(edges, group, world, min_world, max_world)
+                    end
+                end
+            else
+                usig = Base.unwrap_unionall(lookup.sig)
+                rule = usig isa DataType && !isempty(usig.parameters) ? usig.parameters[1] : Any
+                rule = (rule isa Type && !Base.has_free_typevars(rule)) ? rule : Any
+                key = (rule, table)
+                if !(key in seen)
+                    push!(seen, key)
+                    @static if VERSION < v"1.12-"
+                        add_rule_lookup_edges!(edges, Tuple{rule, Vararg{Any}}, table, world, min_world, max_world)
+                    else
+                        # Julia keeps the edges on a signature for the internal method table
+                        # only: there is no edge to take, only the worlds the lookup holds in.
+                        lookup_rule_methods(Tuple{rule, Vararg{Any}}, table, world, min_world, max_world)
+                    end
+                end
+            end
+        end
+    end
+    return edges
 end
 
 """

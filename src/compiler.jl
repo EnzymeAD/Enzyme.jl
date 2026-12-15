@@ -8879,7 +8879,10 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     code = Any[Core.Compiler.ReturnNode(result)]
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
+    # The edges on every rule stand for the rule answers that are not known: those of
+    # inference results taken from the cache. The answers that are known have their own.
     add_compilation_edges!(edges, Mode, world, min_world, max_world)
+    add_rule_edges!(edges, rule_deps, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
     bound_worlds!(ci, min_world, max_world)
