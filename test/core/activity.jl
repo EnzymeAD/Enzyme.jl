@@ -180,12 +180,15 @@ function code_instances(mi::Core.MethodInstance)
     return cis
 end
 
+# Whether `P`, a parameter of the signature of a specialization, is the type of the type `T`:
+# `Type{T}`, or `Core.TypeEgal{T}` since Julia 1.14.
+is_type_arg(@nospecialize(P), @nospecialize(T)) = P isa Type && T isa P && P <: Type{T}
+
 # The instances of the thunks that differentiate `f`.
 function thunk_instances(f)
     cis = Core.CodeInstance[]
     for m in methods(Enzyme.Compiler.thunk), mi in Base.specializations(m)
-        FA = Base.unwrap_unionall(mi.specTypes).parameters[3]
-        FA == Type{Const{typeof(f)}} || continue
+        is_type_arg(Base.unwrap_unionall(mi.specTypes).parameters[3], Const{typeof(f)}) || continue
         append!(cis, code_instances(mi))
     end
     return cis
@@ -194,9 +197,8 @@ end
 # The instances of the generated `active_reg_nothrow(T)`.
 function activity_instances(T::Type)
     C = Enzyme.Compiler
-    sig = Tuple{typeof(C.active_reg_nothrow), Type{T}}
     for mi in Base.specializations(only(methods(C.active_reg_nothrow)))
-        mi.specTypes == sig && return code_instances(mi)
+        is_type_arg(mi.specTypes.parameters[2], T) && return code_instances(mi)
     end
     return Core.CodeInstance[]
 end
