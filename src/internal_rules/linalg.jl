@@ -217,6 +217,55 @@ function EnzymeRules.reverse(
     return (nothing, nothing)
 end
 
+# The shadow of `x` in batch lane `i`, or `nothing` if `x` is inactive there: it is `Const`, or
+# runtime activity is on and its shadow is the primal itself.
+@inline function _active_shadow(config, x::Annotation, i)
+    x isa Const && return nothing
+    dx = EnzymeRules.width(config) == 1 ? x.dval : x.dval[i]
+    return EnzymeRules.runtime_activity(config) && dx === x.val ? nothing : dx
+end
+
+# y = inv(A) B
+# dy = inv(A) [ dB - dA y ]
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(\)},
+        ::Type{RT},
+        A::Annotation{<:Matrix},
+        B::Annotation{<:VecOrMat},
+    ) where {RT}
+    if !EnzymeRules.needs_shadow(config)
+        return EnzymeRules.needs_primal(config) ? func.val(A.val, B.val) : nothing
+    end
+
+    fact = compute_lu_cache(A.val, B.val)
+    y = (fact \ B.val)::eltype(RT)
+    square = size(A.val, 1) == size(A.val, 2)
+
+    dys = ntuple(Val(EnzymeRules.width(config))) do i
+        Base.@_inline_meta
+        dA = _active_shadow(config, A, i)
+        dB = _active_shadow(config, B, i)
+        dA === nothing && dB === nothing && return zero(y)
+        # For a non-square A, y is a least-squares or minimum-norm solution. It is still linear
+        # in B, but its derivative with respect to A is not the one above.
+        if dA !== nothing && !square
+            throw(ArgumentError("forward mode of `A \\ B` is not implemented for an active non-square `A`"))
+        end
+        # dB - dA y, in the element type of y
+        rhs = similar(y, size(B.val))
+        dB === nothing ? fill!(rhs, 0) : copyto!(rhs, dB)
+        dA === nothing || mul!(rhs, dA, y, -1, 1)
+        return (square ? _trisolve!(fact, rhs) : fact \ rhs)::typeof(y)
+    end
+
+    if EnzymeRules.needs_primal(config)
+        return EnzymeRules.width(config) == 1 ? Duplicated(y, dys[1]) : BatchDuplicated(y, dys)
+    else
+        return EnzymeRules.width(config) == 1 ? dys[1] : dys
+    end
+end
+
 const EnzymeTriangulars = Union{
     UpperTriangular{<:Complex},
     LowerTriangular{<:Complex},

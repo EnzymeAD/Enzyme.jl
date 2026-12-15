@@ -857,3 +857,58 @@ end
         @test dM_rt ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
     end
 end
+
+@testset "Forward dense linear solve" begin
+    A = [2.0 0.5; 0.3 1.5]
+    b = [1.0, 2.0]
+
+    # https://github.com/EnzymeAD/Enzyme.jl/issues/4272
+    f(A, b) = sum(A \ b)
+    dA_rev = zero(A)
+    db_rev = zero(b)
+    autodiff(Reverse, f, Active, Duplicated(copy(A), dA_rev), Duplicated(copy(b), db_rev))
+    @test autodiff(Forward, f, Duplicated(copy(A), ones(2, 2)), Duplicated(copy(b), ones(2)))[1] ≈
+        sum(dA_rev) + sum(db_rev)
+
+    for RT in (Const, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed),
+            TA in (Const, Duplicated, BatchDuplicated),
+            TB in (Const, Duplicated, BatchDuplicated)
+        are_activities_compatible(RT, TA, TB) || continue
+        test_forward(\, RT, (A, TA), (b, TB))
+    end
+
+    # Diagonal, lower triangular, upper triangular and general matrices are each solved differently
+    for T in (Float64, ComplexF64),
+            M in ([2.0 0.0; 0.0 3.0], [2.0 0.0; 0.4 3.0], [2.0 0.5; 0.0 3.0], A),
+            B in (b, [1.0 0.3; 2.0 -0.5])
+        c = T <: Complex ? T(1, 0.3) : one(T)
+        test_forward(\, Duplicated, (c .* M, Duplicated), (c .* B, Duplicated))
+    end
+
+    # The element types of A and B may differ
+    test_forward(\, Duplicated, ((1 + 0.3im) .* A, Duplicated), (b, Duplicated))
+    test_forward(\, Duplicated, (A, Duplicated), ((1 + 0.3im) .* b, Duplicated))
+    test_forward(\, Duplicated, ([2 1; 1 3], Const), (b, Duplicated))
+    test_forward(\, Duplicated, (A, Duplicated), ([1, 2], Const))
+
+    # With runtime activity, a shadow that is the primal marks an inactive argument
+    dA = [0.1 -0.2; 0.3 0.1]
+    db = [0.2, -0.1]
+    rta = set_runtime_activity(Forward)
+    @test autodiff(rta, \, Duplicated(A, A), Duplicated(b, db))[1] ≈ A \ db
+    @test autodiff(rta, \, Duplicated(A, dA), Duplicated(b, b))[1] ≈ -(A \ (dA * (A \ b)))
+    @test autodiff(rta, \, Duplicated(A, A), Duplicated(b, b))[1] == zeros(2)
+    dys = autodiff(rta, \, BatchDuplicated(A, (dA, A)), BatchDuplicated(b, (db, db)))[1]
+    @test dys[1] ≈ A \ (db - dA * (A \ b))
+    @test dys[2] ≈ A \ db
+
+    # A least-squares solve is linear in B. Its derivative with respect to A is not implemented.
+    At = [1.0 2.0; 3.0 4.0; 5.0 7.0]
+    bt = [1.0, 0.0, 2.0]
+    test_forward(\, Duplicated, (At, Const), (bt, Duplicated))
+    test_forward(\, Duplicated, (collect(At'), Const), (b, Duplicated))
+    @test_throws ArgumentError autodiff(Forward, \, Duplicated(copy(At), zero(At)), Duplicated(copy(bt), zero(bt)))
+
+    # `a \ b` for a vector `a` is `pinv(a) * b`, which the rule does not apply to
+    test_forward(\, Duplicated, ([1.0, 2.0], Duplicated), ([3.0, 4.0], Duplicated))
+end
