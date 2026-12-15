@@ -356,3 +356,33 @@ end
         @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", $I 0}"
     end
 end
+
+@testset "TypeTree merge error reporting" begin
+    dst = TypeTree(API.DT_Integer, -1, ctx)
+    Enzyme.merge!(dst, TypeTree(API.DT_Pointer, ctx))
+    Enzyme.only!(dst, -1)
+    src = TypeTree(API.DT_Pointer, -1, ctx)
+    Enzyme.only!(src, -1)
+
+    err = try
+        Enzyme.merge!(dst, src)
+        nothing
+    catch e
+        e
+    end
+    @test err isa Enzyme.Compiler.EnzymeInternalError
+    msg = sprint(showerror, err)
+    @test occursin("Illegal TypeTree merge", msg)
+    @test occursin("{[-1]:Pointer, [-1,-1]:Integer}", msg)
+    @test occursin("{[-1,-1]:Pointer}", msg)
+
+    # Also verify showerror writes summary lines to the given IO when ir is present
+    phi_err = Enzyme.Compiler.EnzymeInternalError{Nothing, Nothing}(
+        "Illegal replace ficticious phi for: %x",
+        "define void @f() {}",
+        nothing,
+        nothing,
+        nothing,
+    )
+    @test occursin("Illegal replace ficticious phi for: %x", sprint(showerror, phi_err))
+end
