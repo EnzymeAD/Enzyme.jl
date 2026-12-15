@@ -284,10 +284,10 @@ end
 # The rule check finds the rule on all Julia versions. Thus Enzyme gets to the rule call
 # and throws the error there.
 @testset "Rule check finds a rule with Const{Type{T}}" begin
-    @test EnzymeRules.has_frule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float64), Float64})
-    @test EnzymeRules.has_rrule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float64), Float64})
-    @test EnzymeRules.has_frule_from_sig(Tuple{Core.Typeof(TypeArgCtor), Float64})
-    @test !EnzymeRules.has_frule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float32), Float64})
+    @test EnzymeRules.has_frule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float64), Float64}; world = Base.get_world_counter())
+    @test EnzymeRules.has_rrule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float64), Float64}; world = Base.get_world_counter())
+    @test EnzymeRules.has_frule_from_sig(Tuple{Core.Typeof(TypeArgCtor), Float64}; world = Base.get_world_counter())
+    @test !EnzymeRules.has_frule_from_sig(Tuple{typeof(scale_by), Core.Typeof(Float32), Float64}; world = Base.get_world_counter())
 end
 
 @static if isdefined(Core, :TypeEgal)
@@ -381,9 +381,9 @@ end
 
 @testset "Rule for Annotation{<:F} does not apply to the call of a type" begin
     @noinline unrelated_ctor_use(x) = UnrelatedCtor(3 * x).x
-    @test EnzymeRules.has_frule_from_sig(Tuple{typeof(unrelated_fn), Float64})
-    @test !EnzymeRules.has_frule_from_sig(Tuple{Core.Typeof(UnrelatedCtor), Float64})
-    @test !EnzymeRules.has_rrule_from_sig(Tuple{Core.Typeof(UnrelatedCtor), Float64})
+    @test EnzymeRules.has_frule_from_sig(Tuple{typeof(unrelated_fn), Float64}; world = Base.get_world_counter())
+    @test !EnzymeRules.has_frule_from_sig(Tuple{Core.Typeof(UnrelatedCtor), Float64}; world = Base.get_world_counter())
+    @test !EnzymeRules.has_rrule_from_sig(Tuple{Core.Typeof(UnrelatedCtor), Float64}; world = Base.get_world_counter())
     @test autodiff(Forward, unrelated_fn, Duplicated(3.0, 1.0))[1] == 23.0
     @test autodiff(Reverse, unrelated_fn, Active, Active(3.0))[1][1] == 23.0
     @test autodiff(Forward, unrelated_ctor_use, Duplicated(3.0, 1.0))[1] == 3.0
