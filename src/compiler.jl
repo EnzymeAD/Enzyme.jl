@@ -6757,7 +6757,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # natively called rules need bodies too.
     materialize_native_invokes!(mode, mod)
 
-    disableFallback = String[]
+    nativeBlas = String[]
 
     ForwardModeDerivatives = (
         "nrm2",
@@ -6793,24 +6793,42 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     )
     ForwardModeTypes = ("s", "d", "c", "z")
     ReverseModeTypes = ("s", "d")
-    # Tablegen BLAS does not support forward mode yet
-    if !(mode == API.DEM_ForwardMode && params.runtimeActivity)
-        for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-            for func in (
-                    mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                        ReverseModeDerivatives
-                )
-                for prefix in ("", "cblas_")
-                    for ending in ("", "_", "64_", "_64_")
-                        push!(disableFallback, prefix * ty * func * ending)
-                    end
+    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
+        for func in (
+                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
+                    ReverseModeDerivatives
+            )
+            for prefix in ("", "cblas_")
+                for ending in ("", "_", "64_", "_64_")
+                    push!(nativeBlas, prefix * ty * func * ending)
                 end
             end
         end
     end
+    # Tablegen BLAS does not support forward mode with runtime activity yet
+    disableFallback = mode == API.DEM_ForwardMode && params.runtimeActivity ? String[] : nativeBlas
     found = String[]
     if bitcode_replacement() &&
             API.EnzymeBitcodeReplacement(mod, disableFallback, found) != 0
+        # Inline replaced wrappers (e.g. `ejlstr$`) for routines without a native rule in
+        # this mode so Enzyme does not dispatch back to the native BLAS rule via `enzyme_math`.
+        nativeBlasSet = Set(nativeBlas)
+        foundSet = Set(found)
+        for f in mod.functions
+            isempty(f.blocks) && continue
+            math = nothing
+            for attr in collect(f.function_attributes)
+                if attr isa LLVM.StringAttribute && attr.kind == "enzyme_math"
+                    math = attr.value
+                    break
+                end
+            end
+            if math !== nothing && math in foundSet && !(math in nativeBlasSet)
+                delete!(f.function_attributes, "enzyme_math")
+                push!(f.function_attributes, EnumAttribute(:alwaysinline))
+                f.linkage = LLVM.Linkage.Internal
+            end
+        end
         run!(InstCombinePass(), mod)
         toremove = String[]
         for f in mod.functions
