@@ -40,7 +40,8 @@ import Enzyme:
     ismutabletype,
     create_fresh_codeinfo,
     add_edge!,
-    add_dispatch_edge!,
+    add_method_set_edge!,
+    lookup_world,
     bound_worlds!
 
 using Enzyme
@@ -6479,13 +6480,23 @@ end
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
+    # The job of an `autodiff_deferred` call is made when the call is first compiled, and
+    # the call's code stays valid in later worlds as long as its edges hold. Those do not
+    # cover the activity results this compilation will use, which are not known when the
+    # job is made. The code compiled here is linked into the compilation in progress, so
+    # compile it in that one's world, and hand it the dependencies (below).
+    if isassigned(ENZYME_CONTEXT) && ENZYME_CONTEXT[].world > job.world
+        job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
+    end
     enzyme_ctx = EnzymeContext(job.world)
     mod, meta = @with ENZYME_CONTEXT => enzyme_ctx begin
         compile_unhooked_impl(output, job)
     end
-    # `meta.edges` are the context's edges: the code built from this compilation is only as
-    # current as the activity results the compilation used.
-    add_activity_query_edges!(meta.edges, enzyme_ctx.activity_queries, job.world)
+    # The code a compilation in progress builds contains this one's, and is only as current
+    # as the activity results this one used.
+    if isassigned(ENZYME_CONTEXT)
+        union!(ENZYME_CONTEXT[].activity_deps, enzyme_ctx.activity_deps)
+    end
     # A host derivative compiled on behalf of another job is linked into that job's module:
     # the module of the compilation in progress, for `autodiff_deferred` in the function it
     # differentiates, which takes up the values this compilation inserted. Without one, nothing
@@ -7676,7 +7687,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         nothing
     end
-    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations)
+    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps)
 end
 
 # Compiler result
@@ -7685,6 +7696,9 @@ struct CompileResult{AT, PT}
     primal::PT
     TapeType::Type
     edges::Vector{Any}
+    # The hook calls the activity results of the compilation depend on, for
+    # `add_activity_edges!`: they also tell the worlds the result holds in.
+    activity_deps::Vector{Any}
 end
 
 @inline (thunk::PrimalErrorThunk{PT, FA, RT, TT, Width, ReturnPrimal})(
@@ -8439,13 +8453,14 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String)
+function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any})
     if job.config.params.ABI <: InlineABI
         return CompileResult(
             Val((Symbol(mod), Symbol(adjoint_name))),
             Val((Symbol(mod), Symbol(primal_name))),
             TapeType,
-            edges
+            edges,
+            activity_deps
         )
     end
 
@@ -8477,14 +8492,14 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         end
     end
 
-    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges)
+    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges, activity_deps)
 end
 
 const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod, meta = compile(:llvm, job)
@@ -8549,7 +8564,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table)
+    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, flatten_activity_deps(meta.activity_deps))
 end
 
 const cache = Dict{UInt, CompileResult}()
@@ -8580,8 +8595,8 @@ const cache_lock = ReentrantLock()
     return try
         obj = get(cache, key, nothing)
         if obj === nothing
-            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table = _thunk(job)
-            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost)
+            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
+            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
             # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
             LLVM.dispose(mod)
             if obj.adjoint isa Ptr{Nothing}
@@ -8636,6 +8651,9 @@ function clear_caches!()
     empty!(NOALIAS_CACHE)
     empty!(Interpreter.SigCache)
     Base.@lock Interpreter.InterpreterLock empty!(Interpreter.LastRuleWorlds)
+
+    # Activity results, with the worlds of this session they hold in.
+    @lock ActivityCacheLock empty!(ActivityCache)
 
     # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through.
     empty!(JIT.hnd_string_map)
@@ -8696,7 +8714,8 @@ end
         ErrIfFuncWritten::Bool,
         RuntimeActivity::Bool,
         StrongZero::Bool,
-        edges::Union{Nothing, Vector{Any}}
+        edges::Union{Nothing, Vector{Any}},
+        activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
@@ -8735,7 +8754,17 @@ end
         A
     end
 
-    if run_enzyme && !(A2 <: Const) && (World isa Nothing ? guaranteed_const(rrt) : guaranteed_const_nongen(rrt, World))
+    rrt_const = if !run_enzyme || A2 <: Const
+        false
+    elseif World isa Nothing
+        guaranteed_const(rrt)
+    else
+        # Not inside a compilation: the caller takes the edges of the answer.
+        rrt_activity = activity_result(rrt, World, 0x00)
+        activity_deps === nothing || union!(activity_deps, rrt_activity.deps)
+        rrt_activity.state == AnyState
+    end
+    if rrt_const
         estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
         return error(estr)
     end
@@ -8785,6 +8814,7 @@ end
             push!(edges, e)
         end
     end
+    activity_deps === nothing || union!(activity_deps, compile_result.activity_deps)
     if !run_enzyme
         ErrT = PrimalErrorThunk{typeof(compile_result.adjoint), FA, rt2, TT, width, ReturnPrimal}
         if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
@@ -8918,6 +8948,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
 
     edges = Any[]
     add_edge!(edges, mi)
+    activity_deps = Base.IdSet{Any}()
 
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
@@ -8938,7 +8969,8 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
-            edges
+            edges,
+            activity_deps
         )
     finally
         deactivate(ctx)
@@ -8949,16 +8981,21 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
     add_compilation_edges!(edges, Mode)
+    # The thunk is only as current as the activity results its compilation used, and holds
+    # in the worlds they (and the method lookup above) hold in.
+    add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
     return ci
 end
 
 """
     add_compilation_edges!(edges, Mode)
 
-Add the edges of code Enzyme compiled in `Mode`: the signatures of the rules and of the
-activity hooks. A method added to any of them changes what the compilation produces, so
-it has to invalidate code built from the compilation.
+Add the edges of code Enzyme compiled in `Mode`: the signatures of the rules. A method
+added to any of them changes what the compilation produces, so it has to invalidate code
+built from the compilation. The activity hooks are not among them: the code depends on
+the hook calls of the activity results its compilation used (`add_activity_edges!`).
 """
 function add_compilation_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
     if Mode == API.DEM_ForwardMode
@@ -8978,7 +9015,6 @@ function add_compilation_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
             Tuple{typeof(EnzymeRules.inactive_arg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.inactive_kwarg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.noalias), Vararg{Any}},
-            ActivityHookSigs...,
         )
         add_edge!(edges, gen_sig)
     end
@@ -9014,6 +9050,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
 
     mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
 
+    activity_deps = Base.IdSet{Any}()
+
     target = EnzymeTarget()
     rt2 = if A isa UnionAll
         rrt = primal_return_type_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world, mi)
@@ -9023,7 +9061,9 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
             rrt = Nothing
         end
 
-        if !(A <: Const) && guaranteed_const_nongen(rrt, world)
+        rrt_activity = activity_result(rrt, world, 0x00)
+        union!(activity_deps, rrt_activity.deps)
+        if !(A <: Const) && rrt_activity.state == AnyState
             estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
             return quote
                 error($estr)
@@ -9062,10 +9102,15 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     code = Any[Core.Compiler.ReturnNode(reinterpret(UInt, id))]
     ci = create_fresh_codeinfo(deferred_id_codegen, source, world, slotnames, code)
 
-    # The job compiles later, in `world`, against the rules and hooks of that world.
+    # The job compiles later, with the compilation it is linked into, against the rules
+    # that hold here. The activity results that compilation uses are not known here: it
+    # runs in the world of the one it is linked into, and hands that one their dependencies
+    # (`compile_unhooked`).
     edges = Any[mi]
     add_compilation_edges!(edges, Mode)
+    add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
 
     return ci
 end

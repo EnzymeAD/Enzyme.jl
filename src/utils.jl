@@ -382,47 +382,43 @@ function add_edge!(edges::Vector{Any}, mi::Core.MethodInstance)
 end
 
 """
-    add_dispatch_edge!(edges, sig, world, min_world, max_world)
+    add_method_set_edge!(edges, sig, world, min_world, max_world)
 
-Add the edge for a call of signature `sig` dispatched in `world`: the method instance the
-call resolves to, so that a method defined later that takes the call over invalidates the
-code, or, when no method matches, the signature itself, so that defining one does.
-
-The method instance is the one of `sig` itself, and not the one Julia would compile for the
-call (which widens `@nospecialize`d arguments): the edge has to be invalidated by a method
-that takes over this call, and not by one that takes over any call of the method.
+Add the edge for code that depends on the set of methods that match `sig` in `world`: a
+method defined later that matches `sig` invalidates the code.
 
 An edge only catches methods defined after the code is cached. When `world` is not the
-newest one, the dispatch may already have changed in a later world, so `min_world` and
-`max_world` are narrowed to the worlds the lookup holds in; the caller bounds the code it
+newest one, the set may already have changed in a later world, so `min_world` and
+`max_world` are narrowed to the worlds the set holds in; the caller bounds the code it
 returns with them (see [`bound_worlds!`](@ref)).
 
-A generator that calls a function packages add methods to, and bakes the result into the
-code it returns, records the call with this so that the code is only as old as the methods
-it was built from.
+Since Julia 1.12 the edge also lists the methods, which is what Julia verifies against the
+loaded methods when a package image loads (it does not verify an edge on a bare signature).
 """
-function add_dispatch_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+function add_method_set_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
     lo = Ref{UInt}(typemin(UInt))
     hi = Ref{UInt}(typemax(UInt))
-    match = lookup_world(sig, world, nothing, lo, hi)
+    matches = Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
     min_world[] = max(min_world[], lo[])
     max_world[] = min(max_world[], hi[])
-    if match === nothing
-        return add_edge!(edges, sig)
+    add_edge!(edges, sig)
+    @static if VERSION >= v"1.12-"
+        if matches isa Vector
+            push!(edges, length(matches))
+            push!(edges, sig)
+            for match in matches
+                push!(edges, (match::Core.MethodMatch).method)
+            end
+        end
     end
-    match = match::Core.MethodMatch
-    mi = ccall(
-        :jl_specializations_get_linfo, Ref{Core.MethodInstance},
-        (Any, Any, Any), match.method, match.spec_types, match.sparams
-    )
-    return add_edge!(edges, mi)
+    return edges
 end
 
 """
     bound_worlds!(ci, min_world, max_world)
 
 Narrow the worlds the generated code `ci` is valid in to `min_world:max_world`, the worlds
-the lookups it was built from hold in (see [`add_dispatch_edge!`](@ref)).
+the lookups it was built from hold in (see [`add_method_set_edge!`](@ref)).
 """
 function bound_worlds!(ci::Core.CodeInfo, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
     ci.min_world = max(ci.min_world, min_world[])

@@ -156,13 +156,13 @@ late_eltype_const() = Enzyme.Compiler.guaranteed_const(LateEltypePtr)
     @eval Base.eltype(::Type{LateEltypePtr}) = Nothing
     @test late_eltype_activity() == Enzyme.Compiler.AnyState
     @test late_eltype_const()
-    # The cached entry's `eltype` dispatch no longer resolves as it did, so it is recomputed.
+    # The cached entry does not cover the newer world, so it is recomputed.
     @test Enzyme.Compiler.active_reg(LateEltypePtr, Base.get_world_counter()) == Enzyme.Compiler.AnyState
 end
 
-# The results are cached as the `CodeInstance`s of `active_reg_flags`, each with the world
-# range it holds in: open when made, and closed when a method is added that changes a
-# dispatch the result depends on. Worlds in the range are answered from the instance.
+# The results are cached in `ActivityCache`, each with the worlds it is known to hold in:
+# up to the newest world there was when it was made. Worlds in the range are answered from
+# the table; a newer world asks again.
 struct CachedAcrossWorlds
     x::Float64
 end
@@ -180,65 +180,143 @@ function code_instances(mi::Core.MethodInstance)
     return cis
 end
 
-function activity_instance(T::Type)
-    C = Enzyme.Compiler
-    sig = Tuple{typeof(C.active_reg_flags), Type{T}, Val{false}, Val{false}, Val{false}}
-    for mi in Base.specializations(only(methods(C.active_reg_flags)))
-        mi.specTypes == sig && return mi
+# The instances of the thunks that differentiate `f`.
+function thunk_instances(f)
+    cis = Core.CodeInstance[]
+    for m in methods(Enzyme.Compiler.thunk), mi in Base.specializations(m)
+        FA = Base.unwrap_unionall(mi.specTypes).parameters[3]
+        FA == Type{Const{typeof(f)}} || continue
+        append!(cis, code_instances(mi))
     end
-    return nothing
+    return cis
+end
+
+# The instances of the generated `active_reg_nothrow(T)`.
+function activity_instances(T::Type)
+    C = Enzyme.Compiler
+    sig = Tuple{typeof(C.active_reg_nothrow), Type{T}}
+    for mi in Base.specializations(only(methods(C.active_reg_nothrow)))
+        mi.specTypes == sig && return code_instances(mi)
+    end
+    return Core.CodeInstance[]
 end
 
 @testset "activity results are cached by world range" begin
     C = Enzyme.Compiler
     w1 = Base.get_world_counter()
-    @test C.active_reg(CachedAcrossWorlds, w1) == C.ActiveState
-    mi = activity_instance(CachedAcrossWorlds)
-    @test mi !== nothing
-    ci1 = only(code_instances(mi))
-    @test ci1.min_world <= w1
-    @test ci1.max_world == typemax(UInt)
+    r1 = C.activity_result(CachedAcrossWorlds, w1, 0x00)
+    @test r1.state == C.ActiveState
+    @test r1.min_world <= w1 <= r1.max_world
+    @test C.ActivityCache[(CachedAcrossWorlds, 0x00)] === r1
+    @test C.activity_result(CachedAcrossWorlds, w1, 0x00) === r1
 
-    # A method that is not a hook moves the world but not the dispatches the result depends
-    # on: the instance stays open and answers the newer world.
+    # A newer world is not covered: it asks again, and its result replaces the entry.
     @eval cache_worlds_filler_2() = nothing
     w2 = Base.get_world_counter()
-    @test w2 > w1
-    @test C.active_reg(CachedAcrossWorlds, w2) == C.ActiveState
-    @test only(code_instances(mi)) === ci1
-    @test ci1.max_world == typemax(UInt)
-    @test C.active_reg(CachedAcrossWorlds, w1) == C.ActiveState
+    @test w2 > r1.max_world
+    r2 = C.activity_result(CachedAcrossWorlds, w2, 0x00)
+    @test r2.state == C.ActiveState
+    @test r2.min_world <= w1 && r2.max_world == w2
+    @test C.ActivityCache[(CachedAcrossWorlds, 0x00)] === r2
+    @test C.activity_result(CachedAcrossWorlds, w1, 0x00) === r2
 
-    # A hook method for the type closes the instance's range, and the newer world gets a
-    # new instance with the new result; the older world keeps its answer.
+    # A hook method for the type bounds the result from below; the older worlds keep
+    # their answer, and do not take the newer one's place in the table.
     @eval Enzyme.EnzymeRules.inactive_type(::Type{CachedAcrossWorlds}) = true
     w3 = Base.get_world_counter()
+    r3 = C.activity_result(CachedAcrossWorlds, w3, 0x00)
+    @test r3.state == C.AnyState
+    @test r3.min_world == w3
+    r4 = C.activity_result(CachedAcrossWorlds, w2, 0x00)
+    @test r4.state == C.ActiveState
+    @test r4.max_world == w2
+    @test C.ActivityCache[(CachedAcrossWorlds, 0x00)] === r3
+
+    # `clear_caches!` empties the table.
+    C.clear_caches!()
+    @test isempty(C.ActivityCache)
     @test C.active_reg(CachedAcrossWorlds, w3) == C.AnyState
-    @test ci1.max_world < w3
-    @test length(code_instances(mi)) == 2
     @test C.active_reg(CachedAcrossWorlds, w2) == C.ActiveState
-    @test ci1.max_world == w2
 end
 
-# A hook method for an unrelated type does not touch the instance: the edges are to the
-# dispatches for the types the analysis visited, not to the hooks as a whole.
+# A hook method for an unrelated type does not touch code built from a result: the edges
+# are to the hook calls for the types the analysis visited, not to the hooks as a whole.
 struct UnrelatedToTheCache
     x::Float64
 end
 struct NotInAnyActivityResult end
+unrelated_activity() = Enzyme.Compiler.active_reg_nothrow(UnrelatedToTheCache)
 
-@testset "activity instances have precise edges" begin
+@testset "activity edges are precise" begin
     C = Enzyme.Compiler
-    @test C.active_reg(UnrelatedToTheCache, Base.get_world_counter()) == C.ActiveState
-    ci = only(code_instances(activity_instance(UnrelatedToTheCache)))
+    @test unrelated_activity() == C.ActiveState
+    ci = only(activity_instances(UnrelatedToTheCache))
     @eval Enzyme.EnzymeRules.inactive_type(::Type{NotInAnyActivityResult}) = true
     @test ci.max_world == typemax(UInt)
-    # `is_mutable_array` does not specialize on its argument; the edge is still to the
-    # dispatch for this type, and not to the method as a whole.
     @eval Enzyme.Compiler.is_mutable_array(::Type{NotInAnyActivityResult}) = true
     @test ci.max_world == typemax(UInt)
-    @test C.active_reg(UnrelatedToTheCache, Base.get_world_counter()) == C.ActiveState
-    @test only(code_instances(activity_instance(UnrelatedToTheCache))) === ci
+    @test unrelated_activity() == C.ActiveState
+    @test only(activity_instances(UnrelatedToTheCache)) === ci
+end
+
+# A hook method may forward to the hook of another type. The answer then also depends on
+# the call it forwards to, which the edge covers through the inferred code of the call.
+struct ForwardingInner end
+struct ForwardingWrapper{A}
+    x::Float64
+end
+Enzyme.Compiler.is_mutable_array(::Type{<:ForwardingWrapper{A}}) where {A} = Enzyme.Compiler.is_mutable_array(A)
+Base.eltype(::Type{<:ForwardingWrapper}) = Nothing
+forwarding_activity() = Enzyme.Compiler.active_reg_nothrow(ForwardingWrapper{ForwardingInner})
+forwarding_f(x, w) = x * w.x
+forwarding_gradient() = Enzyme.gradient(Reverse, forwarding_f, 2.0, ForwardingWrapper{ForwardingInner}(3.0))
+
+primitive type ForwardingEltypeInner 64 end
+primitive type ForwardingEltypePtr{A} 64 end
+Enzyme.Compiler.is_mutable_array(::Type{<:ForwardingEltypePtr}) = true
+Base.eltype(::Type{<:ForwardingEltypePtr{A}}) where {A} = eltype(A)
+forwarding_eltype_activity() = Enzyme.Compiler.active_reg_nothrow(ForwardingEltypePtr{ForwardingEltypeInner})
+
+@testset "hook methods that forward to another type" begin
+    C = Enzyme.Compiler
+    T = ForwardingWrapper{ForwardingInner}
+    @test forwarding_activity() == C.ActiveState
+    @test C.active_reg(T, Base.get_world_counter()) == C.ActiveState
+    @test forwarding_gradient() == (3.0, T(2.0))
+    cis = activity_instances(T)
+
+    @eval Enzyme.Compiler.is_mutable_array(::Type{ForwardingInner}) = true
+    @test all(ci -> ci.max_world < Base.get_world_counter(), cis)
+    @test forwarding_activity() == C.AnyState
+    @test C.active_reg(T, Base.get_world_counter()) == C.AnyState
+    @test forwarding_gradient() == (3.0, nothing)
+
+    # The same for `eltype`: the elements are `Any` until the inner type gets a method.
+    P = ForwardingEltypePtr{ForwardingEltypeInner}
+    @test forwarding_eltype_activity() == C.DupState
+    @test C.active_reg(P, Base.get_world_counter()) == C.DupState
+    @eval Base.eltype(::Type{ForwardingEltypeInner}) = Nothing
+    @test forwarding_eltype_activity() == C.AnyState
+    @test C.active_reg(P, Base.get_world_counter()) == C.AnyState
+end
+
+# A hook method inference cannot fold to a constant: nothing tracks what its answer
+# depends on, so code built from it depends on every method of the hook.
+struct OpaqueHook
+    x::Float64
+end
+struct UnrelatedToOpaqueHook end
+const opaque_hook_answer = Ref{Any}(false)
+Enzyme.EnzymeRules.inactive_type(::Type{OpaqueHook}) = opaque_hook_answer[]::Bool
+opaque_hook_activity() = Enzyme.Compiler.active_reg_nothrow(OpaqueHook)
+
+@testset "hook methods inference cannot fold" begin
+    C = Enzyme.Compiler
+    @test opaque_hook_activity() == C.ActiveState
+    ci = only(activity_instances(OpaqueHook))
+    @eval Enzyme.EnzymeRules.inactive_type(::Type{UnrelatedToOpaqueHook}) = true
+    @test ci.max_world < Base.get_world_counter()
+    @test opaque_hook_activity() == C.ActiveState
 end
 
 mutable struct InactiveScopedBox
@@ -306,16 +384,31 @@ old_world_first_const() = Enzyme.Compiler.guaranteed_const(OldWorldFirst)
 old_world_first_f(x, s) = x * s.x
 old_world_first_gradient() = Enzyme.gradient(Reverse, old_world_first_f, 2.0, OldWorldFirstGradient(3.0))
 
+# The same for a thunk, through `eltype` of what it differentiates.
+mutable struct OldWorldFirstBox
+    x::Float64
+end
+Enzyme.Compiler.is_mutable_array(::Type{OldWorldFirstBox}) = true
+Base.eltype(::Type{OldWorldFirstBox}) = Float64
+old_world_first_box_f(b::OldWorldFirstBox) = b.x * b.x
+function old_world_first_autodiff()
+    b = OldWorldFirstBox(3.0)
+    db = OldWorldFirstBox(0.0)
+    Enzyme.autodiff(Reverse, old_world_first_box_f, Active, Duplicated(b, db))
+    return db.x
+end
+
 @testset "activity first asked for in an older world" begin
     C = Enzyme.Compiler
     w1 = Base.get_world_counter()
     @eval Enzyme.EnzymeRules.inactive_type(::Type{OldWorldFirst}) = true
     @eval Enzyme.EnzymeRules.inactive_type(::Type{OldWorldFirstGradient}) = true
+    @eval Base.eltype(::Type{OldWorldFirstBox}) = Nothing
     w2 = Base.get_world_counter()
 
-    @test C.active_reg(OldWorldFirst, w1) == C.ActiveState
-    ci = only(code_instances(activity_instance(OldWorldFirst)))
-    @test ci.max_world < w2
+    r1 = C.activity_result(OldWorldFirst, w1, 0x00)
+    @test r1.state == C.ActiveState
+    @test r1.max_world < w2
     @test C.active_reg(OldWorldFirst, w2) == C.AnyState
     @test C.active_reg(OldWorldFirst, w1) == C.ActiveState
 
@@ -326,6 +419,13 @@ old_world_first_gradient() = Enzyme.gradient(Reverse, old_world_first_f, 2.0, Ol
 
     @test Base.invoke_in_world(w1, old_world_first_gradient) == (3.0, OldWorldFirstGradient(2.0))
     @test old_world_first_gradient() == (3.0, nothing)
+
+    # The thunk compiled in the older world is not the one of the newer world.
+    @test Base.invoke_in_world(w1, old_world_first_autodiff) == 6.0
+    cis = thunk_instances(old_world_first_box_f)
+    @test !isempty(cis)
+    @test all(ci -> ci.max_world < w2, cis)
+    @test old_world_first_autodiff() == 0.0
 end
 
 # A compiled thunk is only as current as the activity results its compilation used,
@@ -343,16 +443,6 @@ function thunk_eltype_grad()
     return db.x
 end
 
-function thunk_instances(f)
-    cis = Core.CodeInstance[]
-    for m in methods(Enzyme.Compiler.thunk), mi in Base.specializations(m)
-        FA = Base.unwrap_unionall(mi.specTypes).parameters[3]
-        FA == Type{Const{typeof(f)}} || continue
-        append!(cis, code_instances(mi))
-    end
-    return cis
-end
-
 @testset "thunks depend on the activity results of their compilation" begin
     C = Enzyme.Compiler
     @test thunk_eltype_grad() == 6.0
@@ -363,4 +453,27 @@ end
     @eval Base.eltype(::Type{ThunkEltypeBox}) = Nothing
     @test all(ci -> ci.max_world < Base.get_world_counter(), cis)
     @test C.active_reg(ThunkEltypeBox, Base.get_world_counter()) == C.AnyState
+end
+
+# `autodiff_deferred` makes its job when the call is first compiled; the job compiles in
+# the world of the compilation it is linked into, which takes the dependencies of the
+# activity results it used.
+mutable struct DeferredEltypeBox
+    x::Float64
+end
+Enzyme.Compiler.is_mutable_array(::Type{DeferredEltypeBox}) = true
+Base.eltype(::Type{DeferredEltypeBox}) = Float64
+deferred_eltype_f(b::DeferredEltypeBox) = b.x * b.x
+function deferred_eltype_inner(b, db)
+    Enzyme.autodiff_deferred(Reverse, Const(deferred_eltype_f), Active, Duplicated(b, db))
+    return db.x
+end
+deferred_eltype_outer(x) = deferred_eltype_inner(DeferredEltypeBox(x), DeferredEltypeBox(0.0))
+deferred_eltype_grad() = Enzyme.autodiff(Forward, deferred_eltype_outer, Duplicated(3.0, 1.0))[1]
+
+@testset "deferred compilations depend on the activity results they use" begin
+    @test deferred_eltype_grad() == 2.0
+    # The box is constant now, so its shadow is left alone.
+    @eval Base.eltype(::Type{DeferredEltypeBox}) = Nothing
+    @test deferred_eltype_grad() == 0.0
 end

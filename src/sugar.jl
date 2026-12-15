@@ -202,7 +202,7 @@ end
 #
 # How an argument is annotated follows from the activity of its type, which depends on the
 # methods of `world` (the hooks packages add methods to). The generator computes it with
-# `active_reg_with_deps` in `world` and gives the code it returns edges to those methods.
+# `activity_result` in `world` and gives the code it returns the edges of the results.
 # A `@generated` function cannot do either: its generator runs in the world its method was
 # defined in, and it returns an expression that carries no edges.
 function gradient_generator(world::UInt, source::Union{Method, LineNumberNode}, F, ty_0, ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, N, self, rm, f, x, args)
@@ -223,9 +223,7 @@ function gradient_generator(world::UInt, source::Union{Method, LineNumberNode}, 
 
     toemit = Expr[]
     states = Compiler.ActivityState[]
-    edges = Any[]
-    min_world = Ref{UInt}(typemin(UInt))
-    max_world = Ref{UInt}(typemax(UInt))
+    deps = Base.IdSet{Any}()
 
     for (argidx, act, genty) in zip(rargs, acts, gentys)
         if genty <: Enzyme.Const
@@ -237,9 +235,9 @@ function gradient_generator(world::UInt, source::Union{Method, LineNumberNode}, 
             )
             push!(states, Compiler.AnyState)
         else
-            state, deps = Compiler.active_reg_with_deps(genty, world, false, false, false)
-            Compiler.add_activity_edges!(edges, deps, world, min_world, max_world)
-            push!(states, state)
+            result = Compiler.activity_result(genty, world, 0x00)
+            union!(deps, result.deps)
+            push!(states, result.state)
         end
     end
 
@@ -328,6 +326,9 @@ function gradient_generator(world::UInt, source::Union{Method, LineNumberNode}, 
     slotnames = Core.svec(Symbol("#self#"), :rm, :f, :x, :args)
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
     ci = lower_generated_body(@__MODULE__, stub, world, source, body)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    edges = Compiler.add_activity_edges!(Any[], deps, world, min_world, max_world)
     # Lowering may have given the code edges of its own (to the bindings it refers to, since
     # Julia 1.12); keep them.
     if isdefined(ci, :edges) && ci.edges !== nothing

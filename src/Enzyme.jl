@@ -171,9 +171,9 @@ mutable struct EnzymeContext
     inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
-    # The types whose activity the compilation asked for, each with the set of flag
-    # combinations as a bit mask; see `Compiler.record_activity_query!`.
-    activity_queries::IdDict{Any, UInt8}
+    # The `deps` of the activity results the compilation used, one vector per result; see
+    # `Compiler.active_reg` and `Compiler.activity_deps`.
+    activity_deps::Base.IdSet{Any}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -186,7 +186,7 @@ mutable struct EnzymeContext
         IdDict{Any, String}(),
         Any[],
         true,
-        IdDict{Any, UInt8}()
+        Base.IdSet{Any}()
     )
 end
 

@@ -167,6 +167,65 @@ end
     end
 end
 
+# The activity of a type is compiled into a package image as a constant. Its edges are to
+# the hook calls it was built from, here `eltype` of a pointer type that has no method for
+# it while the package precompiles. Julia verifies them against the loaded methods when
+# the image loads, so a package loaded first that adds the method is seen.
+const ACTIVITY_TYPES = """
+module EnzymePrecompileActivityTypes
+primitive type DevPtr 64 end
+end
+"""
+
+const ACTIVITY_AT_BUILD = """
+module EnzymePrecompileActivity
+using Enzyme, EnzymePrecompileActivityTypes
+using EnzymePrecompileActivityTypes: DevPtr
+
+Enzyme.Compiler.is_mutable_array(::Type{DevPtr}) = true
+ptr_is_const() = Enzyme.Compiler.guaranteed_const(DevPtr)
+
+# Compiled as the package precompiles, so the image carries the code.
+const AT_BUILD = ptr_is_const()
+end
+"""
+
+const ACTIVITY_ELTYPE = """
+module EnzymePrecompileActivityEltype
+using EnzymePrecompileActivityTypes: DevPtr
+Base.eltype(::Type{DevPtr}) = Nothing
+end
+"""
+
+@testset "activity compiled into a package image" begin
+    precompile_test_harness() do load_path
+        write(joinpath(load_path, "EnzymePrecompileActivityTypes.jl"), ACTIVITY_TYPES)
+        write(joinpath(load_path, "EnzymePrecompileActivity.jl"), ACTIVITY_AT_BUILD)
+        write(joinpath(load_path, "EnzymePrecompileActivityEltype.jl"), ACTIVITY_ELTYPE)
+
+        # Without the `eltype` method the elements are `Any`: the first child writes the
+        # image, the second loads it.
+        code = """
+        using Enzyme, EnzymePrecompileActivity
+        print(EnzymePrecompileActivity.AT_BUILD, " ", EnzymePrecompileActivity.ptr_is_const())
+        """
+        for _ in 1:2
+            ok, fields = run_child(load_path, code)
+            @test ok
+            ok && @test fields == ["false", "false"]
+        end
+
+        # With the method loaded first, the code in the image no longer holds.
+        code = """
+        using Enzyme, EnzymePrecompileActivityEltype, EnzymePrecompileActivity
+        print(EnzymePrecompileActivity.AT_BUILD, " ", EnzymePrecompileActivity.ptr_is_const())
+        """
+        ok, fields = run_child(load_path, code)
+        @test ok
+        ok && @test fields == ["false", "true"]
+    end
+end
+
 @testset "Enzyme's own precompilation" begin
     precompile_test_harness() do load_path
         # Enzyme differentiates in its `@compile_workload`, and the caches that fills are
@@ -179,7 +238,7 @@ end
         sizes = (length(C.cache), length(C.autodiff_cache), length(Enzyme.tape_cache),
                  length(C.FRULE_CACHE), length(C.RRULE_CACHE), length(C.INACTIVE_CACHE),
                  length(C.ATTRIBUTE_PRESERVING_RULE_CACHE), length(C.READONLY_RULE_CACHE), length(C.NOALIAS_CACHE),
-                         length(C.Interpreter.SigCache),
+                 length(C.Interpreter.SigCache), length(C.ActivityCache),
                  length(C.JIT.hnd_string_map), length(C.JIT.hnd_int_map))
         print(sum(sizes), " ", Enzyme.autodiff(Reverse, x -> x * x, Active(4.0))[1][1])
         """
