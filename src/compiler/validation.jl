@@ -779,9 +779,12 @@ const generic_method_offsets = Dict{String, Tuple{Int, Int}}(
 
 @inline function is_inactive(@nospecialize(tys::Union{Vector{Union{Type, Core.TypeofVararg}}, Core.SimpleVector}), world::UInt, @nospecialize(mt))
     specTypes = Interpreter.simplify_kw(Tuple{tys...})
+    # The answer depends on the methods that match; note the lookups with the compilation.
+    record_rule_lookup!(typeof(EnzymeRules.inactive), Tuple{tys...}, world, mt)
     if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive), tys...}, world, mt)
         return true
     end
+    record_rule_lookup!(typeof(EnzymeRules.inactive_noinl), Tuple{tys...}, world, mt)
     if Enzyme.has_method(Tuple{typeof(EnzymeRules.inactive_noinl), tys...}, world, mt)
         return true
     end
@@ -996,6 +999,8 @@ function import_cached_autodiff!(mod::LLVM.Module, ptr::Ptr{Cvoid}, FT::LLVM.Fun
     # The blob refers to Julia values by name; this compilation resolves them along with its own.
     # The merge can rename globals of the blob, thus it comes before the link.
     merge_julia_value_table!(enzyme_ctx, pmod, cached.value_table)
+    # The code built here contains the thunk's, and is only as current as its rule answers.
+    union!(enzyme_ctx.rule_deps, cached.rule_deps.answers)
     LLVM.link!(mod, pmod)
 
     replaceWith = mod.functions[pname]

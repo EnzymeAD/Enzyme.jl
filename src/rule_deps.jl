@@ -1,10 +1,14 @@
-# Which rules apply to a call.
+# Which rules apply to a call, and which answers a compilation used.
 #
 # Whether a call of signature `specTypes` has a rule of some kind (`forward`,
-# `augmented_primal`, `inactive`, ...) is a method lookup. An answer is a record
-# ([`RuleAnswer`](@ref)): the value, the lookups it made (misses included) and the worlds
-# the lookups hold in. The records are kept in a table (`RuleAnswerCache`), where an entry
-# answers the worlds of its range.
+# `augmented_primal`, `inactive`, ...) is a method lookup. Code Enzyme compiles bakes the
+# answer in. This follows the model of the activity results (src/analyses/activity.jl):
+#
+# - An answer is a record ([`RuleAnswer`](@ref)): the value, the lookups it made (misses
+#   included) and the worlds the lookups hold in. The records are kept in a table
+#   (`RuleAnswerCache`), where an entry answers the worlds of its range.
+# - A compilation notes the answers it used in its context (`EnzymeContext.rule_deps`), and
+#   hands them on with its result ([`RuleDeps`](@ref)).
 
 import EnzymeCore.EnzymeRules: FwdConfig, RevConfig
 
@@ -174,6 +178,8 @@ end
 The [`RuleAnswer`](@ref) to whether a method matches `sig` in `world`, looked up under the
 method table view `view` (`nothing` for the internal table): from `RuleAnswerCache`, or
 from the lookup when the table has no entry that holds in `world`.
+
+Inside a compilation the answer is noted in the compilation's context.
 """
 function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::RuleAnswer
     tables = rule_tables(view)
@@ -183,7 +189,7 @@ function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::
     if cacheable
         cached = @lock RuleAnswerCacheLock get(RuleAnswerCache, key, nothing)
         if cached !== nothing && cached.min_world <= world <= cached.max_world
-            return cached
+            return record_rule_answer!(cached)
         end
     end
     answer = compute_rule_answer(sig, world, tables, view)
@@ -194,6 +200,13 @@ function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::
                 RuleAnswerCache[key] = answer
             end
         end
+    end
+    return record_rule_answer!(answer)
+end
+
+function record_rule_answer!(answer::RuleAnswer)
+    if isassigned(ENZYME_CONTEXT) && !isempty(answer.lookups)
+        push!(ENZYME_CONTEXT[].rule_deps, answer)
     end
     return answer
 end
@@ -225,6 +238,36 @@ cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)::Bool =
     rule_applies(EnzymeRules.has_attribute_preserving_rule, specTypes, world, nothing)
 cached_has_readonly_rule(specTypes::Type, world::UInt)::Bool =
     rule_applies(EnzymeRules.has_readonly_rule, specTypes, world, nothing)
+
+"""
+    record_rule_lookup!(ft, tt, world, view)
+
+Note in the compilation's context that it depends on the methods of the rule function of
+type `ft` that match the arguments `tt` in `world`. For the lookups of the rule method to
+call (`my_methodinstance`), which pick one method: a method that matches the signature
+and is defined later may be the one to call instead.
+"""
+function record_rule_lookup!(@nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, @nospecialize(view))
+    rule_sig_answer(Tuple{ft, tt.parameters...}, world, view)
+    return nothing
+end
+
+## the answers a compilation used
+
+"""
+    RuleDeps
+
+The rule answers a compilation used (`answers`, [`RuleAnswer`](@ref)s).
+"""
+struct RuleDeps
+    answers::Base.IdSet{Any}
+end
+RuleDeps() = RuleDeps(Base.IdSet{Any}())
+
+function Base.union!(deps::RuleDeps, other::RuleDeps)
+    union!(deps.answers, other.answers)
+    return deps
+end
 
 """
     clear_rule_caches!()
