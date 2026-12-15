@@ -735,6 +735,8 @@ end
 
 function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeContext)
     for (mi, k) in meta.compiled
+        # The code of `mi` is built from inference results, which depend on rule answers.
+        collect_inference_rule_deps!(enzyme_ctx, interp, mi)
         k_name = GPUCompiler.safe_name(k.specfunc)
         if !haskey(mod.functions, k_name)
             continue
@@ -6390,6 +6392,7 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     if isassigned(ENZYME_CONTEXT)
         union!(ENZYME_CONTEXT[].activity_deps, enzyme_ctx.activity_deps)
         union!(ENZYME_CONTEXT[].rule_deps, enzyme_ctx.rule_deps)
+        ENZYME_CONTEXT[].rule_coarse |= enzyme_ctx.rule_coarse
     end
     # A host derivative compiled on behalf of another job is linked into that job's module:
     # the module of the compilation in progress, for `autodiff_deferred` in the function it
@@ -7581,7 +7584,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         nothing
     end
-    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps, rule_deps = RuleDeps(enzyme_ctx.rule_deps))
+    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps, rule_deps = RuleDeps(enzyme_ctx.rule_deps, enzyme_ctx.rule_coarse || !HAS_PRECISE_RULE_EDGES))
 end
 
 # Compiler result
@@ -8879,10 +8882,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     code = Any[Core.Compiler.ReturnNode(result)]
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
-    # The edges on every rule stand for the rule answers that are not known: those of
-    # inference results taken from the cache. The answers that are known have their own.
-    add_compilation_edges!(edges, Mode, world, min_world, max_world)
-    add_rule_edges!(edges, rule_deps, world, min_world, max_world)
+    add_rule_edges!(edges, rule_deps, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
     bound_worlds!(ci, min_world, max_world)
@@ -8907,19 +8907,20 @@ function bound_by_method_set!(
 end
 
 """
-    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+    add_coarse_rule_edges!(edges, Mode, world, min_world, max_world)
 
-Add the edges of code Enzyme compiled in `Mode` in `world`, and narrow the worlds to those
-the rule lookups hold in. The edges invalidate the code when a rule is added later; the
-bounds keep code compiled in an older world out of the worlds a rule was added or deleted
-in since.
+Add the edges of code Enzyme compiled in `Mode` in `world` that depends on rule answers
+that are not known one by one: an edge on every method of every rule function, and narrow
+the worlds to those the sets of their methods hold in. Defining or deleting any rule then
+invalidates the code; see [`add_rule_edges!`](@ref) for the edges of code whose rule
+answers are known.
 """
-function add_compilation_edges!(
+function add_coarse_rule_edges!(
         edges::Vector{Any}, Mode::API.CDerivativeMode, world::UInt,
         min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
     )
     i = length(edges) + 1
-    add_compilation_edges!(edges, Mode)
+    add_coarse_rule_edges!(edges, Mode)
     while i <= length(edges)
         # `add_edge!` pushes the signature and the method table, in an order that depends
         # on the Julia version.
@@ -8930,15 +8931,7 @@ function add_compilation_edges!(
     return edges
 end
 
-"""
-    add_compilation_edges!(edges, Mode)
-
-Add the edges of code Enzyme compiled in `Mode`: the signatures of the rules. A method
-added to any of them changes what the compilation produces, so it has to invalidate code
-built from the compilation. The activity hooks are not among them: the code depends on
-the hook calls of the activity results its compilation used (`add_activity_edges!`).
-"""
-function add_compilation_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
+function add_coarse_rule_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
     if Mode == API.DEM_ForwardMode
         fwd_sig = Tuple{typeof(EnzymeRules.forward), <:EnzymeRules.FwdConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
         add_edge!(edges, fwd_sig)
@@ -9043,12 +9036,13 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     code = Any[Core.Compiler.ReturnNode(reinterpret(UInt, id))]
     ci = create_fresh_codeinfo(deferred_id_codegen, source, world, slotnames, code)
 
-    # The job compiles later, with the compilation it is linked into, against the rules
-    # that hold here. The activity results that compilation uses are not known here: it
-    # runs in the world of the one it is linked into, and hands that one their dependencies
-    # (`compile_unhooked`).
+    # The job compiles later, with the compilation it is linked into. The activity results
+    # and the rule answers that compilation uses are not known here: it runs in the world
+    # of the one it is linked into, and hands that one their dependencies
+    # (`compile_unhooked`). A compilation Enzyme does not drive (a GPU kernel) takes none
+    # of them, so the code depends on every rule.
     edges = Any[mi]
-    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+    add_coarse_rule_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges
     bound_worlds!(ci, min_world, max_world)

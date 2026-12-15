@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive
+import ..HAS_PRECISE_RULE_EDGES, ..EnzymeRuleDeps, ..rule_deps_of, ..rule_query_sig, ..rule_sig_answer
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -440,15 +440,15 @@ that a call reaches the pipeline the same way whichever path inference took to
 it: `FutureCallinfoByType` for an ordinary call, and `invoked_ci_needs_rule`
 for `invoke(f, ci, args...)`.
 """
-function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecialize(specTypes))::Union{Nothing, Symbol}
+function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecialize(specTypes), sv::Union{Nothing, Core.Compiler.AbsIntState} = nothing)::Union{Nothing, Symbol}
     is_primitive_func(specTypes) && return :primitive
     is_alwaysinline_func(specTypes) && return :alwaysinline
     method_table = Core.Compiler.method_table(interp)
-    if interp.inactive_rules && cached_is_inactive(specTypes, interp.world, method_table)
+    if interp.inactive_rules && frame_rule_applies!(sv, EnzymeRules.inactive, specTypes, interp.world, method_table)
         return :inactive
-    elseif interp.forward_rules && cached_has_frule(specTypes, interp.world, method_table)
+    elseif interp.forward_rules && frame_rule_applies!(sv, EnzymeRules.forward, specTypes, interp.world, method_table)
         return :frule
-    elseif interp.reverse_rules && cached_has_rrule(specTypes, interp.world, method_table)
+    elseif interp.reverse_rules && frame_rule_applies!(sv, EnzymeRules.augmented_primal, specTypes, interp.world, method_table)
         return :rrule
     end
     return nothing
@@ -499,6 +499,52 @@ end
     end
 end
 
+# Answer a rule query for the inference frame `sv`. The code of the frame depends on the
+# answer, so the signature looked up is recorded among the `EnzymeRuleDeps` of the
+# inference result the frame's code goes into, for the compilations that take the result
+# from the cache (see `Compiler.collect_inference_rule_deps!`).
+function frame_rule_applies!(sv::Union{Nothing, Core.Compiler.AbsIntState}, @nospecialize(rule), @nospecialize(specTypes), world::UInt, @nospecialize(method_table))::Bool
+    sig = rule_query_sig(rule, specTypes)
+    @static if HAS_PRECISE_RULE_EDGES
+        result = rule_deps_result(sv)
+        if result !== nothing
+            deps = rule_deps_of(result)
+            if deps === nothing
+                deps = EnzymeRuleDeps(Any[])
+                Core.Compiler.stack_analysis_result!(result, deps)
+            end
+            has_rule_sig(deps.sigs, sig) || push!(deps.sigs, sig)
+        end
+    end
+    return rule_sig_answer(sig, world, method_table).value
+end
+
+# A signature without free type variables is the same object for the same query
+# (`rule_query_sig`); one with them is built anew each time, and is compared as a type.
+function has_rule_sig(sigs::Vector{Any}, @nospecialize(sig))
+    for s in sigs
+        if s === sig || (s isa UnionAll && sig isa UnionAll && s == sig)
+            return true
+        end
+    end
+    return false
+end
+
+@static if HAS_PRECISE_RULE_EDGES
+    # The inference result whose code the frame `sv` contributes to: its own, if it goes
+    # into the global cache, otherwise (constant propagation, semi-concrete
+    # interpretation) that of the nearest such parent frame.
+    function rule_deps_result(sv::Union{Nothing, Core.Compiler.AbsIntState})
+        while sv !== nothing
+            if sv isa InferenceState && !iszero(sv.cache_mode & Core.Compiler.CACHE_MODE_GLOBAL)
+                return sv.result
+            end
+            sv = Core.Compiler.frame_parent(sv)
+        end
+        return nothing
+    end
+end
+
 struct FutureCallinfoByType
     atype::Any
 end
@@ -507,7 +553,7 @@ end
     atype = closure.atype
     callinfo = ret.info
 
-    kind = enzyme_call_kind(interp, simplify_kw(atype))
+    kind = enzyme_call_kind(interp, simplify_kw(atype), sv)
     if kind === :alwaysinline
         callinfo = AlwaysInlineCallInfo(callinfo, atype)
     elseif kind !== nothing
@@ -588,14 +634,14 @@ const HAS_INVOKE_CI_LOWERING = VERSION >= v"1.13-"
     under `interp` (see `enzyme_call_kind`). An always-inlined signature does
     not: the inliner gives it a body like any other call.
     """
-    function invoked_ci_needs_rule(@nospecialize(interp::EnzymeInterpreter), ci::Core.CodeInstance)::Bool
+    function invoked_ci_needs_rule(@nospecialize(interp::EnzymeInterpreter), ci::Core.CodeInstance, sv::Union{Nothing, Core.Compiler.AbsIntState} = nothing)::Bool
         CC = Core.Compiler
         abi = @static if isdefined(Core.Compiler, :get_ci_abi)
             CC.get_ci_abi(ci)
         else
             CC.get_ci_mi(ci).specTypes
         end
-        kind = enzyme_call_kind(interp, simplify_kw(abi))
+        kind = enzyme_call_kind(interp, simplify_kw(abi), sv)
         return kind !== nothing && kind !== :alwaysinline
     end
 end
@@ -1529,7 +1575,7 @@ function enzyme_abstract_call_known(
         if f === Core.invoke && length(argtypes) >= 3
             citype = argtypes[3]
             if citype isa Core.Const && citype.val isa Core.CodeInstance &&
-                    invoked_ci_needs_rule(interp, citype.val)
+                    invoked_ci_needs_rule(interp, citype.val, sv)
                 argtypes′ = Core.Compiler.invoke_rewrite(argtypes)
                 fargs′ = fargs === nothing ? nothing : Core.Compiler.invoke_rewrite(fargs)
                 # `abstract_call` handles a known callee and one without a
