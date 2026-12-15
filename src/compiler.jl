@@ -740,7 +740,7 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
 
         RT = return_type(interp, mi)
 
-        _, _, returnRoots0 = get_return_info(RT)
+        _, sret, returnRoots0 = get_return_info(RT)
         returnRoots = returnRoots0 !== nothing
 
         attributes = llvmfn.function_attributes
@@ -795,6 +795,54 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
 
         fixup_1p12_sret!(llvmfn)
+
+        # Attach `enzymejl_parmtype*` before the `abs_typeof` loop below and
+        # before `check_ir!` so `LLVM.Argument` operands can be typed during
+        # validation and allocation-type tagging.
+        if fresh &&
+                mi.specTypes isa DataType &&
+                !isempty(mi.specTypes.parameters) &&
+                !Base.isvarargtype(mi.specTypes.parameters[end]) &&
+                !haskey(llvmfn.function_attributes, LOWERED_CONVENTION_ATTR_KIND) &&
+                !no_type_setting(mi.specTypes; world = job.world)[1]
+            _, parmsRemoved = removed_ret_parms(llvmfn)
+            jlargs = classify_arguments(
+                mi.specTypes,
+                llvmfn.function_type,
+                sret !== nothing,
+                returnRoots,
+                has_swiftself(llvmfn),
+                parmsRemoved,
+                mi,
+                job.world,
+            )
+            for arg in jlargs
+                if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+                    continue
+                end
+                pattrs = llvmfn.parameter_attributes[arg.codegen.i]
+                push!(
+                    pattrs,
+                    StringAttribute(
+                        "enzymejl_parmtype",
+                        string(convert(UInt, unsafe_to_pointer(arg.typ))),
+                    ),
+                )
+                if EmitTypeNames[]
+                    push!(pattrs, StringAttribute("enzymejl_parmtype_str", string(arg.typ)))
+                end
+                push!(pattrs, StringAttribute("enzymejl_parmtype_ref", string(UInt(arg.cc))))
+                if arg.rooted_typ !== nothing
+                    push!(
+                        pattrs,
+                        StringAttribute(
+                            "enzymejl_rooted_typ",
+                            string(convert(UInt, unsafe_to_pointer(arg.rooted_typ))),
+                        ),
+                    )
+                end
+            end
+        end
     end
 
     # We explicitly save the type of alloca's before they get lowered

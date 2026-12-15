@@ -640,7 +640,7 @@ const TypesNotToDisect = Set{Type}([BigFloat])
 
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
-        partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
+        partial::Bool = false, seenphis = Set{LLVM.Value}()
     )::Union{Tuple{Bool, Type, GPUCompiler.ArgumentCC}, Tuple{Bool, Nothing, Nothing}}
     if (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived))
         ce, _ = get_base_and_offset(arg; offsetAllowed = false, inttoptr = true)
@@ -930,6 +930,56 @@ function abs_typeof(
         end
         larg, offset = get_base_and_offset(arg.operands[1])
         legal, typ, byref = abs_typeof(larg, enzyme_ctx, false, seenphis)
+        if !legal && isa(larg, LLVM.AllocaInst) && offset == 0 && !(larg in seenphis)
+            # Local slot alloca (e.g. Julia 1.10/1.11 argument slots before SROA):
+            # if every use is a direct load or direct store of the loaded type
+            # (never escaping), the load's type is the join of all stored values.
+            stored_vals = LLVM.Value[]
+            ok = true
+            is_tracked_ptr = arg.value_type isa LLVM.PointerType && arg.value_type.addrspace == Tracked
+            for u in larg.uses
+                usr = u.user
+                if isa(usr, LLVM.LoadInst) && usr.operands[1] == larg && usr.value_type == arg.value_type
+                    continue
+                elseif isa(usr, LLVM.StoreInst) && usr.operands[2] == larg && usr.operands[1] != larg &&
+                        usr.operands[1].value_type == arg.value_type
+                    val = usr.operands[1]
+                    if !(is_tracked_ptr && isa(val, LLVM.PointerNull))
+                        push!(stored_vals, val)
+                    end
+                else
+                    ok = false
+                    break
+                end
+            end
+            if ok && !isempty(stored_vals)
+                seen2 = copy(seenphis)
+                push!(seen2, larg)
+                resvals = nothing
+                for val in stored_vals
+                    tmp = abs_typeof(val, enzyme_ctx, partial, seen2)
+                    if resvals === nothing
+                        resvals = tmp
+                    elseif tmp[1] == false || resvals[1] == false
+                        resvals = (false, nothing, nothing)
+                        break
+                    elseif tmp[2] == resvals[2] && (
+                            tmp[3] == resvals[3] ||
+                                (in(tmp[3], (GPUCompiler.BITS_REF, GPUCompiler.MUT_REF)) && in(resvals[3], (GPUCompiler.BITS_REF, GPUCompiler.MUT_REF)))
+                        )
+                        continue
+                    elseif partial
+                        resvals = (true, Union{resvals[2], tmp[2]}, GPUCompiler.BITS_REF)
+                    else
+                        resvals = (false, nothing, nothing)
+                        break
+                    end
+                end
+                if resvals !== nothing && resvals[1]
+                    return resvals
+                end
+            end
+        end
         if !legal && isa(larg, LLVM.GetElementPtrInst)
             # e.g. `gep {ptr, i64}, %arrayptr, i64 %i, i32 1`: a field of an
             # array element, at an offset `inner` into the element.
