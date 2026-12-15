@@ -689,3 +689,44 @@ end
         @test res[2] ≈ 2fd
     end
 end
+
+@testset "Cholesky ldiv! forward with NoNeed return" begin
+    for uplo in (:U, :L), m in (0, 3)
+        n = 3
+        A0 = [1.4 0.2 -0.1; 0.3 1.2 0.4; -0.2 0.1 1.5]
+        C = cholesky(Symmetric(A0' * A0 + n * I, uplo))
+        dC1 = Cholesky([0.1 -0.2 0.3; 0.4 0.2 -0.1; -0.3 0.5 0.2], C.uplo, 0)
+        dC2 = Cholesky(2 .* dC1.factors, C.uplo, 0)
+        B = m == 0 ? [0.5, -1.0, 0.3] : [0.5 -0.2 0.1; -1.0 0.4 0.7; 0.3 0.8 -0.5]
+        dB1 = m == 0 ? [-0.2, 0.4, 0.1] : [-0.2 0.3 -0.4; 0.4 -0.1 0.2; 0.1 0.5 -0.3]
+        dB2 = 2 .* dB1
+
+        # Const factorization
+        Xref, dXref = copy(B), copy(dB1)
+        autodiff(Forward, ldiv!, Duplicated, Const(C), Duplicated(Xref, dXref))
+        X, dX = copy(B), copy(dB1)
+        ret = autodiff(Forward, ldiv!, Const(C), Duplicated(X, dX))
+        @test ret[1] === dX
+        @test X ≈ Xref
+        @test dX ≈ dXref
+
+        # Active factorization, width 1 (omitting return activity selects DuplicatedNoNeed)
+        Xref, dXref = copy(B), copy(dB1)
+        autodiff(Forward, ldiv!, Duplicated, Duplicated(C, dC1), Duplicated(Xref, dXref))
+        X, dX = copy(B), copy(dB1)
+        ret = autodiff(Forward, ldiv!, Duplicated(C, dC1), Duplicated(X, dX))
+        @test ret[1] === dX
+        @test X ≈ Xref
+        @test dX ≈ dXref
+
+        # Active factorization, batch width 2 (omitting return activity selects BatchDuplicatedNoNeed)
+        Xref, dXref1, dXref2 = copy(B), copy(dB1), copy(dB2)
+        autodiff(Forward, ldiv!, BatchDuplicated, BatchDuplicated(C, (dC1, dC2)), BatchDuplicated(Xref, (dXref1, dXref2)))
+        X, dX1, dX2 = copy(B), copy(dB1), copy(dB2)
+        ret = autodiff(Forward, ldiv!, BatchDuplicated(C, (dC1, dC2)), BatchDuplicated(X, (dX1, dX2)))
+        @test Tuple(ret[1]) === (dX1, dX2)
+        @test X ≈ Xref
+        @test dX1 ≈ dXref1
+        @test dX2 ≈ dXref2
+    end
+end
