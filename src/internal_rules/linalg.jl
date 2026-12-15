@@ -330,7 +330,7 @@ end
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         func::Const{typeof(ldiv!)},
-        RT::Type{<:Union{Const, Duplicated, BatchDuplicated}},
+        RT::Type{<:Union{Const, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed}},
         fact::Annotation{<:Cholesky},
         B::Annotation{<:AbstractVecOrMat};
         kwargs...,
