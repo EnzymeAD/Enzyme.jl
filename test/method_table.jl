@@ -101,3 +101,173 @@ mt_test_stacked_caller(x::Float64) = (mt_test_fn(x), mt_shared_fn(x))
         @test token !== Enzyme.Compiler.enzyme_cache_owner(other_job)
     end
 end
+
+Base.Experimental.@MethodTable(issue3962_device_table)
+struct Issue3962CUDAJobParams <: GPUCompiler.AbstractCompilerParams end
+GPUCompiler.method_table(::CompilerJob{<:Any, Issue3962CUDAJobParams}) = issue3962_device_table
+
+@noinline function issue3962_dev_only(x::Float64)
+    x < 0.0 && error("Host fallback called instead of @overlay!")
+    return x
+end
+Base.Experimental.@overlay issue3962_device_table @inline issue3962_dev_only(x::Float64) = 42.5 - x * x
+
+@noinline issue3962_g(x::Float64) = issue3962_dev_only(x)
+@noinline issue3962_g_noinline(x::Float64) = issue3962_dev_only(x)
+
+function Enzyme.EnzymeRules.forward(
+        config::Enzyme.EnzymeRules.FwdConfig,
+        ::Const{typeof(issue3962_g)},
+        ::Type{<:Annotation},
+        x::Duplicated{Float64},
+    )
+    y = issue3962_g(x.val)
+    dy = (y - 2.0 * x.val) * x.dval
+    Enzyme.EnzymeRules.needs_primal(config) && Enzyme.EnzymeRules.needs_shadow(config) && return Duplicated(y, dy)
+    Enzyme.EnzymeRules.needs_shadow(config) && return dy
+    return y
+end
+
+@noinline function Enzyme.EnzymeRules.forward(
+        config::Enzyme.EnzymeRules.FwdConfig,
+        ::Const{typeof(issue3962_g_noinline)},
+        ::Type{<:Annotation},
+        x::Duplicated{Float64},
+    )
+    y = issue3962_g_noinline(x.val)
+    dy = (y - 2.0 * x.val) * x.dval
+    Enzyme.EnzymeRules.needs_primal(config) && Enzyme.EnzymeRules.needs_shadow(config) && return Duplicated(y, dy)
+    Enzyme.EnzymeRules.needs_shadow(config) && return dy
+    return y
+end
+
+function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(issue3962_g)},
+        ::Type{<:Annotation},
+        x::Active{Float64},
+    )
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? issue3962_g(x.val) : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function Enzyme.EnzymeRules.reverse(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(issue3962_g)},
+        dret::Active{Float64},
+        tape,
+        x::Active{Float64},
+    )
+    scale = issue3962_dev_only(x.val)
+    return (scale * dret.val,)
+end
+
+@noinline function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(issue3962_g_noinline)},
+        ::Type{<:Annotation},
+        x::Active{Float64},
+    )
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? issue3962_g_noinline(x.val) : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+@noinline function Enzyme.EnzymeRules.reverse(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(issue3962_g_noinline)},
+        dret::Active{Float64},
+        tape,
+        x::Active{Float64},
+    )
+    scale = issue3962_dev_only(x.val)
+    return (scale * dret.val,)
+end
+
+issue3962_f(x::Float64) = issue3962_g(x) + x
+issue3962_f_noinline(x::Float64) = issue3962_g_noinline(x) + x
+issue3962_h(x::Float64) = issue3962_dev_only(x) + x
+
+function issue3962_kern_no_rule(out::Ptr{Float64}, x::Ptr{Float64})
+    v = unsafe_load(x, 1)
+    d = Enzyme.autodiff_deferred(Enzyme.Forward, Const(issue3962_h), Duplicated, Duplicated(v, 1.0))[1]
+    unsafe_store!(out, d, 1)
+    return nothing
+end
+
+function issue3962_kern_fwd_rule(out::Ptr{Float64}, x::Ptr{Float64})
+    v = unsafe_load(x, 1)
+    d = Enzyme.autodiff_deferred(Enzyme.Forward, Const(issue3962_f), Duplicated, Duplicated(v, 1.0))[1]
+    unsafe_store!(out, d, 1)
+    return nothing
+end
+
+function issue3962_kern_fwd_noinline_rule(out::Ptr{Float64}, x::Ptr{Float64})
+    v = unsafe_load(x, 1)
+    d = Enzyme.autodiff_deferred(Enzyme.Forward, Const(issue3962_f_noinline), Duplicated, Duplicated(v, 1.0))[1]
+    unsafe_store!(out, d, 1)
+    return nothing
+end
+
+function issue3962_kern_rev_rule(out::Ptr{Float64}, x::Ptr{Float64})
+    v = unsafe_load(x, 1)
+    d = Enzyme.autodiff_deferred(Enzyme.Reverse, Const(issue3962_f), Active, Active(v))[1][1]
+    unsafe_store!(out, d, 1)
+    return nothing
+end
+
+function issue3962_kern_rev_noinline_rule(out::Ptr{Float64}, x::Ptr{Float64})
+    v = unsafe_load(x, 1)
+    d = Enzyme.autodiff_deferred(Enzyme.Reverse, Const(issue3962_f_noinline), Active, Active(v))[1][1]
+    unsafe_store!(out, d, 1)
+    return nothing
+end
+
+@testset "Custom rule in GPU CompilerJob nested_codegen! (#3962)" begin
+    world = Base.get_world_counter()
+    ptx_target = GPUCompiler.PTXCompilerTarget(; cap = v"7.5")
+    params = Issue3962CUDAJobParams()
+    sig = Tuple{Ptr{Float64}, Ptr{Float64}}
+
+    # Verify nested_compiler_job preserves both target (e.g. PTXCompilerTarget) and params,
+    # including when wrapped in one or more EnzymeTarget/EnzymeCompilerParams layers.
+    _, wrapped_ptx_job = enzyme_job(issue3962_f, ptx_target, params, API.DEM_ForwardMode, world)
+    rule_mi = GPUCompiler.methodinstance(typeof(issue3962_g), Tuple{Float64})
+    for outer_job in (
+            CompilerJob(GPUCompiler.methodinstance(typeof(issue3962_kern_fwd_rule), sig), CompilerConfig(ptx_target, params; kernel = true), world),
+            wrapped_ptx_job,
+        )
+        nested_ptx_job = Enzyme.Compiler.@with Enzyme.Compiler.ENZYME_CONTEXT => Enzyme.Compiler.EnzymeContext(world, outer_job) begin
+            Enzyme.Compiler.nested_compiler_job(rule_mi, API.DEM_ForwardMode, world)
+        end
+        @test nested_ptx_job.config.target === ptx_target
+        @test nested_ptx_job.config.params === params
+        @test nested_ptx_job.config.kernel === false
+        @test GPUCompiler.method_table(nested_ptx_job) === issue3962_device_table
+    end
+
+    # Verify full nested_codegen! compilation through GPUCompiler.compile(:llvm, job)
+    host_target = Enzyme.Compiler.DefaultCompilerTarget()
+    for fn in (
+            issue3962_kern_no_rule,
+            issue3962_kern_fwd_rule,
+            issue3962_kern_fwd_noinline_rule,
+            issue3962_kern_rev_rule,
+            issue3962_kern_rev_noinline_rule,
+        )
+        source = GPUCompiler.methodinstance(typeof(fn), sig)
+        # This checks what Enzyme emits, not that the host runtime is usable
+        # from a kernel: off Linux, GPUCompiler's validation rejects the call
+        # that fetches the task (`ijl_get_pgcstack`, `pthread_getspecific`).
+        config = CompilerConfig(host_target, params; kernel = false, validate = false)
+        job = CompilerJob(source, config, world)
+        ir_str = GPUCompiler.JuliaContext() do ctx
+            ir, _ = GPUCompiler.compile(:llvm, job)
+            string(ir)
+        end
+        @test !occursin("Host fallback called", ir_str)
+        @test !occursin("ejl_enzyme_", ir_str)
+        if fn !== issue3962_kern_no_rule
+            @test occursin("4.250000e+01", ir_str) || occursin("4.350000e+01", ir_str)
+        end
+    end
+end
