@@ -148,7 +148,10 @@ global without the prefix; see `insert_julia_value!`). `inserted_names` is the
 inverse of `inserted_values` and compares the values with `===`. On GPUCompiler 2.x the
 values of the slots are read straight from the relocation records of the
 modules the compilation emitted (`relocations`), and `bakes` says whether the
-back-end lets their host addresses into the code.
+back-end lets their host addresses into the code. `native_callees` holds the
+derivative-free callees `ci_cache_populate` left out of the module, for
+`bind_native_callees!` to call natively, keyed by the CodeInstance or
+MethodInstance codegen invokes.
 
 A context belongs to a single `compile_unhooked` invocation, and holds the
 world age that compilation runs in. It is not passed as an argument:
@@ -171,6 +174,7 @@ mutable struct EnzymeContext
     inserted_names::IdDict{Any, String}
     relocations::Vector{Any}
     bakes::Bool
+    native_callees::IdDict{Any, Tuple{Core.CodeInstance, Ptr{Cvoid}}}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -182,7 +186,8 @@ mutable struct EnzymeContext
         Dict{String, Any}(),
         IdDict{Any, String}(),
         Any[],
-        true
+        true,
+        IdDict{Any, Tuple{Core.CodeInstance, Ptr{Cvoid}}}()
     )
 end
 

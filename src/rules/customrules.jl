@@ -304,6 +304,34 @@ function push_box_for_argument!(
     return al0
 end
 
+"""
+    boxed_batch_shadow(T, width) -> Bool
+
+Say if the `width` shadows of a value of type `T` are held in a boxed tuple by the batch
+annotations and returns of a rule: `NTuple{width, T}` of a `T` that is not concrete is not
+stored inline, and the shadows are then boxed values themselves.
+"""
+function boxed_batch_shadow(@nospecialize(T::Type), width)::Bool
+    width == 1 && return false
+    Base.allocatedinline(NTuple{Int(width), T}) && return false
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    return convert(LLVMType, T; allow_boxed = true) == T_prjlvalue
+end
+
+"""
+    box_batch_shadow!(B, shadow, width) -> LLVM.Value
+
+Box the array of `width` shadows Enzyme holds into the tuple a batch annotation holds them
+in (see [`boxed_batch_shadow`](@ref)).
+"""
+function box_batch_shadow!(B::LLVM.IRBuilder, @nospecialize(shadow::LLVM.Value), width)::LLVM.Value
+    elts = Vector{LLVM.Value}(undef, Int(width))
+    for i in 1:Int(width)
+        elts[i] = extract_value!(B, shadow, i - 1)
+    end
+    return emit_tuple!(B, elts, enzyme_context())
+end
+
 function enzyme_custom_setup_args(
         @nospecialize(B::Union{Nothing, LLVM.IRBuilder}),
         orig::LLVM.CallInst,
@@ -999,6 +1027,10 @@ function enzyme_custom_setup_args(
 
                     ival = refal0
                     push!(mixeds, (ptr_val, arg.typ, refal))
+                end
+
+                if !mixed && boxed_batch_shadow(shadowty, width)
+                    ival = box_batch_shadow!(B, ival, width)
                 end
 
                 @assert ival !== nothing

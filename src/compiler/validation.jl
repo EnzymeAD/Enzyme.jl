@@ -1461,14 +1461,9 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                         end
                         tys = flib.specTypes.parameters
                     end
-                    if is_inactive(tys, world, method_table)
-                        inactive = LLVM.StringAttribute("enzyme_inactive", "")
-                        push!(inst.function_attributes, inactive)
-                        nofree = LLVM.EnumAttribute(:nofree)
-                        push!(inst.function_attributes, nofree)
-                        no_escaping_alloc =
-                            LLVM.StringAttribute("enzyme_no_escaping_allocation")
-                        push!(inst.function_attributes, no_escaping_alloc)
+                    native = native_edge(interp, flib)
+                    if native !== nothing || is_inactive(tys, world, method_table)
+                        mark_inactive_invoke!(inst, native)
                     end
                 end
             end
@@ -1599,16 +1594,9 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                     end
                     tys = flib.specTypes.parameters
                 end
-                if is_inactive(tys, world, method_table)
-                    ofn = inst.parent.parent
-                    mod = ofn.parent
-                    inactive = LLVM.StringAttribute("enzyme_inactive", "")
-                    push!(inst.function_attributes, inactive)
-                    nofree = LLVM.EnumAttribute(:nofree)
-                    push!(inst.function_attributes, nofree)
-                    no_escaping_alloc =
-                        LLVM.StringAttribute("enzyme_no_escaping_allocation")
-                    push!(inst.function_attributes, no_escaping_alloc)
+                native = native_edge(interp, flib)
+                if native !== nothing || is_inactive(tys, world, method_table)
+                    mark_inactive_invoke!(inst, native)
                 end
             end
         end
