@@ -1369,3 +1369,26 @@ end
         end
     end
 end
+
+@testset "emit_error on a SPIR-V target" begin
+    # A device module has no Julia runtime: the error must go through GPUCompiler's
+    # `gpu_report_exception`, not `jl_throw`. The data layout puts the message string in
+    # addrspace(1).
+    ir = LLVM.Context() do ctx
+        mod = LLVM.Module("spirv")
+        mod.triple = "spirv64-unknown-unknown"
+        mod.datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-G1"
+        f = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f, "entry")))
+            Enzyme.Compiler.emit_error(B, nothing, "boom")
+            LLVM.unreachable!(B)
+        end
+        LLVM.verify(mod)
+        string(mod)
+    end
+    @test occursin("call void @gpu_report_exception(", ir)
+    @test occursin("call void @gpu_signal_exception()", ir)
+    @test !occursin("jl_throw", ir)
+    @test !occursin("julia.gc_alloc_obj", ir)
+end
