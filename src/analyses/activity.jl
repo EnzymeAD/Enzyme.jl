@@ -45,10 +45,42 @@ else
     @inline is_arrayorvararg_ty(::Type{Memory{T}}) where {T} = true
 end
 
+@inline function record_dep!(deps::Base.IdSet{Any}, @nospecialize(sig::Type))
+    push!(deps, sig)
+    return nothing
+end
+
+"""
+    @record_dep deps f(args...)
+
+Call `f(args...)` and record the signature of the call in `deps`, so that code built from
+the result gets an edge for the call (`add_activity_edges!`). For the calls to the hooks
+packages add methods to (`is_mutable_array`, `inactive_type`, `eltype`), whose answer the
+result depends on.
+"""
+macro record_dep(deps, call)
+    Meta.isexpr(call, :call) || error("@record_dep expects a call, got $call")
+    f = gensym(:f)
+    args = Symbol[]
+    bindings = Expr[:($f = $(esc(call.args[1])))]
+    sigparts = Any[:(Core.Typeof($f))]
+    for arg in call.args[2:end]
+        a = gensym(:arg)
+        push!(args, a)
+        push!(bindings, :($a = $(esc(arg))))
+        push!(sigparts, :(Core.Typeof($a)))
+    end
+    return quote
+        $(bindings...)
+        record_dep!($(esc(deps)), Tuple{$(sigparts...)})
+        $f($(args...))
+    end
+end
+
 Base.@nospecializeinfer function active_reg_recur(
         @nospecialize(ST::Type),
         seen::Base.IdSet{Type},
-        world::UInt,
+        deps::Base.IdSet{Any},
         justActive::Bool,
         UnionSret::Bool,
         AbstractIsMixed::Bool,
@@ -58,7 +90,7 @@ Base.@nospecializeinfer function active_reg_recur(
             active_reg_recur(
                 ST.a,
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -67,7 +99,7 @@ Base.@nospecializeinfer function active_reg_recur(
                 active_reg_recur(
                 ST.b,
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -77,7 +109,7 @@ Base.@nospecializeinfer function active_reg_recur(
     return active_reg_inner(
         ST,
         seen,
-        world,
+        deps,
         justActive,
         UnionSret,
         AbstractIsMixed,
@@ -94,8 +126,12 @@ Return `true` if `T` refers to mutable memory of elements of type `eltype(T)`, a
 does. The activity of `T` then comes from `eltype(T)`. A package can add methods for its
 array or pointer types, for example in a package extension. Enzyme calls this function in
 the world of the compilation.
+
+A method should be one inference can fold to a constant for a given type (as this one):
+the code built from the answer then depends on that call alone, and on what it calls, and
+not on every method of the function (see `add_hook_edge!`).
 """
-Base.@nospecializeinfer @inline function is_mutable_array(@nospecialize(T::Type))
+@inline function is_mutable_array(T::Type)
     if T <: Array
         return true
     end
@@ -103,11 +139,9 @@ Base.@nospecializeinfer @inline function is_mutable_array(@nospecialize(T::Type)
         T = T.body
     end
     if T isa DataType
-        if hasproperty(T, :name) && hasproperty(T.name, :module)
-            mod = T.name.module
-            if nameof(mod) === :Reactant && (T.name.name == :ConcretePJRTArray || T.name.name == :ConcreteIFRTArray || T.name.name == :TracedRArray)
-                return true
-            end
+        name = T.name
+        if nameof(name.module) === :Reactant && (name.name === :ConcretePJRTArray || name.name === :ConcreteIFRTArray || name.name === :TracedRArray)
+            return true
         end
     end
     return false
@@ -138,10 +172,21 @@ Base.@nospecializeinfer @inline function unwrapped_number_type(@nospecialize(T::
     return T.parameters[1]
 end
 
+# The activity of `T`.
+#
+# World age: this runs in the world of the compilation, which `active_reg` enters with
+# `Core._call_in_world_total` before calling it. So plain dispatch here, including the calls
+# to the hooks packages add methods to (`is_mutable_array`, `inactive_type`, `eltype`), sees
+# the methods of that world, and not of the (older) world a generator runs in. Do not call
+# this directly from a generator; call `active_reg` or `activity_result`.
+#
+# `deps` collects the signatures of the hook calls the result depends on (and of `eltype`
+# of the mutable array types), so that code that bakes the result in gets an edge for each
+# of them (see `add_activity_edges!`).
 Base.@nospecializeinfer @inline function active_reg_inner(
         @nospecialize(T::Type),
         seen::Base.IdSet{Type},
-        world::UInt,
+        deps::Base.IdSet{Any},
         justActive::Bool,
         UnionSret::Bool,
         AbstractIsMixed::Bool,
@@ -162,7 +207,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return active_reg_inner(
             ptreltype(T),
             seen,
-            world,
+            deps,
             justActive,
             UnionSret,
             AbstractIsMixed,
@@ -180,7 +225,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         if active_reg_inner(
                 unwrapped_number_type(T),
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -203,19 +248,15 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return ActiveState
     end
 
-    # Use _call_in_world_total to see the methods that packages add.
-    if Core._call_in_world_total(world, is_mutable_array, T)
+    if @record_dep deps is_mutable_array(T)
         if justActive
             return AnyState
         end
 
-        # The generators that run this analysis run in the world Enzyme was loaded in. Call
-        # `eltype` in the world of the compilation too, to see the method of the package
-        # that defines `T`, and not the `Any` fallback.
         if active_reg_inner(
-                Core._call_in_world_total(world, eltype, T),
+                (@record_dep deps eltype(T)),
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -241,7 +282,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 active_reg_inner(
                 ptreltype(T),
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -264,10 +305,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return AnyState
     end
 
-    # Use _call_in_world_total to perform a concrete eval.
-    inactivety = Core._call_in_world_total(world, EnzymeCore.EnzymeRules.inactive_type, T)
-
-    if inactivety
+    if @record_dep deps EnzymeCore.EnzymeRules.inactive_type(T)
         return AnyState
     end
 
@@ -288,7 +326,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             if active_reg_inner(
                     pT,
                     seen2,
-                    world,
+                    deps,
                     justActive,
                     UnionSret,
                     AbstractIsMixed,
@@ -326,7 +364,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             return active_reg_recur(
                 T,
                 seen,
-                world,
+                deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
@@ -335,7 +373,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             if justActive
                 return AnyState
             end
-            if active_reg_inner(T.a, seen, world, justActive, UnionSret, false) !=
+            if active_reg_inner(T.a, seen, deps, justActive, UnionSret, false) !=
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -343,7 +381,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                     return DupState
                 end
             end
-            if active_reg_inner(T.b, seen, world, justActive, UnionSret, false) !=
+            if active_reg_inner(T.b, seen, deps, justActive, UnionSret, false) !=
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -423,7 +461,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         sub = active_reg_inner(
             subT,
             seen2,
-            world,
+            deps,
             justActive,
             UnionSret,
             AbstractIsMixed,
@@ -447,83 +485,185 @@ Base.@nospecializeinfer @inline function active_reg_inner(
     return ty
 end
 
-const ActivityCache = Dict{Tuple{Type, Bool, Bool, Bool}, ActivityState}()
+"""
+    ActivityResult
 
-const ActivityWorldCache = Ref(0)
-
-const ActivityMethodCache = Core.MethodMatch[]
-
-# The signatures of the functions that packages can add methods to, and that change the
-# result of `active_reg`.
-const ActivityHookSigs = (
-    Tuple{typeof(EnzymeRules.inactive_type), Type},
-    Tuple{typeof(is_mutable_array), Type},
-)
-
-# given the current worldage of compilation, check if there are any methods
-# of the activity hooks which may invalidate the cache, and if so clear it.
-function check_activity_cache_invalidations(world::UInt)
-    # We've already guaranteed that this world doesn't have any stale caches
-    if world <= ActivityWorldCache[]
-        return
-    end
-
-    methods = Core.MethodMatch[]
-    for tt in ActivityHookSigs
-        matches = Base._methods_by_ftype(tt, -1, world)
-        if matches === nothing
-            @assert ActivityCache.size() == 0
-            return
-        end
-        for match in matches::Vector
-            push!(methods, match::Core.MethodMatch)
-        end
-    end
-
-    if methods == ActivityMethodCache
-        return
-    end
-
-    empty!(ActivityCache)
-    empty!(ActivityMethodCache)
-    for match in methods
-        push!(ActivityMethodCache, match)
-    end
-
-    return ActivityWorldCache[] = world
-
+The `ActivityState` of a type, with what it takes to tell where else the answer holds:
+`deps`, the signatures of the hook calls it depends on, and `min_world:max_world`, the
+worlds it is known to hold in.
+"""
+struct ActivityResult
+    state::ActivityState
+    deps::Vector{Any}
+    min_world::UInt
+    max_world::UInt
 end
 
-Base.@nospecializeinfer @inline function active_reg(@nospecialize(ST::Type), world::UInt; justActive = false, UnionSret = false, AbstractIsMixed = false)
-    key = (ST, justActive, UnionSret, AbstractIsMixed)
-    if haskey(ActivityCache, key)
-        return ActivityCache[key]
+# The newest result for each type and set of flags. An entry answers the worlds of its
+# range and is replaced by a result for a newer one. Nothing invalidates an entry, so its
+# range ends at the newest world it was known to hold in when it was made: later worlds
+# ask again.
+# The worlds are those of this session; `clear_caches!` empties the table.
+# The table compares types by identity, like the rule caches: `hash(::Type)` gives every
+# `Union` the same hash, so a `Dict` keyed on the type degrades into linear scans calling
+# `jl_types_equal`. An equal type that is not identical only misses, and is analysed again.
+const ActivityCache = IdDict{Tuple{Type, UInt8}, ActivityResult}()
+const ActivityCacheLock = ReentrantLock()
+
+@inline activity_flags(justActive::Bool, UnionSret::Bool, AbstractIsMixed::Bool) =
+    UInt8(justActive) | (UInt8(UnionSret) << 1) | (UInt8(AbstractIsMixed) << 2)
+
+"""
+    activity_result(T, world, flags)
+
+The [`ActivityResult`](@ref) of `T` in `world`, for the `flags` of `activity_flags`: from
+`ActivityCache`, or from the analysis when the table has no entry that holds in `world`.
+
+The analysis runs in `world` through `Core._call_in_world_total`, which also changes the
+world inside a generator (where `Base.invoke_in_world` does not), so the methods packages
+add to the hooks are seen whichever world the caller runs in.
+
+Code that bakes the state in has to take the edges of the result's `deps`, see
+[`add_activity_edges!`](@ref).
+"""
+Base.@nospecializeinfer function activity_result(@nospecialize(T::Type), world::UInt, flags::UInt8)::ActivityResult
+    key = (T, flags)
+    cached = @lock ActivityCacheLock get(ActivityCache, key, nothing)
+    if cached !== nothing && cached.min_world <= world <= cached.max_world
+        return cached
     end
-    set = Base.IdSet{Type}()
-    result = active_reg_inner(ST, set, world, justActive, UnionSret, AbstractIsMixed)
-    ActivityCache[key] = result
+    # The lookups below hold at least up to the newest world there is now; read it before
+    # them. A generator is not told the newest world (it gets `typemax`): there, the result
+    # is known to hold up to `world` only.
+    newest = Base.get_world_counter()
+    if newest == typemax(UInt)
+        newest = world
+    end
+    deps = Base.IdSet{Any}()
+    state = Core._call_in_world_total(
+        world, active_reg_inner, T, Base.IdSet{Type}(), deps,
+        flags & 0x01 != 0x00, flags & 0x02 != 0x00, flags & 0x04 != 0x00
+    )::ActivityState
+    depsv = collect(Any, deps)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    add_activity_edges!(Any[], depsv, world, min_world, max_world)
+    result = ActivityResult(state, depsv, min_world[], min(max_world[], newest))
+    @lock ActivityCacheLock begin
+        current = get(ActivityCache, key, nothing)
+        if current === nothing || current.max_world <= result.max_world
+            ActivityCache[key] = result
+        end
+    end
     return result
+end
+
+# The native `CodeInstance` of `mi` that holds in `world` and returns a constant, if
+# inference made one.
+function constant_code_instance(mi::Core.MethodInstance, world::UInt)
+    isdefined(mi, :cache) || return nothing
+    ci = mi.cache
+    while true
+        # `owner` exists since Julia 1.11; before, every instance is the native one.
+        if (!hasfield(Core.CodeInstance, :owner) || ci.owner === nothing) &&
+                ci.min_world <= world <= ci.max_world && isdefined(ci, :rettype_const)
+            return ci
+        end
+        isdefined(ci, :next) || return nothing
+        ci = ci.next
+    end
+    return
+end
+
+"""
+    add_hook_edge!(edges, sig, world, min_world, max_world)
+
+Add the edge for the hook call of signature `sig` (`Tuple{typeof(hook), Type{T}}`) that
+an activity result in `world` depends on, and narrow `min_world` and `max_world` to the
+worlds the answer holds in.
+
+The call is inferred in `world`. When inference folds it to a constant, the answer holds
+as long as the inferred code does, and Julia tracks that: its `CodeInstance` is invalidated
+when a method takes over the call, or a call the method makes (a hook method that forwards
+to the hook of a type parameter, say). The edge is then the method instance of the call,
+and other methods of the hook leave the code alone. Julia also verifies such an edge
+against the loaded methods when a package image loads.
+
+When inference cannot fold the call, nothing tracks what the answer depends on, and the
+edge is to every method of the hook (`add_method_set_edge!`).
+"""
+function add_hook_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    match = lookup_world(sig, world, nothing, lo, hi)
+    if match !== nothing
+        match = match::Core.MethodMatch
+        mi = ccall(
+            :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+            (Any, Any, Any), match.method, match.spec_types, match.sparams
+        )
+        ci = constant_code_instance(mi, world)
+        if ci === nothing
+            Core.Compiler.return_type(sig, world)
+            ci = constant_code_instance(mi, world)
+        end
+        if ci !== nothing
+            min_world[] = max(min_world[], lo[], ci.min_world)
+            max_world[] = min(max_world[], hi[], ci.max_world)
+            @static if VERSION >= v"1.12-"
+                push!(edges, ci)
+                return edges
+            else
+                return add_edge!(edges, mi)
+            end
+        end
+        # The call did not fold: replacing or deleting the matched method has to be seen too.
+        add_edge!(edges, mi)
+    end
+    hook = (sig::DataType).parameters[1]
+    return add_method_set_edge!(edges, Tuple{hook, Type}, world, min_world, max_world)
+end
+
+"""
+    add_activity_edges!(edges, deps, world, min_world, max_world)
+
+Add the edges that keep code built from activity results current: one for each hook call
+in `deps` (the `deps` of the [`ActivityResult`](@ref)s used), resolved in `world`, see
+[`add_hook_edge!`](@ref).
+
+An edge only catches methods defined after the code is cached. `min_world` and `max_world`
+are narrowed to the worlds the answers hold in; the caller bounds the code it returns
+with them ([`bound_worlds!`](@ref)).
+"""
+function add_activity_edges!(edges::Vector{Any}, deps, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    for sig in deps
+        add_hook_edge!(edges, sig::Type, world, min_world, max_world)
+    end
+    return edges
 end
 
 function active_reg_nothrow end
 
 function active_reg_nothrow_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, _)
     @nospecialize
-    result = active_reg(T, world)
-    check_activity_cache_invalidations(world)
-
-    slotnames = Core.svec(Symbol("#self#"), :T)
-    code = Any[Core.Compiler.ReturnNode(result)]
-    ci = create_fresh_codeinfo(active_reg_nothrow, source, world, slotnames, code)
-
-    ci.edges = Any[]
-    for sig in ActivityHookSigs
-        add_edge!(ci.edges, sig)
-    end
-
+    result = activity_result(T, world, 0x00)
+    code = Any[Core.Compiler.ReturnNode(result.state)]
+    ci = create_fresh_codeinfo(active_reg_nothrow, source, world, Core.svec(Symbol("#self#"), :T), code)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    ci.edges = add_activity_edges!(Any[], result.deps, world, min_world, max_world)
+    bound_worlds!(ci, min_world, max_world)
     return ci
 end
 
+# The activity of `T`, as the generated code of a `:foldable` function: the state as a
+# constant, with the edges of the result, valid in the worlds the result holds in.
+#
+# Julia keeps the `CodeInstance` of each specialization with its world range: open when it
+# is made, and closed by the invalidation of one of its edges. A call in a world the
+# instance covers returns the constant; a call in a world it does not runs the generator
+# again, in that world. The instances precompile, and are verified against the loaded
+# methods when the image loads.
 @eval Base.@assume_effects :removable :foldable :nothrow @inline function active_reg_nothrow(::Type{T})::ActivityState where {T}
     # `@assume_effects` and `@inline` add their tags to the first `:meta` of the body. If that
     # is the `generated_only` meta, Julia 1.14.0-beta2 does not see it and uses the empty
@@ -531,6 +671,40 @@ end
     $(Expr(:meta))
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, active_reg_nothrow_generator))
+end
+
+"""
+    active_reg(T, world; justActive=false, UnionSret=false, AbstractIsMixed=false)
+
+The `ActivityState` of `T` in `world`, usually the world of the compilation, from
+[`activity_result`](@ref).
+
+Inside a compilation, what the result depends on is noted in the compilation's context,
+and the code built from the compilation gets its edges (`flatten_activity_deps`). A caller that
+bakes the state into code outside of one has to call `activity_result` and add the edges
+itself.
+"""
+Base.@nospecializeinfer @inline function active_reg(@nospecialize(ST::Type), world::UInt; justActive = false, UnionSret = false, AbstractIsMixed = false)::ActivityState
+    result = activity_result(ST, world, activity_flags(justActive::Bool, UnionSret::Bool, AbstractIsMixed::Bool))
+    if isassigned(ENZYME_CONTEXT)
+        # The `deps` vector of a result stands for the result: one insertion per query.
+        push!(ENZYME_CONTEXT[].activity_deps, result.deps)
+    end
+    return result.state
+end
+
+"""
+    flatten_activity_deps(results)
+
+The hook calls the activity results a compilation used depend on, from the `deps` vectors
+its context collected (`EnzymeContext.activity_deps`), for [`add_activity_edges!`](@ref).
+"""
+function flatten_activity_deps(results::Base.IdSet{Any})
+    deps = Base.IdSet{Any}()
+    for depsv in results
+        union!(deps, depsv::Vector{Any})
+    end
+    return collect(Any, deps)
 end
 
 Base.@assume_effects :removable :foldable :nothrow @inline function guaranteed_const(@nospecialize(T::Type))::Bool
