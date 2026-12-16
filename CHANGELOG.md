@@ -9,6 +9,9 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+### Fixed
+
+- Reverse-mode `jacobian` of a function that returns an empty array threw ``UndefVarError: `outshape` not defined``. It now returns an empty jacobian, as forward mode does.
 
 ## v0.13.224 - 2026-12-16
 

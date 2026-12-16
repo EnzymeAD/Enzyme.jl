@@ -998,7 +998,8 @@ end
         :(Const(f))
     end
 
-    postexprs = Expr[]
+    # an empty output runs no chunks below, which otherwise set `outshape` from the shadow
+    postexprs = Expr[:(outshape = $nouts2)]
 
     torows = Matrix{Union{Expr, Nothing}}(undef, n_out_val, length(xs))
 
