@@ -48,3 +48,52 @@ end
         end
     end
 end
+
+# Dynamic indexing of an NTuple{64, Float64} past maxtypeoffset (EnzymeAD/Enzyme.jl#4137),
+# including storing through an untyped pointer where only the load from the tuple carries
+# the Float64 type.
+@noinline function large_tuple_setter!(
+        buffer::AbstractArray{T, D}, values::NTuple{N, T}, idxs::NTuple{N, CartesianIndex{D}}
+    ) where {T, D, N}
+    return @inbounds for i in 1:N
+        buffer[idxs[i]] = values[i]
+    end
+end
+@noinline function large_tuple_setter_rawptr!(
+        ptr::Ptr{Cvoid}, values::NTuple{N, Float64}, idxs::NTuple{N, Int}
+    ) where {N}
+    p = Ptr{Float64}(ptr)
+    return @inbounds for i in 1:N
+        unsafe_store!(p, values[i], idxs[i])
+    end
+end
+
+function large_tuple_loss(x, ::Val{N}) where {N}
+    buf = zeros(N)
+    large_tuple_setter!(buf, ntuple(i -> i * x[1], Val(N)), ntuple(CartesianIndex, Val(N)))
+    return sum(buf)
+end
+function large_tuple_loss_rawptr(x, ::Val{N}) where {N}
+    buf = zeros(N)
+    GC.@preserve buf large_tuple_setter_rawptr!(
+        Ptr{Cvoid}(pointer(buf)), ntuple(i -> i * x[1], Val(N)), ntuple(identity, Val(N))
+    )
+    return sum(buf)
+end
+
+@testset "Dynamic indexing of NTuple past maxtypeoffset (#4137)" begin
+    for N in (63, 64)
+        expected = N * (N + 1) / 2
+        x = [1.0]
+        dx = [0.0]
+        autodiff(Reverse, large_tuple_loss, Active, Duplicated(x, dx), Const(Val(N)))
+        @test dx[1] ≈ expected
+
+        x = [1.0]
+        dx = [0.0]
+        autodiff(Reverse, large_tuple_loss_rawptr, Active, Duplicated(x, dx), Const(Val(N)))
+        @test dx[1] ≈ expected
+
+        @test only(autodiff(Forward, large_tuple_loss, Duplicated([1.0], [1.0]), Const(Val(N)))) ≈ expected
+    end
+end
