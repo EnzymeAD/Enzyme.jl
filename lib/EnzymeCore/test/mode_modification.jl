@@ -70,3 +70,21 @@ end
         end
     end
 end
+
+@testset "Preallocated tape" begin
+    using EnzymeCore: set_preallocated_tape, clear_preallocated_tape, preallocated_tape, set_runtime_activity
+    @test !preallocated_tape(Forward)
+    @testset "$mode" for mode in (Reverse, ReverseWithPrimal, ReverseSplitNoPrimal, ReverseSplitWithPrimal)
+        @test !preallocated_tape(mode)
+        @test preallocated_tape(set_preallocated_tape(mode))
+        @test preallocated_tape(typeof(set_preallocated_tape(mode)))
+        @test set_preallocated_tape(mode, false) === mode
+        @test clear_preallocated_tape(set_preallocated_tape(mode)) === mode
+        # Other modifiers keep the setting.
+        @test preallocated_tape(set_runtime_activity(set_preallocated_tape(mode)))
+        @test preallocated_tape(EnzymeCore.WithPrimal(set_preallocated_tape(mode)))
+        @test preallocated_tape(EnzymeCore.NoPrimal(set_preallocated_tape(mode)))
+    end
+    @test preallocated_tape(EnzymeCore.Split(set_preallocated_tape(Reverse)))
+    @test preallocated_tape(EnzymeCore.Combined(set_preallocated_tape(ReverseSplitNoPrimal)))
+end

@@ -220,6 +220,7 @@ function EnzymeCreatePrimalAndGradient(
         uncacheable_args,
         augmented,
         atomicAdd,
+        preallocatedTape = false,
     )
     freeMemory = true
     subsequent_calls_may_write = mode != DEM_ReverseModeCombined
@@ -250,6 +251,7 @@ function EnzymeCreatePrimalAndGradient(
             Csize_t,
             EnzymeAugmentedReturnPtr,
             UInt8,
+            UInt8,
         ),
         logic,
         C_NULL,
@@ -274,6 +276,7 @@ function EnzymeCreatePrimalAndGradient(
         length(uncacheable_args),
         augmented,
         atomicAdd,
+        preallocatedTape,
     )
 end
 
@@ -370,6 +373,7 @@ function EnzymeCreateAugmentedPrimal(
         strongZero,
         width,
         atomicAdd,
+        preallocatedTape = false,
     )
     subsequent_calls_may_write = true
     return ccall(
@@ -397,6 +401,7 @@ function EnzymeCreateAugmentedPrimal(
             UInt8,
             Cuint,
             UInt8,
+            UInt8,
         ),
         logic,
         C_NULL,
@@ -419,6 +424,7 @@ function EnzymeCreateAugmentedPrimal(
         strongZero,
         width,
         atomicAdd,
+        preallocatedTape,
     )
 end
 
@@ -1324,6 +1330,7 @@ end
     ET_NaNError = 12,
     ET_ShowInternalError = 12,
     ET_NoAccumulate = 13,
+    ET_PreallocatedTape = 14,
 )
 
 function EnzymeTypeAnalyzerToString(typeanalyzer)

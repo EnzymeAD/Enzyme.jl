@@ -1004,6 +1004,37 @@ function Base.showerror(io::IO, ece::EnzymeNoShadowError)
     return print(io, msg, '\n')
 end
 
+"""
+    EnzymePreallocatedTapeError
+
+The derivative was requested with [`set_preallocated_tape`](@ref), and the memory that it
+needs cannot be allocated before it runs. Examples are a `while` loop, a loop whose trip
+count is read from memory, and memory that the derivative allocates dynamically.
+"""
+struct EnzymePreallocatedTapeError <: EnzymeError
+    msg::String
+    bt::Union{Nothing, Vector{StackTraces.StackFrame}}
+end
+
+function Base.showerror(io::IO, ece::EnzymePreallocatedTapeError)
+    if isdefined(Base.Experimental, :show_error_hints)
+        Base.Experimental.show_error_hints(io, ece)
+    end
+    print(io, "EnzymePreallocatedTapeError: ", ece.msg, '\n')
+    printstyled(io, "Hint"; bold = true, color = :cyan)
+    printstyled(
+        io,
+        ": with a preallocated tape, the number of iterations of a loop must be known from the arguments of the differentiated function before it runs.";
+        color = :cyan,
+    )
+    println(io)
+    if ece.bt !== nothing
+        Base.show_backtrace(io, ece.bt)
+        println(io)
+    end
+    return
+end
+
 struct EnzymeNoDerivativeError{MT, WT} <: EnzymeError
     msg::Cstring
     mi::MT
@@ -1311,6 +1342,8 @@ function julia_error(
             EnzymeInternalError{Nothing, Nothing}(msg, irstr(), bt, mi, world)
         end
         throw(err)
+    elseif errtype == API.ET_PreallocatedTape
+        throw(EnzymePreallocatedTapeError(msg, bt))
     elseif errtype == API.ET_InternalError || errtype == API.ET_ShowInternalError
         world = nothing
         mi = nothing

@@ -387,7 +387,11 @@ Subtype of [`Mode`](@ref) for reverse mode differentiation.
     - [`set_strong_zero`](@ref) / [`clear_strong_zero`](@ref)
     - [`set_abi`](@ref)
 """
-struct ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+struct ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+
+# `PreallocatedTape` is the last parameter, and defaults to `false`, so that code
+# that names the first six keeps working.
+ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}() where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, false}()
 
 """
     const Reverse
@@ -417,36 +421,36 @@ Holomorphic instance of [`ReverseMode`](@ref) that also returns the primal
 """
 const ReverseHolomorphicWithPrimal = ReverseMode{true, false, false, DefaultABI, true, false}()
 
-@inline set_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, true}()
-@inline clear_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, false}()
+@inline set_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, true, PreallocatedTape}()
+@inline clear_err_if_func_written(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, false, PreallocatedTape}()
 
-@inline set_abi(::Type{ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten}}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten}
-@inline set_abi(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_abi(::Type{ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}
+@inline set_abi(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, ::Type{NewABI}) where {ReturnPrimal, RuntimeActivity, StrongZero, OldABI, Holomorphic, ErrIfFuncWritten, NewABI <: ABI, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, NewABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
 
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, true, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, rt, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, RT2} = ReverseMode{ReturnPrimal, RT2, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline clear_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, false, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, true, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, rt, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline set_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, RT2, PreallocatedTape} = ReverseMode{ReturnPrimal, RT2, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline clear_runtime_activity(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, false, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
 
 
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, true, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, rt, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, SZ2} = ReverseMode{ReturnPrimal, RuntimeActivity, SZ2, ABI, Holomorphic, ErrIfFuncWritten}()
-@inline clear_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{ReturnPrimal, RuntimeActivity, false, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, true, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, rt::Bool) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, rt, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline set_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, SZ2, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, SZ2, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
+@inline clear_strong_zero(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, false, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
 
 """
     WithPrimal(::Mode)
 
 Return a new mode which includes the primal value.
 """
-@inline WithPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{true, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline WithPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{true, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
 
 """
     NoPrimal(::Mode)
 
 Return a new mode which excludes the primal value.
 """
-@inline NoPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten} = ReverseMode{false, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten}()
+@inline NoPrimal(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{false, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}()
 
 """
     needs_primal(::Mode)
@@ -492,7 +496,26 @@ Subtype of [`Mode`](@ref) for split reverse mode differentiation, to use in [`au
     - [`set_abi`](@ref)
     - [`ReverseSplitModified`](@ref), [`ReverseSplitWidth`](@ref)
 """
-struct ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+struct ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} <: Mode{ABI, ErrIfFuncWritten, RuntimeActivity, StrongZero} end
+
+ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}() where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, false}()
+
+"""
+    preallocated_tape(::Mode)
+    preallocated_tape(::Type{<:Mode})
+
+Whether the derivative takes the memory for its tape from the caller. See [`set_preallocated_tape`](@ref).
+"""
+preallocated_tape(::Mode) = false
+preallocated_tape(::Type{<:Mode}) = false
+preallocated_tape(::ReverseMode{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, PreallocatedTape}) where {PreallocatedTape} = PreallocatedTape
+preallocated_tape(::Type{<:ReverseMode{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, PreallocatedTape}}) where {PreallocatedTape} = PreallocatedTape
+preallocated_tape(::ReverseModeSplit{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, PreallocatedTape}) where {PreallocatedTape} = PreallocatedTape
+preallocated_tape(::Type{<:ReverseModeSplit{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, PreallocatedTape}}) where {PreallocatedTape} = PreallocatedTape
+
+@inline set_preallocated_tape(::ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape}, pc::Bool = true) where {ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, PreallocatedTape} = ReverseMode{ReturnPrimal, RuntimeActivity, StrongZero, ABI, Holomorphic, ErrIfFuncWritten, pc}()
+@inline set_preallocated_tape(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, pc::Bool = true) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, pc}()
+@inline clear_preallocated_tape(mode::Union{ReverseMode, ReverseModeSplit}) = set_preallocated_tape(mode, false)
 
 """
     const ReverseSplitNoPrimal
@@ -513,34 +536,34 @@ const ReverseSplitWithPrimal = ReverseModeSplit{true, true, false, false, 0, tru
 
 Return a new instance of [`ReverseModeSplit`](@ref) mode where `ModifiedBetween` is set to `MB`. 
 """
-@inline ReverseSplitModified(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Val{MB}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline ReverseSplitModified(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, ::Val{MB}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, MBO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
 """
     ReverseSplitWidth(::ReverseModeSplit, ::Val{W})
 
 Return a new instance of [`ReverseModeSplit`](@ref) mode where `Width` is set to `W`. 
 """
-@inline ReverseSplitWidth(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, WidthO, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Val{Width}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, WidthO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline ReverseSplitWidth(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, WidthO, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, ::Val{Width}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, WidthO, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, MB, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
-@inline set_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, true, ShadowInit}()
-@inline clear_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, Width, ModifiedBetween, ABI, Holomorphic, false, ShadowInit}()
+@inline set_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, true, ShadowInit, PreallocatedTape}()
+@inline clear_err_if_func_written(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, Width, ModifiedBetween, ABI, Holomorphic, false, ShadowInit}()
 
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, true, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, rt, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, RT2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RT2, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline clear_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, false, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, true, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, rt, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline set_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, ::Mode{<:Any, <:Any, RT2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, RT2, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RT2, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline clear_runtime_activity(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, false, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
 
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, true, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, rt, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, SZ2} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, SZ2, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline clear_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, false, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, true, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, rt::Bool) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, rt, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline set_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, ::Mode{<:Any, <:Any, <:Any, SZ2}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, SZ2, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, SZ2, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline clear_strong_zero(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, false, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
-@inline set_abi(::Type{ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit}}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit}
-@inline set_abi(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline set_abi(::Type{ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}
+@inline set_abi(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}, ::Type{NewABI}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, OldABI, Holomorphic, ErrIfFuncWritten, ShadowInit, NewABI <: ABI, PreallocatedTape} = ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, NewABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
-@inline WithPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{true, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
-@inline NoPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit} = ReverseModeSplit{false, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit}()
+@inline WithPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{true, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
+@inline NoPrimal(::ReverseModeSplit{ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}) where {ReturnPrimal, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape} = ReverseModeSplit{false, ReturnShadow, RuntimeActivity, StrongZero, Width, ModifiedBetween, ABI, Holomorphic, ErrIfFuncWritten, ShadowInit, PreallocatedTape}()
 
 @inline needs_primal(::ReverseModeSplit{ReturnPrimal}) where {ReturnPrimal} = ReturnPrimal
 @inline needs_primal(::Type{<:ReverseModeSplit{ReturnPrimal}}) where {ReturnPrimal} = ReturnPrimal
@@ -671,6 +694,35 @@ end
 """
 function compiler_job_from_backend end
 
+"""
+    TapeBuffer(ptr)
+
+The memory for the tape (such as the caches of loops) of a derivative compiled with
+[`set_preallocated_tape`](@ref). Pass it as the last argument of the thunk. It must have at
+least the number of bytes that the thunk from [`tape_size_thunk`](@ref) returns for the
+same arguments, and be aligned to 16 bytes.
+"""
+struct TapeBuffer
+    ptr::Core.LLVMPtr{UInt8, 0}
+end
+TapeBuffer(ptr::Ptr) = TapeBuffer(reinterpret(Core.LLVMPtr{UInt8, 0}, ptr))
+
+"""
+    tape_size_thunk(::ReverseModeSplit, ftype, Activity, argtypes::Type{<:Annotation}...)
+    tape_size_thunk(job, ::ReverseModeSplit, ftype, Activity, argtypes::Type{<:Annotation}...)
+
+For a mode with [`set_preallocated_tape`](@ref), return the two thunks that compute the
+number of bytes of the [`TapeBuffer`](@ref) that the forward thunk and the reverse thunk of
+[`autodiff_thunk`](@ref) take. Call each with the function and the arguments of the forward
+thunk. The buffer of the forward thunk has to stay valid until the reverse thunk has run;
+the buffer of the reverse thunk is scratch memory for that call.
+
+With `job` (see [`compiler_job_from_backend`](@ref)), the size is that of the derivative
+that [`autodiff_deferred_thunk`](@ref) gives in code compiled for that job, as [`tape_type`](@ref)
+is. The thunk runs on the host: the size is a function of the values of the arguments alone.
+"""
+function tape_size_thunk end
+
 include("rules.jl")
 
 if !isdefined(Base, :get_extension)
@@ -756,6 +808,27 @@ Return a new mode where strong_zero is deactivated. See [Enzyme.Mode](@ref) for 
 function clear_strong_zero end
 
 """
+    set_preallocated_tape(::Union{ReverseMode,ReverseModeSplit})
+    set_preallocated_tape(::Union{ReverseMode,ReverseModeSplit}, preallocated::Bool)
+
+Return a new mode in which the derivative does not allocate memory for its tape (the
+values it saves for the reverse pass, such as the caches of loops). The caller supplies one
+buffer for all of it, of the size the derivative reports for its arguments.
+
+This requires that the number of iterations of every loop that saves values is a function
+of the arguments alone, and known before the loop runs. It is an error if the derivative
+needs any other allocation for itself.
+"""
+function set_preallocated_tape end
+
+"""
+    clear_preallocated_tape(::Union{ReverseMode,ReverseModeSplit})
+
+Return a new mode in which the derivative allocates the memory for its tape itself.
+"""
+function clear_preallocated_tape end
+
+"""
     set_abi(::Mode, ::Type{ABI})
 
 Return a new mode with its [`ABI`](@ref) set to the chosen type.
@@ -782,6 +855,7 @@ function Split(
             ABI,
             Holomorphic,
             ErrIfFuncWritten,
+            PreallocatedTape,
         },
         ::Val{ReturnShadow} = Val(true),
         ::Val{Width} = Val(0),
@@ -798,6 +872,7 @@ function Split(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        PreallocatedTape,
     }
     mode_split = ReverseModeSplit{
         ReturnPrimal,
@@ -810,6 +885,7 @@ function Split(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        PreallocatedTape,
     }()
     return mode_split
 end
@@ -837,6 +913,7 @@ function Combined(
             Holomorphic,
             ErrIfFuncWritten,
             ShadowInit,
+            PreallocatedTape,
         }
     ) where {
         ReturnPrimal,
@@ -849,6 +926,7 @@ function Combined(
         Holomorphic,
         ErrIfFuncWritten,
         ShadowInit,
+        PreallocatedTape,
     }
     mode_unsplit = ReverseMode{
         ReturnPrimal,
@@ -857,6 +935,7 @@ function Combined(
         ABI,
         Holomorphic,
         ErrIfFuncWritten,
+        PreallocatedTape,
     }()
     return mode_unsplit
 end

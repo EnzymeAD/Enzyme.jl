@@ -58,7 +58,10 @@ import EnzymeCore:
     NoPrimal,
     needs_primal,
     runtime_activity,
-    strong_zero
+    strong_zero,
+    set_preallocated_tape,
+    clear_preallocated_tape,
+    preallocated_tape
 export Annotation,
     Const,
     Active,
@@ -77,6 +80,8 @@ export Annotation,
     clear_runtime_activity,
     set_strong_zero,
     clear_strong_zero,
+    set_preallocated_tape,
+    clear_preallocated_tape,
     WithPrimal,
     NoPrimal,
     within_autodiff,
@@ -99,6 +104,7 @@ import EnzymeCore:
     autodiff_thunk,
     autodiff_deferred_thunk,
     tape_type,
+    tape_size_thunk,
     make_zero,
     make_zero!,
     remake_zero!
@@ -613,6 +619,48 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         )
     end
 
+    if preallocated_tape(mode)
+        # The derivative takes the memory for its tape from a buffer. Ask for
+        # the size the buffer needs for these arguments, and allocate it here.
+        size_thunk = Enzyme.Compiler.thunk(
+            opt_mi,
+            FA,
+            A,
+            tt′,
+            Val(API.DEM_ReverseModeCombined),
+            Val(width),
+            ModifiedBetween,
+            Val(ReturnPrimal),
+            Val(false),
+            RABI,
+            Val(ErrIfFuncWritten),
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(Compiler.TapeBufferSize)
+        )
+        thunk = Enzyme.Compiler.thunk(
+            opt_mi,
+            FA,
+            A,
+            tt′,
+            Val(API.DEM_ReverseModeCombined),
+            Val(width),
+            ModifiedBetween,
+            Val(ReturnPrimal),
+            Val(false),
+            RABI,
+            Val(ErrIfFuncWritten),
+            Val(RuntimeActivity),
+            Val(StrongZero),
+            Val(Compiler.WithTapeBuffer)
+        )
+        buffer = Vector{UInt8}(undef, max(size_thunk(f, args...), 1))
+        if A0 <: Active
+            args = (args..., Compiler.default_adjoint(rt, Val(width)))
+        end
+        return GC.@preserve buffer thunk(f, args..., Compiler.TapeBuffer(pointer(buffer)))
+    end
+
     thunk = Enzyme.Compiler.thunk(
         opt_mi,
         FA,
@@ -1063,6 +1111,27 @@ result, ∂v, ∂A
 """
 @inline function autodiff_thunk(
         mode::ReverseModeSplit{
+            <:Any,
+            <:Any,
+            <:Any,
+            <:Any,
+            <:Any,
+            <:Any,
+            <:Any,
+            #=Holomorphic=# false,
+        },
+        ::Type{FA},
+        ::Type{A0},
+        args::Vararg{Type{<:Annotation}, Nargs},
+    ) where {FA <: Annotation, A0 <: Annotation, Nargs}
+    tapeopts = Val(preallocated_tape(mode) ? Compiler.WithTapeBuffer : Compiler.NoTapeBuffer)
+    return split_thunk(mode, tapeopts, FA, A0, args...)
+end
+
+# The thunks of a split reverse mode. `tapeopts` selects where the memory for the caches of
+# loops comes from, or the thunk that computes its size (see `Compiler.TapeBufferSize`).
+@inline function split_thunk(
+        mode::ReverseModeSplit{
             ReturnPrimal,
             ReturnShadow,
             RuntimeActivity,
@@ -1074,6 +1143,7 @@ result, ∂v, ∂A
             ErrIfFuncWritten,
             ShadowInit,
         },
+        tapeopts::Val,
         ::Type{FA},
         ::Type{A0},
         args::Vararg{Type{<:Annotation}, Nargs},
@@ -1135,8 +1205,58 @@ result, ∂v, ∂A
         RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        tapeopts
     ) #=ShadowInit=#
+end
+
+"""
+    tape_size_thunk(::ReverseModeSplit, ftype, Activity, argtypes::Type{<:Annotation}...)
+
+For a mode with [`set_preallocated_tape`](@ref), return the two thunks that compute the
+sizes of the buffers that the forward thunk and the reverse thunk of
+[`autodiff_thunk`](@ref) take. Call each with the function and the arguments of the forward
+thunk. Pass each buffer to its thunk as a trailing [`Enzyme.Compiler.TapeBuffer`](@ref).
+The buffer of the forward thunk has to stay valid until the reverse thunk has run; the
+buffer of the reverse thunk is scratch memory for that call.
+
+```jldoctest
+function f(x, n)
+    s = 1.0
+    for i in 1:n
+        s = sin(s) * x[i]
+    end
+    return s
+end
+
+mode = set_preallocated_tape(ReverseSplitNoPrimal)
+types = (Const{typeof(f)}, Active, Duplicated{Vector{Float64}}, Const{Int})
+forward, reverse = autodiff_thunk(mode, types...)
+forward_size, reverse_size = Enzyme.tape_size_thunk(mode, types...)
+
+x = [0.3, 0.4, 0.5]; dx = zero(x)
+args = (Const(f), Duplicated(x, dx), Const(3))
+buffer = Vector{UInt8}(undef, forward_size(args...))
+scratch = Vector{UInt8}(undef, reverse_size(args...))
+GC.@preserve buffer scratch begin
+    tape, = forward(args..., Enzyme.Compiler.TapeBuffer(pointer(buffer)))
+    reverse(args..., 1.0, tape, Enzyme.Compiler.TapeBuffer(pointer(scratch)))
+end
+dx ≈ Enzyme.gradient(Reverse, x -> f(x, 3), x)[1]
+
+# output
+
+true
+```
+"""
+@inline function tape_size_thunk(
+        mode::ReverseModeSplit,
+        ::Type{FA},
+        ::Type{A0},
+        args::Vararg{Type{<:Annotation}, Nargs},
+    ) where {FA <: Annotation, A0 <: Annotation, Nargs}
+    preallocated_tape(mode) || throw(ArgumentError("The mode $mode does not take a cache buffer, see `set_preallocated_tape`"))
+    return split_thunk(mode, Val(Compiler.TapeBufferSize), FA, A0, args...)
 end
 
 """
@@ -1423,7 +1543,8 @@ import .Compiler: remove_innerty, UnknownTapeType
         RABI,
         false, #=errifwritte=#
         RuntimeActivity,
-        StrongZero
+        StrongZero,
+        preallocated_tape(mode) ? Compiler.WithTapeBuffer : Compiler.NoTapeBuffer
     )
 
     if parent_job !== nothing
@@ -1548,6 +1669,7 @@ result, ∂v, ∂A
         ShadowInit,
     }
     @assert RABI == FFIABI
+    tapeopts = Val(preallocated_tape(mode) ? Compiler.WithTapeBuffer : Compiler.NoTapeBuffer)
     width = if Width == 0
         w = same_or_one(1, args...)
         if w == 0
@@ -1586,7 +1708,8 @@ result, ∂v, ∂A
         TapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        tapeopts
     ) #=ShadowInit=#
     adjoint_ptr = Compiler.deferred_codegen(
         FA,
@@ -1600,7 +1723,8 @@ result, ∂v, ∂A
         TapeType,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
-        Val(StrongZero)
+        Val(StrongZero),
+        tapeopts
     ) #=ShadowInit=#
 
     RT = if A2 <: Duplicated && width != 1
@@ -1631,6 +1755,210 @@ result, ∂v, ∂A
     )
     adj_thunk = Compiler.AdjointThunk{Ptr{Cvoid}, FA, rt, TT, width, TapeType}(adjoint_ptr)
     return aug_thunk, adj_thunk
+end
+
+"""
+    autodiff_deferred_tape_size_thunk(::ReverseModeSplit, ftype, Activity, argtypes::Type{<:Annotation}...)
+
+The same as [`tape_size_thunk`](@ref), for the forward thunk of
+[`autodiff_deferred_thunk`](@ref).
+"""
+@inline function autodiff_deferred_tape_size_thunk(
+        mode::ReverseModeSplit{
+            ReturnPrimal,
+            ReturnShadow,
+            RuntimeActivity,
+            StrongZero,
+            Width,
+            ModifiedBetweenT,
+            RABI,
+            #=Holomorphic=# false,
+            ErrIfFuncWritten,
+            ShadowInit,
+        },
+        fa::Type{FA},
+        a2::Type{A2},
+        args::Vararg{Type{<:Annotation}, Nargs},
+    ) where {
+        FA <: Annotation,
+        A2 <: Annotation,
+        ReturnPrimal,
+        ReturnShadow,
+        Width,
+        ModifiedBetweenT,
+        RABI <: ABI,
+        Nargs,
+        ErrIfFuncWritten,
+        RuntimeActivity,
+        StrongZero,
+        ShadowInit,
+    }
+    @assert RABI == FFIABI
+    preallocated_tape(mode) || throw(ArgumentError("The mode does not take a cache buffer, see `set_preallocated_tape`"))
+    width = if Width == 0
+        w = same_or_one(1, args...)
+        if w == 0
+            throw(ErrorException("Cannot differentiate with a batch size of 0"))
+        end
+        w
+    else
+        Width
+    end
+
+    if ModifiedBetweenT === true
+        ModifiedBetween = Val(trues_from_args(Nargs + 1))
+    else
+        ModifiedBetween = Val(ModifiedBetweenT)
+    end
+
+    TT = Tuple{args...}
+
+    rt = if A2 isa UnionAll
+        primal_tt = Tuple{map(eltype, args)...}
+        rt0 = Compiler.primal_return_type(Reverse, eltype(FA), primal_tt)
+        A2{rt0}
+    else
+        A2
+    end
+
+    size_ptr = Compiler.deferred_codegen(
+        FA,
+        rt,
+        TT,
+        Val(API.DEM_ReverseModePrimal),
+        Val(width),
+        ModifiedBetween,
+        Val(ReturnPrimal),
+        Val(ShadowInit),
+        Compiler.UnknownTapeType,
+        Val(ErrIfFuncWritten),
+        Val(RuntimeActivity),
+        Val(StrongZero),
+        Val(Compiler.TapeBufferSize)
+    )
+    reverse_size_ptr = Compiler.deferred_codegen(
+        FA,
+        rt,
+        TT,
+        Val(API.DEM_ReverseModeGradient),
+        Val(width),
+        ModifiedBetween,
+        Val(ReturnPrimal),
+        Val(false),
+        Compiler.UnknownTapeType,
+        Val(ErrIfFuncWritten),
+        Val(RuntimeActivity),
+        Val(StrongZero),
+        Val(Compiler.TapeBufferSize)
+    )
+    return (
+        Compiler.TapeSizeThunk{Ptr{Cvoid}, FA, rt, TT, width}(size_ptr),
+        Compiler.TapeSizeThunk{Ptr{Cvoid}, FA, rt, TT, width}(reverse_size_ptr),
+    )
+end
+
+const tape_size_cache = Dict{UInt, Vector{Ptr{Cvoid}}}()
+
+@inline function tape_size_thunk(
+        parent_job::GPUCompiler.CompilerJob,
+        mode::ReverseModeSplit{
+            ReturnPrimal,
+            ReturnShadow,
+            RuntimeActivity,
+            StrongZero,
+            Width,
+            ModifiedBetweenT,
+            RABI,
+            #=Holomorphic=# false,
+            #=ErrIfFuncWritten=# false,
+            #=ShadowInit=# false,
+        },
+        ::Type{FA},
+        ::Type{A},
+        args::Vararg{Type{<:Annotation}, Nargs},
+    ) where {
+        FA <: Annotation,
+        A <: Annotation,
+        ReturnPrimal,
+        ReturnShadow,
+        Width,
+        ModifiedBetweenT,
+        RABI <: ABI,
+        Nargs,
+        RuntimeActivity,
+        StrongZero,
+    }
+    preallocated_tape(mode) || throw(ArgumentError("The mode does not take a tape buffer, see `set_preallocated_tape`"))
+    width = if Width == 0
+        w = same_or_one(1, args...)
+        if w == 0
+            throw(ErrorException("Cannot differentiate with a batch size of 0"))
+        end
+        w
+    else
+        Width
+    end
+
+    if ModifiedBetweenT === true
+        ModifiedBetween = trues_from_args(1 + length(args))
+    else
+        ModifiedBetween = ModifiedBetweenT
+    end
+
+    TT = Tuple{args...}
+    primal_tt = Tuple{map(eltype, args)...}
+    mi = my_methodinstance(GPUCompiler.get_interpreter(parent_job), eltype(FA), primal_tt)
+
+    target = Compiler.EnzymeTarget()
+    params = Compiler.EnzymeCompilerParams(
+        Tuple{FA, TT.parameters...},
+        API.DEM_ReverseModeGradient,
+        width,
+        Compiler.remove_innerty(A),
+        true,
+        true, #=abiwrap=#
+        ModifiedBetween,
+        ReturnPrimal,
+        false,
+        Compiler.UnknownTapeType,
+        RABI,
+        false, #=errifwritte=#
+        RuntimeActivity,
+        StrongZero,
+        Compiler.TapeBufferSize
+    )
+    # The same, non-top-level compilation as the deferred derivative in a kernel, so that
+    # the size is that of the code which runs on the device (see `tape_type`).
+    target = GPUCompiler.nest_target(target, parent_job.config.target)
+    params = GPUCompiler.nest_params(params, parent_job.config.params)
+    config = GPUCompiler.CompilerConfig(target, params; kernel = false, toplevel = false)
+    job = GPUCompiler.CompilerJob(mi, config)
+
+    key = hash(parent_job, hash(job))
+    lock(tape_cache_lock)
+    ptr = try
+        obj = get(tape_size_cache, key, nothing)
+        if obj === nothing
+            ts_ctx = Compiler.JuliaContext()
+            ctx = Compiler.context(ts_ctx)
+            Compiler.activate(ctx)
+            try
+                mod, meta = GPUCompiler.compile(:llvm, job)
+                obj = Compiler.host_tape_size_functions!(job, mod, LLVM.Function[meta.augmented_primalf, meta.adjointf])
+                tape_size_cache[key] = obj
+            finally
+                Compiler.deactivate(ctx)
+                Compiler.dispose(ts_ctx)
+            end
+        end
+        obj
+    finally
+        unlock(tape_cache_lock)
+    end
+    return (
+        Compiler.TapeSizeThunk{Ptr{Cvoid}, FA, A, TT, width}(ptr[1]),
+        Compiler.TapeSizeThunk{Ptr{Cvoid}, FA, A, TT, width}(ptr[2]),
+    )
 end
 
 include("sugar.jl")
