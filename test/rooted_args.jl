@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, Test, LinearAlgebra
 using StaticArrays
 
 struct T{A, B, C}
@@ -169,4 +169,59 @@ unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
     @test autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(0))[1][1] == 2.0
     @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(0))[1] == 2.0
     @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))
+end
+
+# A struct with one GC pointer and bits fields is passed to a call as a stack
+# buffer holding the bits fields and a separate roots array. Under runtime
+# activity Enzyme can report the buffer as active while the roots are constant,
+# and the shadow of the buffer then lacks the bits fields (Enzyme.jl#4286).
+struct RootedDimsArg{N}
+    data::Vector{ComplexF64}
+    dims::NTuple{N, Int}
+end
+
+rooted_dims_dot(a::RootedDimsArg, b::RootedDimsArg) = dot(a.data, b.data)
+
+const ROOTED_DIMS_SEEN = Any[]
+
+function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(rooted_dims_dot)},
+        ::Type,
+        a::Annotation{<:RootedDimsArg},
+        b::Annotation{<:RootedDimsArg},
+    )
+    for arg in (a, b)
+        push!(ROOTED_DIMS_SEEN, arg isa Const ? (arg.val.dims, arg.val.dims) : (arg.val.dims, arg.dval.dims))
+    end
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? rooted_dims_dot(a.val, b.val) : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function Enzyme.EnzymeRules.reverse(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(rooted_dims_dot)},
+        dret,
+        tape,
+        a::Annotation{<:RootedDimsArg},
+        b::Annotation{<:RootedDimsArg},
+    )
+    return (nothing, nothing)
+end
+
+rooted_dims_phases(x, r) = (rooted_dims_dot.(r[1], x[1]), rooted_dims_dot.(r[2], x[2]))
+function rooted_dims_total(x, r)
+    p1, p2 = rooted_dims_phases(x, r)
+    return real(sum(p1) + sum(p2))
+end
+
+@testset "Rule shadow of rooted argument keeps bits fields" begin
+    r = ([RootedDimsArg(randn(ComplexF64, 4), (2, 2))], [RootedDimsArg(randn(ComplexF64, 8), (2, 2, 2))])
+    x = ([RootedDimsArg(randn(ComplexF64, 4), (2, 2))], [RootedDimsArg(randn(ComplexF64, 8), (2, 2, 2))])
+    empty!(ROOTED_DIMS_SEEN)
+    autodiff(set_runtime_activity(Reverse), rooted_dims_total, Active, Duplicated(x, Enzyme.make_zero(x)), Const(r))
+    @test length(ROOTED_DIMS_SEEN) == 4
+    for (dims, ddims) in ROOTED_DIMS_SEEN
+        @test dims == ddims
+    end
 end

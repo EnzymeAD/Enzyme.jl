@@ -451,6 +451,14 @@ function enzyme_custom_setup_args(
                 any_active_data = false
             end
 
+            if roots_activep != activep && roots_activep == API.DFT_CONSTANT && !any_active
+                # The non-rooted fields hold only inactive data, so the activity of the
+                # argument is that of its roots. Enzyme may still report the by-ref memory
+                # as non-constant, in which case its shadow need not hold those fields.
+                activep = roots_activep
+                any_active_data = false
+            end
+
             if roots_activep != activep && !kwarg_inactive
                 if roots_activep == API.DFT_CONSTANT
                     runtime_activity = API.EnzymeGradientUtilsGetRuntimeActivity(gutils) != 0
