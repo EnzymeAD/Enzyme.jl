@@ -356,3 +356,87 @@ end
         @test byvalue_ptr_truetype(Float64, 8) == "!{!\"Float@double\", $I 0}"
     end
 end
+
+primitive type CustomPrimInt <: Integer 32 end
+
+struct CustomStructInt <: Integer
+    x::Int
+    y::Float64
+end
+
+mutable struct CustomMutableInt <: Integer
+    x::Int
+end
+
+struct ParamInt{T} <: Integer
+    x::T
+end
+
+struct AbstractIntVecMonomial
+    α::AbstractVector{Integer}
+end
+
+function eval_monomial_like(x::Vector{Float64}, m::AbstractIntVecMonomial)
+    acc = 0.0
+    α = m.α
+    for i in eachindex(x)
+        acc += x[i] * Float64(α[i]::Int)
+    end
+    return acc
+end
+
+@testset "Abstract and non-primitive Integer/Enum TypeTrees" begin
+    @test tt(Int) == "{[-1]:Integer}"
+    @test tt(Bool) == "{[-1]:Integer}"
+    @test tt(MyEnum) == "{[-1]:Integer}"
+    @test tt(CustomPrimInt) == "{[-1]:Integer}"
+
+    for T in (Integer, Signed, Unsigned, Enum, Enum{Int32}, Union{Int, BigInt}, Union{Int32, Int64}, ParamInt)
+        @test tt(T) == "{}"
+        @test tt(Ptr{T}) == "{[-1]:Pointer}"
+    end
+
+    @static if VERSION < v"1.11-"
+        for T in (Integer, Signed, Unsigned, Enum, Enum{Int32}, Union{Int, BigInt}, ParamInt)
+            @test tt(Vector{T}) == tt(Vector{Any})
+        end
+    else
+        for T in (Integer, Signed, Unsigned, Enum, Enum{Int32}, Union{Int, BigInt}, ParamInt)
+            @test tt(Memory{T}) == tt(Memory{Any})
+            @test tt(MemoryRef{T}) == tt(MemoryRef{Any})
+            @test tt(Vector{T}) == tt(Vector{Any})
+        end
+        @test tt(Memory{Union{Int32, Int64}}) == tt(Memory{Union{Float64, Int64}})
+    end
+
+    # Composite / mutable subtypes of Integer must inspect their fields rather than assuming DT_Integer
+    @test Enzyme.get_offsets(CustomStructInt) == [
+        (API.DT_Integer, 0),
+        (API.DT_Double, Int(fieldoffset(CustomStructInt, 2))),
+    ]
+    @test Enzyme.get_offsets(BigInt) == [
+        (API.DT_Integer, 0),
+        (API.DT_Integer, Int(fieldoffset(BigInt, 2))),
+        (API.DT_Pointer, Int(fieldoffset(BigInt, 3))),
+    ]
+    @test occursin("Pointer", tt(BigInt))
+    @test occursin("Float@double", tt(CustomStructInt))
+    for T in (BigInt, CustomStructInt, CustomMutableInt)
+        @test !isempty(tt(Vector{T}))
+    end
+
+    for T in (Integer, Signed, Enum, Enum{Int32}, Union{}, Union{Int, BigInt}, ParamInt)
+        @test Enzyme.get_offsets(T) == ((API.DT_Pointer, 0),)
+    end
+    @test Enzyme.get_offsets(CustomPrimInt) == ((API.DT_Integer, 0),)
+
+    # End-to-end autodiff with a struct holding Vector{Integer}
+    m = AbstractIntVecMonomial(Integer[2, 3])
+    x = [4.0, 5.0]
+    dx = zeros(2)
+    autodiff(Reverse, eval_monomial_like, Active, Duplicated(x, dx), Const(m))
+    @test dx == [2.0, 3.0]
+
+    res = autodiff(Forward, eval_monomial_like, Duplicated(x, [1.0, 0.5]), Const(m))
+    @test res[1] == 3.5
+end

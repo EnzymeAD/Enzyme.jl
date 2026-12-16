@@ -209,8 +209,11 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             return AnyState
         end
 
+        # The generators that run this analysis run in the world Enzyme was loaded in. Call
+        # `eltype` in the world of the compilation too, to see the method of the package
+        # that defines `T`, and not the `Any` fallback.
         if active_reg_inner(
-                eltype(T),
+                Core._call_in_world_total(world, eltype, T),
                 seen,
                 world,
                 justActive,

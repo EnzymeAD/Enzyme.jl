@@ -689,3 +689,159 @@ end
         @test res[2] ≈ 2fd
     end
 end
+
+@testset "Cholesky ldiv! forward with NoNeed return" begin
+    for uplo in (:U, :L), m in (0, 3)
+        n = 3
+        A0 = [1.4 0.2 -0.1; 0.3 1.2 0.4; -0.2 0.1 1.5]
+        C = cholesky(Symmetric(A0' * A0 + n * I, uplo))
+        dC1 = Cholesky([0.1 -0.2 0.3; 0.4 0.2 -0.1; -0.3 0.5 0.2], C.uplo, 0)
+        dC2 = Cholesky(2 .* dC1.factors, C.uplo, 0)
+        B = m == 0 ? [0.5, -1.0, 0.3] : [0.5 -0.2 0.1; -1.0 0.4 0.7; 0.3 0.8 -0.5]
+        dB1 = m == 0 ? [-0.2, 0.4, 0.1] : [-0.2 0.3 -0.4; 0.4 -0.1 0.2; 0.1 0.5 -0.3]
+        dB2 = 2 .* dB1
+
+        # Const factorization
+        Xref, dXref = copy(B), copy(dB1)
+        autodiff(Forward, ldiv!, Duplicated, Const(C), Duplicated(Xref, dXref))
+        X, dX = copy(B), copy(dB1)
+        ret = autodiff(Forward, ldiv!, Const(C), Duplicated(X, dX))
+        @test ret[1] === dX
+        @test X ≈ Xref
+        @test dX ≈ dXref
+
+        # Active factorization, width 1 (omitting return activity selects DuplicatedNoNeed)
+        Xref, dXref = copy(B), copy(dB1)
+        autodiff(Forward, ldiv!, Duplicated, Duplicated(C, dC1), Duplicated(Xref, dXref))
+        X, dX = copy(B), copy(dB1)
+        ret = autodiff(Forward, ldiv!, Duplicated(C, dC1), Duplicated(X, dX))
+        @test ret[1] === dX
+        @test X ≈ Xref
+        @test dX ≈ dXref
+
+        # Active factorization, batch width 2 (omitting return activity selects BatchDuplicatedNoNeed)
+        Xref, dXref1, dXref2 = copy(B), copy(dB1), copy(dB2)
+        autodiff(Forward, ldiv!, BatchDuplicated, BatchDuplicated(C, (dC1, dC2)), BatchDuplicated(Xref, (dXref1, dXref2)))
+        X, dX1, dX2 = copy(B), copy(dB1), copy(dB2)
+        ret = autodiff(Forward, ldiv!, BatchDuplicated(C, (dC1, dC2)), BatchDuplicated(X, (dX1, dX2)))
+        @test Tuple(ret[1]) === (dX1, dX2)
+        @test X ≈ Xref
+        @test dX1 ≈ dXref1
+        @test dX2 ≈ dXref2
+    end
+end
+
+@testset "Cholesky ldiv! forward runtime activity and shadow uplo" begin
+    for uplo in (:U, :L), m in (0, 2)
+        A0 = Float64[2.2 -0.3 0.1; 0.4 1.8 -0.2; -0.1 0.5 2.5]
+        A = A0' * A0 + 2I
+        C = cholesky(Symmetric(A, uplo))
+        dF = Float64[0.2 -0.1 0.3; 0.4 -0.2 0.1; -0.3 0.2 0.5]
+        B0 = m == 0 ? Float64[1.0, -0.5, 0.25] : Float64[1.0 0.2; -0.5 0.8; 0.25 -0.4]
+        dB0 = m == 0 ? Float64[-0.2, 0.3, 0.1] : Float64[-0.2 0.4; 0.3 -0.1; 0.1 0.5]
+
+        # Mismatched shadow `uplo` metadata must still read the primal's triangle.
+        other_uplo = C.uplo == 'U' ? 'L' : 'U'
+        B_ref, dB_ref = copy(B0), copy(dB0)
+        autodiff(ForwardWithPrimal, Const(ldiv!), Duplicated, Duplicated(C, Cholesky(copy(dF), C.uplo, 0)), Duplicated(B_ref, dB_ref))
+        B_mis, dB_mis = copy(B0), copy(dB0)
+        autodiff(
+            ForwardWithPrimal,
+            Const(ldiv!),
+            Duplicated,
+            Duplicated(C, Cholesky(copy(dF), other_uplo, 0)),
+            Duplicated(B_mis, dB_mis),
+        )
+        @test B_mis ≈ B_ref
+        @test dB_mis ≈ dB_ref
+
+        # Runtime activity: aliased factor shadow behaves like Const(C).
+        B_ca, dB_ca = copy(B0), copy(dB0)
+        autodiff(ForwardWithPrimal, Const(ldiv!), Duplicated, Const(C), Duplicated(B_ca, dB_ca))
+        B_ra, dB_ra = copy(B0), copy(dB0)
+        autodiff(set_runtime_activity(ForwardWithPrimal), Const(ldiv!), Duplicated, Duplicated(C, C), Duplicated(B_ra, dB_ra))
+        @test B_ra ≈ B_ca
+        @test dB_ra ≈ dB_ca
+
+        # Runtime activity: aliased RHS shadow leaves RHS equal to primal solution.
+        B_rb = copy(B0)
+        autodiff(
+            set_runtime_activity(ForwardWithPrimal),
+            Const(ldiv!),
+            Duplicated,
+            Duplicated(C, Cholesky(copy(dF), C.uplo, 0)),
+            Duplicated(B_rb, B_rb),
+        )
+        @test B_rb ≈ B_ca
+    end
+end
+
+@testset "Complex triangular ldiv! reverse with overwritten inputs and runtime activity" begin
+    function fwd_grad(f, M0, B0)
+        gM = zeros(ComplexF64, size(M0))
+        gB = zeros(ComplexF64, size(B0))
+        for (X0, gX, isM) in ((M0, gM, true), (B0, gB, false))
+            for i in eachindex(X0)
+                dX = zeros(ComplexF64, size(X0))
+                dX[i] = 1.0
+                r = if isM
+                    autodiff(Forward, Const(f), Duplicated(copy(M0), dX), Const(copy(B0)))[1]
+                else
+                    autodiff(Forward, Const(f), Const(copy(M0)), Duplicated(copy(B0), dX))[1]
+                end
+                dX[i] = im
+                imv = if isM
+                    autodiff(Forward, Const(f), Duplicated(copy(M0), dX), Const(copy(B0)))[1]
+                else
+                    autodiff(Forward, Const(f), Const(copy(M0)), Duplicated(copy(B0), dX))[1]
+                end
+                gX[i] = r + im * imv
+            end
+        end
+        return gM, gB
+    end
+
+    for T in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular),
+            sizeB in ((3,), (3, 2))
+        M0 = ComplexF64[
+            2.1 + 0.3im -0.4 + 0.2im 0.1 - 0.5im
+            0.3 + 0.1im 1.9 - 0.2im -0.2 + 0.4im
+            -0.1 + 0.6im 0.5 - 0.1im 2.4 + 0.2im
+        ]
+        B0 = sizeB == (3,) ? ComplexF64[1.0 - 0.2im, -0.5 + 0.7im, 0.3 + 0.4im] :
+            ComplexF64[1.0 - 0.2im 0.2 + 0.9im; -0.5 + 0.7im -0.8 + 0.1im; 0.3 + 0.4im 0.6 - 0.3im]
+        W = conj.(B0) .* 0.5 .+ ComplexF64(0.1, -0.2)
+        function f_ow(M, B)
+            Y = fill(ComplexF64(7.0, -3.0), size(B))
+            ldiv!(Y, T(M), B)
+            s = sum(real, W .* Y)
+            # Overwrite both Y and M after ldiv! so both must be cached properly.
+            Y .= ComplexF64(-9.0, 4.0)
+            M .= ComplexF64(5.0, -2.0)
+            return s
+        end
+        gM_ref, gB_ref = fwd_grad(f_ow, M0, B0)
+        dM = zeros(ComplexF64, size(M0))
+        dB = zeros(ComplexF64, size(B0))
+        autodiff(Reverse, Const(f_ow), Active, Duplicated(copy(M0), dM), Duplicated(copy(B0), dB))
+        @test dM ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
+        @test dB ≈ gB_ref atol = 1.0e-10 rtol = 1.0e-10
+
+        # Runtime activity: aliasing shadow with primal must leave the aliased input untouched.
+        M_rt = copy(M0)
+        B_rt = copy(B0)
+        Y_rt = similar(B0)
+        dY_rt = conj.(W)
+        dM_rt = zeros(ComplexF64, size(M0))
+        autodiff(
+            set_runtime_activity(Reverse),
+            Const(ldiv!),
+            Const,
+            Duplicated(Y_rt, dY_rt),
+            Duplicated(T(M_rt), T(dM_rt)),
+            Duplicated(B_rt, B_rt),
+        )
+        @test B_rt == B0
+        @test dM_rt ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
+    end
+end

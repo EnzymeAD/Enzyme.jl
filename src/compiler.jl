@@ -6809,8 +6809,22 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     disableFallback = String[]
 
-    ForwardModeDerivatives =
-        ("nrm2", "dot", "gemm", "gemv", "axpy", "copy", "scal", "symv", "symm", "syrk", "potrf")
+    ForwardModeDerivatives = (
+        "nrm2",
+        "dot",
+        "gemm",
+        "gemv",
+        "axpy",
+        "copy",
+        "scal",
+        "symv",
+        "symm",
+        "trmv",
+        "syrk",
+        "trmm",
+        "trsm",
+        "potrf",
+    )
     ReverseModeDerivatives = (
         "nrm2",
         "dot",
@@ -6824,7 +6838,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         "trmv",
         "syrk",
         "trmm",
-        # "trsm", Not actually implemented yet
+        "trsm",
         "potrf",
     )
     ForwardModeTypes = ("s", "d", "c", "z")

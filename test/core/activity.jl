@@ -104,13 +104,37 @@ end
 end
 
 # A pointer type from a package, with a method for `is_mutable_array` (for example, in a
-# package extension). These methods are newer than the generator of `active_reg_nothrow`.
+# package extension), as CUDA's `CuPtr` when Enzyme is loaded before CUDA. These methods,
+# and the package's `eltype`, are newer than the generator of `active_reg_nothrow`
+# (EnzymeAD/Enzyme.jl#3806).
 primitive type ExtDevPtr{T} 64 end
 Base.eltype(::Type{<:ExtDevPtr{T}}) where {T} = T
 Enzyme.Compiler.is_mutable_array(::Type{<:ExtDevPtr}) = true
 
+# The device memory of an array: an immutable holder of a pointer to nothing.
+struct ExtDevMem
+    ptr::ExtDevPtr{Nothing}
+    len::Int
+end
+mutable struct ExtDevArr
+    mem::ExtDevMem
+end
+
 @testset "is_mutable_array methods from a newer world" begin
+    # The generated function sees the package's `eltype`, not the `Any` fallback.
+    @test Enzyme.Compiler.active_reg_nothrow(ExtDevPtr{Nothing}) == Enzyme.Compiler.AnyState
     @test Enzyme.Compiler.active_reg_nothrow(ExtDevPtr{Float64}) == Enzyme.Compiler.DupState
+    @test Enzyme.Compiler.guaranteed_const(ExtDevMem)
+    @test Enzyme.Compiler.active_reg(ExtDevPtr{Nothing}, Base.get_world_counter()) == Enzyme.Compiler.AnyState
+    @test Enzyme.Compiler.active_reg(ExtDevMem, Base.get_world_counter()) == Enzyme.Compiler.AnyState
+
+    # So the pointer is left alone when the holder is zeroed in place.
+    ptr = reinterpret(ExtDevPtr{Nothing}, UInt64(0x1234))
+    arr = ExtDevArr(ExtDevMem(ptr, 4))
+    Enzyme.make_zero!(arr)
+    @test arr.mem.ptr === ptr
+    Enzyme.remake_zero!(arr)
+    @test arr.mem.ptr === ptr
 end
 
 mutable struct InactiveScopedBox

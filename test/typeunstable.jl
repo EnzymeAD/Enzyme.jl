@@ -510,3 +510,309 @@ end
     @test dx ≈ 1 ./ x
     @test (@allocated sum_log_gradient!(dx, x)) == 0
 end
+
+struct Box4266
+    u::Vector{Float64}
+    n::Int
+end
+
+mutable struct Mut4266
+    x::Float64
+    y::Int
+end
+
+mutable struct MutAny4266
+    x::Float64
+    y::Any
+end
+
+struct ActiveBox4266
+    x::Float64
+    n::Int
+end
+
+struct AnyBox4266
+    x::Any
+    n::Int
+end
+
+@noinline get_field_4266(s, name) = getfield(s, name)
+
+# Whether `x` is a `T` or holds one in a field, like a tape does: a tape with
+# garbage collected values is a `NamedTuple`.
+tape_holds_4266(x, ::Type{T}) where {T} =
+    x isa T || any(i -> isdefined(x, i) && tape_holds_4266(getfield(x, i), T), 1:nfields(x))
+
+@noinline function getfield_gc_box_4266(x::Vector{Float64}, s::Symbol)
+    b = Box4266(2.0 .* x, 1)
+    return getfield(b, s)
+end
+
+@noinline function nthfield_gc_box_4266(x::Vector{Float64}, i::Int)
+    b = Box4266(2.0 .* x, 1)
+    return getfield(b, i)
+end
+
+const FIELD_4266 = Ref{Any}(:u)
+const MUT_FIELD_4266 = Ref{Any}(:x)
+
+function getproperty_gc_box_4266(x::Vector{Float64})
+    b = Box4266(2.0 .* x, 1)
+    y = getproperty(b, FIELD_4266[])::Vector{Float64}
+    return sum(y)
+end
+
+function get_boxed_struct_4266(x::Vector{Float64})
+    return sum(get_field_4266(Box4266(2.0 .* x, 1), FIELD_4266[])::Vector{Float64})
+end
+
+function get_active_box_4266(x::Float64)
+    return (get_field_4266(ActiveBox4266(2.0 * x, 1), MUT_FIELD_4266[])::Float64) * 3.0
+end
+
+function get_any_box_4266(x::Vector{Float64})
+    return sum(get_field_4266(AnyBox4266(2.0 .* x, 1), MUT_FIELD_4266[])::Vector{Float64})
+end
+
+function get_any_box_float_4266(x::Float64)
+    return (get_field_4266(AnyBox4266(2.0 * x, 1), MUT_FIELD_4266[])::Float64) * 3.0
+end
+
+function get_const_obj_4266(x::Float64, cm::Mut4266, sym::Symbol)
+    return x * (get_field_4266(cm, sym)::Float64)
+end
+
+@noinline function get_mut_load_4266(arr::Vector{Mut4266}, name)
+    m = arr[1]
+    arr[1] = Mut4266(0.0, 0)
+    return getfield(m, name)
+end
+
+@noinline function get_mut_any_load_4266(arr::Vector{MutAny4266}, name)
+    m = arr[1]
+    arr[1] = MutAny4266(0.0, nothing)
+    return getfield(m, name)
+end
+
+function call_mut_load_4266(arr::Vector{Mut4266})
+    return (get_mut_load_4266(arr, MUT_FIELD_4266[])::Float64) * 3.0
+end
+
+@noinline function store_mut_load_4266!(out::Vector{Any}, arr::Vector{Mut4266}, name)
+    m = arr[1]
+    arr[1] = Mut4266(0.0, 0)
+    out[1] = getfield(m, name)
+    return nothing
+end
+
+function call_store_mut_load_4266(arr::Vector{Mut4266})
+    out = Vector{Any}(undef, 1)
+    store_mut_load_4266!(out, arr, MUT_FIELD_4266[])
+    return (out[1]::Float64) * 2.5
+end
+
+@noinline function get_union_4266(cond::Bool, arr::Vector{Mut4266}, x::Vector{Float64}, name)
+    obj = if cond
+        m = arr[1]
+        arr[1] = Mut4266(0.0, 0)
+        m
+    else
+        Box4266(2.0 .* x, 1)
+    end
+    return getfield(obj, name)
+end
+
+@testset "Issue 4266 getfield/nthfield reverse rules and diffuse" begin
+    x = [1.0, 2.0, 3.0]
+
+    dx = zero(x)
+    fwd, rev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(getfield_gc_box_4266)},
+        Duplicated,
+        Duplicated{Vector{Float64}},
+        Const{Symbol},
+    )
+    tape, prim, shad = fwd(Const(getfield_gc_box_4266), Duplicated(x, dx), Const(:u))
+    @test prim == [2.0, 4.0, 6.0]
+    shad .= 1.0
+    rev(Const(getfield_gc_box_4266), Duplicated(x, dx), Const(:u), tape)
+    @test dx ≈ [2.0, 2.0, 2.0]
+
+    dx = zero(x)
+    fwd2, rev2 = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(nthfield_gc_box_4266)},
+        Duplicated,
+        Duplicated{Vector{Float64}},
+        Const{Int},
+    )
+    tape2, prim2, shad2 = fwd2(Const(nthfield_gc_box_4266), Duplicated(x, dx), Const(1))
+    @test prim2 == [2.0, 4.0, 6.0]
+    shad2 .= 1.0
+    rev2(Const(nthfield_gc_box_4266), Duplicated(x, dx), Const(1), tape2)
+    @test dx ≈ [2.0, 2.0, 2.0]
+
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, getproperty_gc_box_4266, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 2.0, 2.0]
+
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, get_boxed_struct_4266, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 2.0, 2.0]
+
+    # Statically non-active struct fields skip the reverse getfield call and tape
+    # (preserving Enzyme#4104: the GC box shadow is not kept for reverse).
+    gfwd, grev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(get_field_4266)},
+        Duplicated,
+        Duplicated{Box4266},
+        Const{Symbol},
+    )
+    sb = Box4266(copy(x), 1)
+    dsb = Box4266(zero(x), 0)
+    gtape, gprim, gshad = gfwd(Const(get_field_4266), Duplicated(sb, dsb), Const(:u))
+    @test gprim === sb.u
+    @test gshad === dsb.u
+    @test !tape_holds_4266(gtape, Box4266)
+    gshad .= 1.0
+    grev(Const(get_field_4266), Duplicated(sb, dsb), Const(:u), gtape)
+    @test dsb.u ≈ [1.0, 1.0, 1.0]
+
+    # Active-field immutable box and two-field Any-typed GC box (both Vector and Float64)
+    @test Enzyme.autodiff(Reverse, get_active_box_4266, Active, Active(4.0))[1][1] ≈ 6.0
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, get_any_box_4266, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 2.0, 2.0]
+    @test Enzyme.autodiff(Reverse, get_any_box_float_4266, Active, Active(4.0))[1][1] ≈ 6.0
+
+    # Overwritten load with active field: diffuse must cache the loaded shadow
+    m0 = Mut4266(2.0, 1)
+    dm0 = Mut4266(0.0, 0)
+    arr = [m0]
+    darr = [dm0]
+    Enzyme.autodiff(Reverse, call_mut_load_4266, Active, Duplicated(arr, darr))
+    @test dm0.x ≈ 3.0
+
+    m0 = Mut4266(2.0, 1)
+    dm0 = Mut4266(0.0, 0)
+    arr = [m0]
+    darr = [dm0]
+    Enzyme.autodiff(Reverse, call_store_mut_load_4266, Active, Duplicated(arr, darr))
+    @test dm0.x ≈ 2.5
+
+    m0 = Mut4266(2.0, 1)
+    dm0 = Mut4266(0.0, 0)
+    arr = [m0]
+    darr = [dm0]
+    mfwd, mrev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(get_mut_load_4266)},
+        Duplicated,
+        Duplicated{Vector{Mut4266}},
+        Const{Int},
+    )
+    mtape, mprim, mshad = mfwd(Const(get_mut_load_4266), Duplicated(arr, darr), Const(1))
+    @test mprim == 2.0
+    mshad[] = 4.0
+    mrev(Const(get_mut_load_4266), Duplicated(arr, darr), Const(1), mtape)
+    @test dm0.x ≈ 4.0
+
+    # Union of non-active GC box and active overwritten-load mutable struct
+    ufwd, urev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(get_union_4266)},
+        Duplicated,
+        Const{Bool},
+        Duplicated{Vector{Mut4266}},
+        Duplicated{Vector{Float64}},
+        Const{Symbol},
+    )
+    m0 = Mut4266(5.0, 1)
+    dm0 = Mut4266(0.0, 0)
+    dx = zero(x)
+    utape1, uprim1, ushad1 = ufwd(Const(get_union_4266), Const(true), Duplicated([m0], [dm0]), Duplicated(x, dx), Const(:x))
+    @test uprim1 == 5.0
+    ushad1[] = 7.0
+    urev(Const(get_union_4266), Const(true), Duplicated([m0], [dm0]), Duplicated(x, dx), Const(:x), utape1)
+    @test dm0.x ≈ 7.0
+    @test dx == [0.0, 0.0, 0.0]
+
+    m0 = Mut4266(5.0, 1)
+    dm0 = Mut4266(0.0, 0)
+    dx = zero(x)
+    utape2, uprim2, ushad2 = ufwd(Const(get_union_4266), Const(false), Duplicated([m0], [dm0]), Duplicated(x, dx), Const(:u))
+    @test uprim2 == [2.0, 4.0, 6.0]
+    ushad2 .= 1.0
+    urev(Const(get_union_4266), Const(false), Duplicated([m0], [dm0]), Duplicated(x, dx), Const(:u), utape2)
+    @test dx ≈ [2.0, 2.0, 2.0]
+    @test dm0.x == 0.0
+
+    # Constant object skips reverse safely (two-field struct so getfield stays dynamic)
+    cfwd, crev = Enzyme.autodiff_thunk(
+        set_runtime_activity(ReverseSplitWithPrimal),
+        Const{typeof(get_field_4266)},
+        Duplicated,
+        Const{MutAny4266},
+        Const{Symbol},
+    )
+    cm_any = MutAny4266(2.0, nothing)
+    ctape, cprim, cshad = cfwd(Const(get_field_4266), Const(cm_any), Const(:x))
+    @test cprim == 2.0
+    @test !tape_holds_4266(ctape, MutAny4266)
+    crev(Const(get_field_4266), Const(cm_any), Const(:x), ctape)
+    @test cm_any.x == 2.0
+
+    cm = Mut4266(2.5, 1)
+    @test Enzyme.autodiff(Reverse, get_const_obj_4266, Active, Active(3.0), Const(cm), Const(:x))[1][1] ≈ 2.5
+
+    # Batched split mode (non-active box and active overwritten load)
+    dx1 = zero(x)
+    dx2 = zero(x)
+    bfwd, brev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(getfield_gc_box_4266)},
+        BatchDuplicated,
+        BatchDuplicated{Vector{Float64}, 2},
+        Const{Symbol},
+    )
+    btape, bprim, bshad = bfwd(
+        Const(getfield_gc_box_4266),
+        BatchDuplicated(x, (dx1, dx2)),
+        Const(:u),
+    )
+    @test bprim == [2.0, 4.0, 6.0]
+    bshad[1] .= 1.0
+    bshad[2] .= 3.0
+    brev(Const(getfield_gc_box_4266), BatchDuplicated(x, (dx1, dx2)), Const(:u), btape)
+    @test dx1 ≈ [2.0, 2.0, 2.0]
+    @test dx2 ≈ [6.0, 6.0, 6.0]
+
+    m0 = MutAny4266(2.0, nothing)
+    dm1 = MutAny4266(0.0, nothing)
+    dm2 = MutAny4266(0.0, nothing)
+    bmfwd, bmrev = Enzyme.autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(get_mut_any_load_4266)},
+        BatchDuplicated,
+        BatchDuplicated{Vector{MutAny4266}, 2},
+        Const{Symbol},
+    )
+    bmtape, bmprim, bmshad = bmfwd(
+        Const(get_mut_any_load_4266),
+        BatchDuplicated([m0], ([dm1], [dm2])),
+        Const(:x),
+    )
+    @test bmprim == 2.0
+    bmshad[1][] = 1.5
+    bmshad[2][] = 4.5
+    bmrev(
+        Const(get_mut_any_load_4266),
+        BatchDuplicated([m0], ([dm1], [dm2])),
+        Const(:x),
+        bmtape,
+    )
+    @test dm1.x ≈ 1.5
+    @test dm2.x ≈ 4.5
+end

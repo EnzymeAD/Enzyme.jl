@@ -564,3 +564,26 @@ bottom_ghost_union_caller(x, c) = bottom_ghost_union_ret(c) === Union{} ? x * x 
         @test res[2] ≈ (c == 0 ? 9.0 : 3.0)
     end
 end
+
+struct RootedSretLifetime
+    v::Vector{Float64}
+    t::NTuple{2, Int}
+end
+
+@noinline rooted_sret_lifetime(x) = RootedSretLifetime(x, (length(x), 2))
+# The caller's sret buffer has an `llvm.lifetime.start` marker.
+@noinline rooted_sret_lifetime_caller(x, i) = rooted_sret_lifetime(x).t[i] == 2
+rooted_sret_lifetime_branch(x, i) = rooted_sret_lifetime_caller(x, i) ? sum(x) : 2 * sum(x)
+
+@testset "Lifetime markers of an sret buffer replaced by enzyme-fixup-julia" begin
+    # Since LLVM 22 the pass turns the markers of a buffer it replaces into calls of the
+    # `llvm.enzyme.lifetime_start/end` placeholders, which must not reach the JIT.
+    x = ones(4)
+    for i in 1:2
+        dx = zero(x)
+        autodiff(Reverse, rooted_sret_lifetime_branch, Active, Duplicated(x, dx), Const(i))
+        @test dx == fill(i == 2 ? 1.0 : 2.0, 4)
+        res = autodiff(Forward, rooted_sret_lifetime_branch, Duplicated(x, ones(4)), Const(i))
+        @test res[1] ≈ (i == 2 ? 4.0 : 8.0)
+    end
+end

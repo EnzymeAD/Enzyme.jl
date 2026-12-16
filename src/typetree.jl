@@ -62,11 +62,14 @@ end
 @inline function typetree_primitive(t)
     return nothing
 end
+@inline function typetree_primitive(::Type{Union{}})
+    return nothing
+end
 @inline function typetree_primitive(::Type{T}) where {T <: Integer}
-    return API.DT_Integer
+    return Base.isprimitivetype(T) ? API.DT_Integer : nothing
 end
 @inline function typetree_primitive(::Type{T}) where {T <: Enum}
-    return API.DT_Integer
+    return Base.isprimitivetype(T) ? API.DT_Integer : nothing
 end
 @inline function typetree_primitive(::Type{Char})
     return API.DT_Integer
@@ -110,9 +113,10 @@ For some types the result is one pointer at offset 0, and `get_offsets` does not
 the fields. Examples are `String` and `DataType`. See [`is_reference_typetree`](@ref).
 """
 function get_offsets(@nospecialize(T::Type))
-    for sT in (Integer, Enum, TypeTreePrimitives...)
-        if T <: sT
-            return ((typetree_primitive(T), 0),)
+    if Base.isprimitivetype(T)
+        p = typetree_primitive(T)
+        if p !== nothing
+            return ((p, 0),)
         end
     end
     for sT in (DataType, AbstractString)
@@ -134,6 +138,10 @@ function get_offsets(@nospecialize(T::Type))
         if T <: sT
             return ((API.DT_Pointer, 0),)
         end
+    end
+
+    if Base.isabstracttype(T) || T isa UnionAll || (T isa Union && !allocatedinline(T))
+        return ((API.DT_Pointer, 0),)
     end
 
     @assert !(T <: AbstractFloat)
@@ -379,12 +387,6 @@ function typetree_in_world(world::UInt, @nospecialize(T::Type), ctx, dl, seen::T
     return Core._call_in_world_total(world, typetree, T, ctx, dl, seen)::TypeTree
 end
 
-function typetree_inner(::Type{<:Integer}, ctx, dl, seen::TypeTreeTable)
-    return TypeTree(API.DT_Integer, -1, ctx)
-end
-function typetree_inner(::Type{<:Enum}, ctx, dl, seen::TypeTreeTable)
-    return TypeTree(API.DT_Integer, -1, ctx)
-end
 for sT in TypeTreePrimitives
     @eval function typetree_inner(::Type{$sT}, ctx, dl, seen::TypeTreeTable)
         return TypeTree($(typetree_primitive(sT)), -1, ctx)
@@ -518,6 +520,10 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         return TypeTree()
     end
 
+    if Base.isprimitivetype(T) && (T <: Integer || T <: Enum)
+        return TypeTree(API.DT_Integer, -1, ctx)
+    end
+
     if T === Tuple
         return TypeTree()
     end
@@ -568,8 +574,10 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
             Int(fieldoffset(T, f + 1))
         end
 
-        # Fill in padding gaps with Anything, unless subT was an integer or Enum
-        padding_T = (subT <: Integer || subT <: Enum) ? API.DT_Integer : API.DT_Anything
+        # Fill in padding gaps with Anything, unless subT was a primitive integer or Enum
+        padding_T =
+            (Base.isprimitivetype(subT) && (subT <: Integer || subT <: Enum)) ? API.DT_Integer :
+            API.DT_Anything
         for i in endbytes:(nextbytes - 1)
             merge!(tt, TypeTree(padding_T, i, ctx))
         end
