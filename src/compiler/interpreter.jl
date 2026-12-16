@@ -122,6 +122,10 @@ function get_rule_signatures(f, TT, world)
     end
 end
 
+# Whether the rules an interpreter uses (`nothing`: it uses none of this kind) are other than
+# those the results in its cache were made with (`nothing`: none were yet).
+rules_changed(rules, last) = rules !== nothing && last !== nothing && !rule_sigs_equal(rules, last)
+
 function rule_sigs_equal(a, b)
     if length(a) != length(b)
         return false
@@ -135,9 +139,9 @@ function rule_sigs_equal(a, b)
     return true
 end
 
-const LastFwdWorld = Ref(Base.IdSet{Type}())
-const LastRevWorld = Ref(Base.IdSet{Type}())
-const LastInaWorld = Ref(Base.IdSet{Type}())
+# Before Julia 1.11: for each private inference cache, the rules (forward, reverse, inactive)
+# its results were made with.
+const LastRuleWorlds = IdDict{Any, Any}()
 
 function EnzymeInterpreter(
         cache_or_token,
@@ -180,31 +184,20 @@ function EnzymeInterpreter(
         end
 
         cache_or_token = cache_or_token::CodeCache
-        invalid = false
-        lock(InterpreterLock) do
-            if forward_rules
-                if !rule_sigs_equal(fwdrules, LastFwdWorld[])
-                    LastFwdWorld[] = fwdrules
-                    invalid = true
-                end
-            end
-            if reverse_rules
-                if !rule_sigs_equal(revrules, LastRevWorld[])
-                    LastRevWorld[] = revrules
-                    invalid = true
-                end
-            end
-
-            if inactive_rules
-                if !rule_sigs_equal(inarules, LastInaWorld[])
-                    LastInaWorld[] = inarules
-                    invalid = true
-                end
-            end
-
-            if invalid
+        # The inference results in the cache were made with the rules of `last`: they are
+        # of no use with other rules. Each cache has its own `last`: the forward and the
+        # reverse mode caches both depend on the `inactive` rules, and emptying the one
+        # that asks first must not make the other look current.
+        Base.@lock InterpreterLock begin
+            last = get(LastRuleWorlds, cache_or_token, (nothing, nothing, nothing))
+            if rules_changed(fwdrules, last[1]) || rules_changed(revrules, last[2]) || rules_changed(inarules, last[3])
                 Base.empty!(cache_or_token)
             end
+            LastRuleWorlds[cache_or_token] = (
+                fwdrules === nothing ? last[1] : fwdrules,
+                revrules === nothing ? last[2] : revrules,
+                inarules === nothing ? last[3] : inarules,
+            )
         end
     end
 
