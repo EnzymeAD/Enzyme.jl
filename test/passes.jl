@@ -1369,3 +1369,84 @@ end
         end
     end
 end
+
+@testset "safe_atomic_to_regular_store!" begin
+    LLVM.Context() do ctx
+        ir = """
+        source_filename = "start"
+        target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+        target triple = "x86_64-linux-gnu"
+
+        define void @f(i64 addrspace(11)* %p, i64 addrspace(11)* %q) {
+        top:
+          store atomic i64 0, i64 addrspace(11)* %p syncscope("singlethread") release, align 8, !enzymejl_atomicgc !0
+          store atomic i64 1, i64 addrspace(11)* %q release, align 8
+          ret void
+        }
+
+        !0 = !{}
+        """
+        mod = parse(LLVM.Module, ir)
+        fn = mod.functions["f"]
+        @test Enzyme.Compiler.safe_atomic_to_regular_store!(fn)
+        stores = [inst for bb in fn.blocks for inst in bb.instructions if inst isa LLVM.StoreInst]
+        @test length(stores) == 2
+        @test !LLVM.isatomic(stores[1])
+        @test !haskey(stores[1].metadata, "enzymejl_atomicgc")
+        @test LLVM.isatomic(stores[2])
+        @test stores[2].ordering == LLVM.AtomicOrdering.Release
+        @test LLVM.verify(mod) === nothing
+    end
+
+    # When `final = false` (non-final optimization pass), `!enzymejl_atomicgc`
+    # stores must stay atomic so a subsequent `DSEPass` cannot eliminate them.
+    # When `final = true`, the store survives `DSEPass` and is then downgraded
+    # to a regular non-atomic store.
+    ir_alloc = """
+    source_filename = "start"
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+    target triple = "x86_64-linux-gnu"
+
+    declare noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*) #0
+    declare {}*** @julia.get_pgcstack()
+    declare void @use({} addrspace(10)*, {} addrspace(10)*)
+
+    define {} addrspace(10)* @g({} addrspace(10)* %tag) {
+    top:
+      %pgc = call {}*** @julia.get_pgcstack()
+      %task = bitcast {}*** %pgc to {}**
+      %a = call noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}** %task, i64 24, {} addrspace(10)* %tag)
+      %ad = addrspacecast {} addrspace(10)* %a to i64 addrspace(11)*
+      store atomic i64 0, i64 addrspace(11)* %ad syncscope("singlethread") release, align 8, !enzymejl_atomicgc !0
+      %b = call noalias nonnull {} addrspace(10)* @julia.gc_alloc_obj({}** %task, i64 24, {} addrspace(10)* %tag)
+      store i64 2, i64 addrspace(11)* %ad, align 8
+      call void @use({} addrspace(10)* %a, {} addrspace(10)* %b)
+      ret {} addrspace(10)* %a
+    }
+
+    attributes #0 = { inaccessiblememonly mustprogress nofree nounwind willreturn allockind("alloc,uninitialized") allocsize(1) }
+    !0 = !{}
+    """
+    for final in (false, true)
+        LLVM.Context() do ctx
+            mod = parse(LLVM.Module, ir_alloc)
+            Enzyme.Compiler.post_optimize!(mod, Enzyme.Compiler.JIT.get_tm(), final; callconv = false)
+            fn = mod.functions["g"]
+            zero_stores = [
+                inst for bb in fn.blocks for inst in bb.instructions if
+                    inst isa LLVM.StoreInst &&
+                    inst.operands[1] isa LLVM.ConstantInt &&
+                    convert(Int, inst.operands[1]) == 0
+            ]
+            @test length(zero_stores) == 1
+            if final
+                @test !LLVM.isatomic(zero_stores[1])
+                @test !haskey(zero_stores[1].metadata, "enzymejl_atomicgc")
+            else
+                @test LLVM.isatomic(zero_stores[1])
+                @test zero_stores[1].ordering == LLVM.AtomicOrdering.Release
+                @test haskey(zero_stores[1].metadata, "enzymejl_atomicgc")
+            end
+        end
+    end
+end

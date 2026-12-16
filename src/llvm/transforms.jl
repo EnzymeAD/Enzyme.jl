@@ -3517,7 +3517,7 @@ end
 function safe_atomic_to_regular_store!(f::LLVM.Function)
     changed = false
     for bb in f.blocks, inst in bb.instructions
-        if isa(inst, LLVM.StoreInst)
+        if !isa(inst, LLVM.StoreInst)
             continue
         end
         if !haskey(inst.metadata, "enzymejl_atomicgc")
