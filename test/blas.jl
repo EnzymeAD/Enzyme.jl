@@ -256,12 +256,7 @@ end
     # Segfaults on Julia 1.11
     skip = v"1.11" <= VERSION < v"1.12"
     @test tangent(Duplicated(1.0, 1.0), Const(A), zeros(2, 2)) ≈ UpperTriangular(A) * B skip = skip
-    if skip
-        @test_skip tangent(Const(1.0), Duplicated(A, A), ones(2, 2)) ≈ UpperTriangular(A) * ones(2, 2)
-    else
-        # Runtime activity is not implemented in the native forward-mode BLAS rules
-        @test tangent(Const(1.0), Duplicated(A, A), ones(2, 2)) ≈ UpperTriangular(A) * ones(2, 2) broken = VERSION >= v"1.12"
-    end
+    @test tangent(Const(1.0), Duplicated(A, A), ones(2, 2)) ≈ UpperTriangular(A) * ones(2, 2) skip = skip
 end
 
 # https://github.com/EnzymeAD/Enzyme.jl/issues/1991
