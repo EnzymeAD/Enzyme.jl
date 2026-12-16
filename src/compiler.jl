@@ -6709,17 +6709,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     )
     ForwardModeTypes = ("s", "d", "c", "z")
     ReverseModeTypes = ("s", "d")
-    # Tablegen BLAS does not support forward mode yet
-    if !(mode == API.DEM_ForwardMode && params.runtimeActivity)
-        for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-            for func in (
-                    mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                        ReverseModeDerivatives
-                )
-                for prefix in ("", "cblas_")
-                    for ending in ("", "_", "64_", "_64_")
-                        push!(disableFallback, prefix * ty * func * ending)
-                    end
+    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
+        for func in (
+                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
+                    ReverseModeDerivatives
+            )
+            for prefix in ("", "cblas_")
+                for ending in ("", "_", "64_", "_64_")
+                    push!(disableFallback, prefix * ty * func * ending)
                 end
             end
         end
