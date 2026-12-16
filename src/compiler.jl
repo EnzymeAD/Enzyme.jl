@@ -821,12 +821,18 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
     return rewrite_abi_converter_calls!(mod)
 end
 
-const FRULE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const RRULE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const INACTIVE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const ATTRIBUTE_PRESERVING_RULE_CACHE = Dict{Tuple{Type, UInt}, Bool}()
-const READONLY_RULE_CACHE = Dict{Tuple{Type, UInt}, Bool}()
-const NOALIAS_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
+# The rule caches compare signature types by identity. `hash(::Type)` is `jl_type_hash`, which
+# falls back to a hash shared by many types when a signature contains a `Union` (for instance
+# every `Tuple{typeof(isnothing), Union{Nothing, ...}}`), so a `Dict` keyed on the signature
+# degrades into linear scans calling `jl_types_equal` on each colliding entry. Identity is
+# enough for a cache: an equal type that is not identical only misses, and the value is
+# recomputed.
+const FRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const RRULE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const INACTIVE_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
+const ATTRIBUTE_PRESERVING_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
+const READONLY_RULE_CACHE = IdDict{Tuple{Type, UInt}, Bool}()
+const NOALIAS_CACHE = IdDict{Tuple{Type, UInt, Any}, Bool}()
 
 function cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)
     key = (specTypes, world)
