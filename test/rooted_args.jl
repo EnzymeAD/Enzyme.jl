@@ -225,3 +225,58 @@ end
         @test dims == ddims
     end
 end
+
+# The stack buffer of a rooted argument can be constant while its roots are
+# active, also if the struct has a field of active type: here the pointer of the
+# argument is from the active `x`, and its `scale` and `dims` are from the
+# constant `r`. The shadow then is made from the primal buffer and the shadow
+# roots, with a zero for `scale`.
+struct RootedScaleArg{N}
+    data::Vector{ComplexF64}
+    scale::Float64
+    dims::NTuple{N, Int}
+end
+
+rooted_scale_dot(a::RootedScaleArg, b::RootedScaleArg) = dot(a.data, b.data)
+
+const ROOTED_SCALE_SEEN = Any[]
+
+function Enzyme.EnzymeRules.forward(
+        config::Enzyme.EnzymeRules.FwdConfig,
+        ::Const{typeof(rooted_scale_dot)},
+        ::Type,
+        a::Annotation{<:RootedScaleArg},
+        b::Annotation{<:RootedScaleArg},
+    )
+    a isa Const || push!(ROOTED_SCALE_SEEN, (a.val.dims, a.dval.dims, a.val.scale, a.dval.scale))
+    da = a isa Const ? zero(a.val.data) : a.dval.data
+    db = b isa Const ? zero(b.val.data) : b.dval.data
+    d = dot(da, b.val.data) + dot(a.val.data, db)
+    if Enzyme.EnzymeRules.needs_primal(config) && Enzyme.EnzymeRules.needs_shadow(config)
+        return Duplicated(rooted_scale_dot(a.val, b.val), d)
+    elseif Enzyme.EnzymeRules.needs_shadow(config)
+        return d
+    elseif Enzyme.EnzymeRules.needs_primal(config)
+        return rooted_scale_dot(a.val, b.val)
+    else
+        return nothing
+    end
+end
+
+rooted_scale_mix(xe, re) = RootedScaleArg(xe.data, re.scale, re.dims)
+@noinline rooted_scale_products(x, r) = rooted_scale_dot.(rooted_scale_mix.(x, r), x)
+rooted_scale_total(x, r) = real(sum(rooted_scale_products(x, r)))
+
+@testset "Rule shadow of rooted argument with constant active field" begin
+    r = [RootedScaleArg(randn(ComplexF64, 8), 3.0, (2, 2, 2))]
+    x = [RootedScaleArg(randn(ComplexF64, 8), 5.0, (2, 2, 2))]
+    dx = [RootedScaleArg(randn(ComplexF64, 8), 0.0, (2, 2, 2))]
+    empty!(ROOTED_SCALE_SEEN)
+    res = autodiff(Forward, rooted_scale_total, Duplicated(x, dx), Const(r))
+    @test res[1] ≈ real(dot(dx[1].data, x[1].data) + dot(x[1].data, dx[1].data))
+    for (dims, ddims, scale, dscale) in ROOTED_SCALE_SEEN
+        @test dims == ddims
+        @test scale == 3.0
+        @test dscale == 0.0
+    end
+end

@@ -12,6 +12,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 ### Fixed
 
 - With runtime activity, a custom rule could get a `Duplicated` argument whose shadow had zeros in its bits fields, for a struct that holds both GC pointers and inactive bits data, such as a `Vector` and a `NTuple{N, Int}`. Such an argument with constant GC pointers is now passed as `Const`. This is a regression with Enzyme_jll 0.0.314 [#4286].
+- A custom rule gave a `CallingConventionMismatchError` for an argument of a struct type with GC pointers and a field of active type, such as a `Float64`, if the GC pointers are active and the other fields are constant. The shadow of such an argument now has a zero for those fields [#4288].
 
 
 ## v0.13.223 - 2026-12-14
@@ -151,3 +152,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4233]: https://github.com/EnzymeAD/Enzyme.jl/issues/4233
 [#4234]: https://github.com/EnzymeAD/Enzyme.jl/issues/4234
 [#4286]: https://github.com/EnzymeAD/Enzyme.jl/issues/4286
+[#4288]: https://github.com/EnzymeAD/Enzyme.jl/issues/4288

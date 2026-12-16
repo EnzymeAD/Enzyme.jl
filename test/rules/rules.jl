@@ -203,8 +203,11 @@ end
 
     # `test_trace!` has a custom rule, which may read the whole argument, so since
     # EnzymeAD/Enzyme#3352 nothing infers the data half of the split convention
-    # `readnone` from its body on any Julia version: runtime activity is needed.
-    @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+    # `readnone` from its body on any Julia version, and Enzyme reports that half
+    # as active. The non-rooted fields of `TestTensor` hold only inactive data and
+    # its roots are constant, so the rule gets the argument as `Const`, with and
+    # without runtime activity.
+    autodiff(
         Forward,
         TestCallWithKWargs((;)),
         Const,
@@ -213,6 +216,7 @@ end
         Const(src),
         Duplicated(beta, dbeta)
     )
+    @test dst.data == [2.0, 4.0]
 
     dst = TestTensor(TestSpace(2, true), [1.0, 2.0])
 

@@ -304,6 +304,40 @@ function push_box_for_argument!(
     return al0
 end
 
+"""
+    zero_floating_point_values!(B, val)
+
+Return the first-class value `val` with each floating point value in it replaced
+by zero. This makes the shadow of an inactive value that has fields of active
+type: in forward mode its tangent is zero, and in reverse mode its derivative
+starts at zero.
+"""
+function zero_floating_point_values!(B::LLVM.IRBuilder, val::LLVM.Value)
+    ty = LLVM.value_type(val)
+    if ty isa LLVM.FloatingPointType
+        return LLVM.null(ty)
+    elseif ty isa LLVM.VectorType
+        return ty.element_type isa LLVM.FloatingPointType ? LLVM.null(ty) : val
+    elseif ty isa LLVM.ArrayType
+        for i in 1:ty.length
+            elt = extract_value!(B, val, i - 1)
+            zelt = zero_floating_point_values!(B, elt)
+            if zelt !== elt
+                val = insert_value!(B, val, zelt, i - 1)
+            end
+        end
+    elseif ty isa LLVM.StructType
+        for i in 1:length(ty.elements)
+            elt = extract_value!(B, val, i - 1)
+            zelt = zero_floating_point_values!(B, elt)
+            if zelt !== elt
+                val = insert_value!(B, val, zelt, i - 1)
+            end
+        end
+    end
+    return val
+end
+
 function enzyme_custom_setup_args(
         @nospecialize(B::Union{Nothing, LLVM.IRBuilder}),
         orig::LLVM.CallInst,
@@ -414,6 +448,10 @@ function enzyme_custom_setup_args(
 
         roots_activep = nothing
 
+        # Whether the shadow is made from constant by-ref memory that has active
+        # non-rooted fields, which then are zero in the shadow.
+        zero_nonrooted = false
+
         if roots != 0
             roots_op = ops[arg.codegen.i + 1]
             roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
@@ -432,7 +470,11 @@ function enzyme_custom_setup_args(
                 end
             end
 
-            if roots_activep != activep && activep == API.DFT_CONSTANT && !any_active
+            # The by-ref memory is constant, but the roots are not. The argument
+            # then has the activity of its roots. Its shadow is made from the
+            # primal memory and the shadow roots below, with zeros in place of any
+            # active non-rooted fields: they hold inactive data here.
+            if roots_activep != activep && activep == API.DFT_CONSTANT && (!any_active || (roots_activep == API.DFT_DUP_ARG && (width == 1 || mode == API.DEM_ForwardMode)))
                 if roots_activep != API.DFT_DUP_ARG
                     if B !== nothing
                         bt = GPUCompiler.backtrace(orig)
@@ -448,7 +490,11 @@ function enzyme_custom_setup_args(
                     end
                 end
                 activep = roots_activep
-                any_active_data = false
+                if any_active
+                    zero_nonrooted = true
+                else
+                    any_active_data = false
+                end
             end
 
             if roots_activep != activep && roots_activep == API.DFT_CONSTANT && !any_active
@@ -733,7 +779,7 @@ function enzyme_custom_setup_args(
                     @assert orig_activep != activep
                     @assert orig_activep == API.DFT_CONSTANT
                     if val == nothing
-                        ld = load!(B, iarty, ogval, "rules_ival_load")
+                        ld = load!(B, mixed ? arty : iarty, ogval, "rules_ival_load")
                         ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
                         if roots_op !== nothing
                             ld = nullify_rooted_values!(B, ld)
@@ -848,7 +894,7 @@ function enzyme_custom_setup_args(
                         @assert ival !== nothing
                         ival
                     else
-                        if val == nothing
+                        ld = if val == nothing
                             ld = load!(B, iarty, ogval, "rules_bitsref_nonmixed")
                             ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
                             if roots_op !== nothing
@@ -858,6 +904,7 @@ function enzyme_custom_setup_args(
                         else
                             val
                         end
+                        zero_nonrooted ? zero_floating_point_values!(B, ld) : ld
                     end
                     @assert ptr_val !== nothing
                     ival = UndefValue(siarty)
@@ -959,7 +1006,8 @@ function enzyme_custom_setup_args(
 
 
                 if mixed
-                    @assert !is_constant_value(gutils, op)
+                    mixed_const = is_constant_value(gutils, op)
+                    @assert !mixed_const || (zero_nonrooted && width == 1)
                     @assert arg.cc == GPUCompiler.BITS_REF
                     RefTy = arg.typ
                     if width != 1
@@ -978,8 +1026,15 @@ function enzyme_custom_setup_args(
                     ival = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, llrty)))
                     for idx in 1:width
                         ev = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
-                        ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
-                        ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
+                        ld = if mixed_const
+                            # The by-ref memory is constant and has no shadow: `ev` is
+                            # the primal value, whose active fields start at zero.
+                            zero_floating_point_values!(B, ev)
+                        else
+                            ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
+                            ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
+                            ld
+                        end
                         if n_primal_roots > 0
                             sroots = (width == 1) ? roots_ival : extract_value!(B, roots_ival, idx - 1)
                             ld = recombine_value!(B, ld, sroots)
@@ -1006,7 +1061,11 @@ function enzyme_custom_setup_args(
                     end
 
                     ival = refal0
-                    push!(mixeds, (ptr_val, arg.typ, refal))
+                    # What the rule adds to the active fields of constant memory is
+                    # dropped, there is no shadow memory to add it to.
+                    if !mixed_const
+                        push!(mixeds, (ptr_val, arg.typ, refal))
+                    end
                 end
 
                 @assert ival !== nothing
