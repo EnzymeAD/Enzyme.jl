@@ -504,7 +504,10 @@ end
 # range ends at the newest world it was known to hold in when it was made: later worlds
 # ask again.
 # The worlds are those of this session; `clear_caches!` empties the table.
-const ActivityCache = Dict{Tuple{Type, UInt8}, ActivityResult}()
+# The table compares types by identity, like the rule caches: `hash(::Type)` gives every
+# `Union` the same hash, so a `Dict` keyed on the type degrades into linear scans calling
+# `jl_types_equal`. An equal type that is not identical only misses, and is analysed again.
+const ActivityCache = IdDict{Tuple{Type, UInt8}, ActivityResult}()
 const ActivityCacheLock = ReentrantLock()
 
 @inline activity_flags(justActive::Bool, UnionSret::Bool, AbstractIsMixed::Bool) =
