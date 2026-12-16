@@ -1110,19 +1110,17 @@ end
         return nothing
     end
     mod = orig.parent.parent.parent
-    waitfn = find_match(mod, "jl_wait")
-    if waitfn === nothing
-        emit_error(
-            B,
-            orig,
-            "Enzyme: could not find jl_wait fn to create shadow of jl_enq_work",
-        )
-        return nothing
-    end
-    @assert waitfn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
     if get_width(gutils) > 1
         shadowtask = extract_value!(B, shadowtask, 0)
+    end
+    waitfn = find_match(mod, "jl_wait")
+    if waitfn === nothing
+        # No emitted `wait(::Task)` to call, e.g. when the only one is in a callee Enzyme
+        # calls natively (see native_callees.jl), as `Base.sync_end`: call it dynamically.
+        cal = emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, Base.wait), shadowtask])
+        debug_from_orig!(gutils, cal, orig)
+        return nothing
     end
     cal = LLVM.call!(B, waitfn.function_type, waitfn, [shadowtask])
     debug_from_orig!(gutils, cal, orig)
@@ -1180,19 +1178,16 @@ end
         return nothing
     end
     mod = orig.parent.parent.parent
-    enq_work_fn = find_match(mod, "jl_enq_work")
-    if enq_work_fn === nothing
-        emit_error(
-            B,
-            orig,
-            "Enzyme: could not find jl_enq_work fn to create shadow of wait",
-        )
-        return nothing
-    end
-    @assert enq_work_fn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
     if get_width(gutils) > 1
         shadowtask = extract_value!(B, shadowtask, 0)
+    end
+    enq_work_fn = find_match(mod, "jl_enq_work")
+    if enq_work_fn === nothing
+        # As in `enq_work_rev`: no emitted `enq_work(::Task)` to call.
+        cal = emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, Base.enq_work), shadowtask])
+        debug_from_orig!(gutils, cal, orig)
+        return nothing
     end
     cal = LLVM.call!(B, enq_work_fn.function_type, enq_work_fn, [shadowtask])
     debug_from_orig!(gutils, cal, orig)
