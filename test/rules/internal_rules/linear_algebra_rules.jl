@@ -217,31 +217,36 @@ end
 
 @testset "Forward Mode runtime activity" begin
 
-    a = [2.7 3.5; 7.4 9.2]
+    # The inputs have to be positive definite: the potrf rule leaves the shadow
+    # untouched when the factorization fails (`info != 0`).
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
+    b = [3.1 5.6; 5.6 19]
     db = [1.3 6.5; 0.13 0.19]
 
     res = Enzyme.autodiff(Forward, two_blas, Duplicated(a, da), Duplicated(b, db))[1]
     @test res ≈ 2.5600654222812564
 
-    a = [2.7 3.5; 7.4 9.2]
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
+    b = [3.1 5.6; 5.6 19]
     db = [1.3 6.5; 0.13 0.19]
 
     res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, db))[1]
     @test res ≈ 2.5600654222812564
 
-    a = [2.7 3.5; 7.4 9.2]
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
-    db = [1.3 6.5; 0.13 0.19]
+    b = [3.1 5.6; 5.6 19]
 
-    @test_throws Enzyme.Compiler.EnzymeNoDerivativeError Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))
+    # Runtime activity: a shadow aliasing the primal marks `b` as constant, so only
+    # `a` contributes and `b` is left holding the primal factor.
+    res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))[1]
+    @test res ≈ 7.2 / (2 * sqrt(2.7))
+    @test LowerTriangular(b) ≈ cholesky([3.1 5.6; 5.6 19]).L
 
 end
 
@@ -776,6 +781,21 @@ end
     end
 end
 
+# `T` is a static parameter so that `T(M)` is a static call. A closure capturing
+# `T` from a loop is type unstable on Julia 1.10 and 1.11, and the dynamic call
+# to the constructor then needs runtime activity in forward mode.
+function make_f_ow(::Type{T}, W) where {T}
+    return function f_ow(M, B)
+        Y = fill(ComplexF64(7.0, -3.0), size(B))
+        ldiv!(Y, T(M), B)
+        s = sum(real, W .* Y)
+        # Overwrite both Y and M after ldiv! so both must be cached properly.
+        Y .= ComplexF64(-9.0, 4.0)
+        M .= ComplexF64(5.0, -2.0)
+        return s
+    end
+end
+
 @testset "Complex triangular ldiv! reverse with overwritten inputs and runtime activity" begin
     function fwd_grad(f, M0, B0)
         gM = zeros(ComplexF64, size(M0))
@@ -811,15 +831,7 @@ end
         B0 = sizeB == (3,) ? ComplexF64[1.0 - 0.2im, -0.5 + 0.7im, 0.3 + 0.4im] :
             ComplexF64[1.0 - 0.2im 0.2 + 0.9im; -0.5 + 0.7im -0.8 + 0.1im; 0.3 + 0.4im 0.6 - 0.3im]
         W = conj.(B0) .* 0.5 .+ ComplexF64(0.1, -0.2)
-        function f_ow(M, B)
-            Y = fill(ComplexF64(7.0, -3.0), size(B))
-            ldiv!(Y, T(M), B)
-            s = sum(real, W .* Y)
-            # Overwrite both Y and M after ldiv! so both must be cached properly.
-            Y .= ComplexF64(-9.0, 4.0)
-            M .= ComplexF64(5.0, -2.0)
-            return s
-        end
+        f_ow = make_f_ow(T, W)
         gM_ref, gB_ref = fwd_grad(f_ow, M0, B0)
         dM = zeros(ComplexF64, size(M0))
         dB = zeros(ComplexF64, size(B0))
