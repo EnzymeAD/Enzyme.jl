@@ -645,6 +645,28 @@ function emit_ntuple_type!(B::LLVM.IRBuilder, @nospecialize(count::LLVM.Value), 
     return call!(B, FT, fn, LLVM.Value[unsafe_to_llvm(B, T), count])
 end
 
+"""
+    emit_repeated_tuple_type!(B, count, T) -> LLVM.Value
+
+Emit the type `repeated_tuple_type(T, count)` for a runtime `count::Int` as a call
+to that function. This is the type tag of a heap tape whose element Julia does not
+store inline (see `heap_tape_type`), for which `NTuple{count, T}` has another layout.
+
+`abs_repeated_tuple_type` recovers `T` and `count` from the call, for a derivative of
+the code that holds it.
+"""
+function emit_repeated_tuple_type!(B::LLVM.IRBuilder, @nospecialize(count::LLVM.Value), @nospecialize(T::Type))::LLVM.Value
+    T_int64 = LLVM.Int64Type()
+    if count.value_type != T_int64
+        count = zext!(B, count, T_int64)
+    end
+    args = LLVM.Value[unsafe_to_llvm(B, repeated_tuple_type), unsafe_to_llvm(B, T), emit_box_int64!(B, count)]
+    tag = emit_apply_generic!(B, args)
+    # The result is a type that depends only on `T` and `count`.
+    push!(tag.function_attributes, StringAttribute("enzyme_inactive"))
+    return tag
+end
+
 function emit_apply_type!(B::LLVM.IRBuilder, @nospecialize(Ty::Type), args::Vector{LLVM.Value}, enzyme_ctx::Union{EnzymeContext, Nothing})::LLVM.Value
     current_bb = B.insert_block
     fn = current_bb.parent

@@ -717,6 +717,8 @@ end
 @inline any_jltypes(::Type{NamedTuple{A, B}}) where {A, B} =
     any(any_jltypes(b) for b in B.parameters)
 @inline any_jltypes(::Type{T}) where {T <: Tuple} = any(any_jltypes(b) for b in T.parameters)
+# The GC-tracked pointer to the object that holds the tape.
+@inline any_jltypes(::Type{<:EnzymeTapeToLoad}) = true
 
 const WideIntWidths = [256, 512, 1024, 2048]
 
