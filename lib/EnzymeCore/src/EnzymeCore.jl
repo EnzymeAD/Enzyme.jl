@@ -286,10 +286,6 @@ so many threads can share one shadow.
 
 Requires `isbitstype(T)`. The caller keeps the memory alive. The shadow is not checked for
 congruency.
-
-!!! note
-    On the next breaking release of EnzymeCore this will be folded into
-    [`MixedDuplicated`](@ref), as a `MixedDuplicated` with a pointer shadow type.
 """
 struct MixedDuplicatedPtr{T, P <: Union{Ptr{T}, Core.LLVMPtr{T}}} <: Annotation{T}
     val::T
@@ -307,10 +303,6 @@ end
 
 Like [`MixedDuplicatedPtr`](@ref), with one shadow pointer per batch lane. Each lane must
 point to separate `T`-sized memory.
-
-!!! note
-    On the next breaking release of EnzymeCore this will be folded into
-    [`BatchMixedDuplicated`](@ref), as a `BatchMixedDuplicated` with a pointer shadow type.
 """
 struct BatchMixedDuplicatedPtr{T, N, P <: Union{Ptr{T}, Core.LLVMPtr{T}}} <: Annotation{T}
     val::T
