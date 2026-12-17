@@ -259,6 +259,18 @@ function record_rule_lookup!(@nospecialize(ft::Type), @nospecialize(tt::Type), w
     return nothing
 end
 
+"""
+    has_rule_method(sig, world, view)
+
+Whether one method is the method to call for the rule signature `sig` in `world`
+(`Enzyme.has_method`), looked up under the method table view `view`. The lookup is noted
+in the compilation's context, as [`record_rule_lookup!`](@ref) does.
+"""
+function has_rule_method(@nospecialize(sig::Type), world::UInt, @nospecialize(view))::Bool
+    rule_sig_answer(sig, world, view)
+    return Enzyme.has_method(sig, world, view)
+end
+
 ## the edges of code built from rule answers
 
 """
