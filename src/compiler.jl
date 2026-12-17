@@ -6370,6 +6370,21 @@ function link_split_existing!(mod::LLVM.Module, newmod::LLVM.Module)
     return nothing
 end
 
+@static if isdefined(LLVM, :collect_warnings!)
+    collect_llvm_warnings!(ctx::LLVM.Context, warnings::Union{Nothing, Vector{String}}) =
+        LLVM.collect_warnings!(ctx, warnings)
+else
+    # LLVM.jl < 10.13 always logs warnings as they are reported
+    collect_llvm_warnings!(ctx::LLVM.Context, warnings::Union{Nothing, Vector{String}}) = nothing
+end
+
+function report_llvm_warnings(warnings::Vector{String})
+    for msg in warnings
+        @safe_warn msg
+    end
+    return nothing
+end
+
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
@@ -6382,8 +6397,19 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
         job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
     end
     enzyme_ctx = EnzymeContext(job.world)
-    mod, meta = @with ENZYME_CONTEXT => enzyme_ctx begin
-        compile_unhooked_impl(output, job)
+    # LLVM.jl logs the warnings that Enzyme reports as LLVM diagnostics as they are
+    # reported, which may switch tasks. That is not allowed in the generated functions
+    # this runs in, so collect them and report them with a logger that does not.
+    ctx = LLVM.context()
+    warnings = String[]
+    previous_warnings = collect_llvm_warnings!(ctx, warnings)
+    mod, meta = try
+        @with ENZYME_CONTEXT => enzyme_ctx begin
+            compile_unhooked_impl(output, job)
+        end
+    finally
+        collect_llvm_warnings!(ctx, previous_warnings)
+        report_llvm_warnings(warnings)
     end
     # The code a compilation in progress builds contains this one's, and is only as current
     # as the activity results this one used.
