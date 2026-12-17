@@ -768,13 +768,21 @@ The ABI passes a `RefValue` shadow as a tracked object, and a pointer shadow as 
 pointer.
 """
 function mixed_shadow_pointer(@nospecialize(T::Type))
-    if T <: MixedDuplicatedPtr
-        return T.parameters[2]
+    P = if T <: MixedDuplicatedPtr
+        Base.unwrap_unionall(T).parameters[2]
     elseif T <: BatchMixedDuplicatedPtr
-        return T.parameters[3]
+        Base.unwrap_unionall(T).parameters[3]
+    else
+        return nothing
     end
-    return nothing
+    if !(P isa DataType && isconcretetype(P))
+        throw_unknown_shadow_pointer_error(T)
+    end
+    return P
 end
+
+@noinline throw_unknown_shadow_pointer_error(@nospecialize(T)) =
+    throw(ArgumentError("The annotation $T must give a concrete pointer type for its shadow"))
 
 @inline function is_memory_instance(@nospecialize(obj))
     @static if VERSION < v"1.11"

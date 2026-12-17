@@ -236,4 +236,20 @@ end
         )
         @test_throws Enzyme.Compiler.ThunkCallError fwd(Const(mixed_width_f!), d, md)
     end
+
+    # Enzyme makes the shadow of a mixed return, thus a pointer shadow is not valid there
+    @test_throws ArgumentError autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(identity)},
+        MixedDuplicatedPtr{MixedWidthParams, Ptr{MixedWidthParams}}, Active{Float64},
+    )
+    @test_throws ArgumentError autodiff(
+        Reverse, identity, BatchMixedDuplicatedPtr{MixedWidthParams, 2, Ptr{MixedWidthParams}},
+        Active(1.0),
+    )
+
+    # The annotation must give the pointer type of the shadow
+    @test_throws ArgumentError autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        Duplicated{Vector{Float64}}, MixedDuplicatedPtr{MixedWidthParams},
+    )
 end

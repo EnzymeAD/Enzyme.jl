@@ -210,7 +210,16 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
         name === :BatchDuplicatedNoNeed && return "b"
         name === :MixedDuplicated && return "M"
         name === :BatchMixedDuplicated && return "m"
+        # The ABI of a pointer shadow changes with the pointer type and address space.
+        name === :MixedDuplicatedPtr && return "P" * pointer_tag(T.parameters[2])
+        name === :BatchMixedDuplicatedPtr && return "p" * pointer_tag(T.parameters[3])
         return string(name)
+    end
+
+    function pointer_tag(@nospecialize(P))
+        P isa DataType || return "U"
+        P <: Ptr && return "0"
+        return string(P.parameters[2])
     end
 
     # The word for a derivative mode, for `relocation_namespace`. The values are those of
@@ -7892,6 +7901,10 @@ const DumpLLVMCall = Ref(false)
         elseif !(FA <: Const)
             argexpr = :(fn.dval)
             F_ABI = F
+            if FA <: AnyMixedDuplicated && width != 1
+                # The wrapper reads `width` shadows, but a `MixedDuplicated` has only one.
+                error("MixedDuplicated function in a thunk of width $width; use BatchMixedDuplicated{T, $width}")
+            end
             if width == 1
                 if FA <: AnyMixedDuplicated
                     S = mixed_shadow_pointer(FA)
