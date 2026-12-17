@@ -179,16 +179,15 @@ function compute_rule_answer(@nospecialize(sig), world::UInt, tables::Tuple, @no
 end
 
 """
-    rule_sig_answer(sig, world, view)
+    rule_answer(sig, world, view)
 
 The [`RuleAnswer`](@ref) to whether a method matches `sig` in `world`, looked up under the
 method table view `view` (`nothing` for the internal table): from `RuleAnswerCache`, or
 from the lookup when the table has no entry that holds in `world`.
 
-Inside a compilation the answer is noted in the compilation's context, and the code built
-from the compilation gets its edges (`add_rule_edges!`).
+The answer is not noted with a compilation: see [`rule_sig_answer`](@ref).
 """
-function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::RuleAnswer
+function rule_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::RuleAnswer
     tables = rule_tables(view)
     # A signature with free type variables is a new object each time it is built.
     cacheable = !Base.has_free_typevars(sig)
@@ -196,7 +195,7 @@ function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::
     if cacheable
         cached = @lock RuleAnswerCacheLock get(RuleAnswerCache, key, nothing)
         if cached !== nothing && cached.min_world <= world <= cached.max_world
-            return record_rule_answer!(cached)
+            return cached
         end
     end
     answer = compute_rule_answer(sig, world, tables, view)
@@ -208,14 +207,40 @@ function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::
             end
         end
     end
-    return record_rule_answer!(answer)
+    return answer
 end
 
-function record_rule_answer!(answer::RuleAnswer)
-    if isassigned(ENZYME_CONTEXT) && !isempty(answer.lookups)
-        push!(ENZYME_CONTEXT[].rule_deps, answer)
+"""
+    rule_sig_answer(sig, world, view)
+
+The [`rule_answer`](@ref) for `sig`, noted in the context of the compilation that asks
+(`record_rule_answer!`): the code built from the compilation gets its edges
+(`add_rule_edges!`). It is an error to ask outside of a compilation.
+"""
+function rule_sig_answer(@nospecialize(sig), world::UInt, @nospecialize(view))::RuleAnswer
+    return record_rule_answer!(Enzyme.enzyme_context(), rule_answer(sig, world, view))
+end
+
+function record_rule_answer!(ctx::EnzymeContext, answer::RuleAnswer)
+    if !isempty(answer.lookups)
+        push!(ctx.rule_deps, answer)
     end
     return answer
+end
+
+"""
+    inference_rule_applies(rule, specTypes, world, view)
+
+[`rule_applies`](@ref) for the `EnzymeInterpreter`. Inference under the interpreter also
+runs outside of a compilation (the return type of a primal, another compiler that builds
+on the interpreter): the answer is noted when there is a compilation to note it in.
+"""
+function inference_rule_applies(@nospecialize(rule), @nospecialize(specTypes::Type), world::UInt, @nospecialize(view))::Bool
+    answer = rule_answer(rule_query_sig(rule, specTypes), world, view)
+    if isassigned(ENZYME_CONTEXT)
+        record_rule_answer!(ENZYME_CONTEXT[], answer)
+    end
+    return answer.value
 end
 
 """

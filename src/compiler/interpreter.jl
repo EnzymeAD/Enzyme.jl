@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive
+import ..inference_rule_applies
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -444,11 +444,11 @@ function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecializ
     is_primitive_func(specTypes) && return :primitive
     is_alwaysinline_func(specTypes) && return :alwaysinline
     method_table = Core.Compiler.method_table(interp)
-    if interp.inactive_rules && cached_is_inactive(specTypes, interp.world, method_table)
+    if interp.inactive_rules && inference_rule_applies(EnzymeRules.inactive, specTypes, interp.world, method_table)
         return :inactive
-    elseif interp.forward_rules && cached_has_frule(specTypes, interp.world, method_table)
+    elseif interp.forward_rules && inference_rule_applies(EnzymeRules.forward, specTypes, interp.world, method_table)
         return :frule
-    elseif interp.reverse_rules && cached_has_rrule(specTypes, interp.world, method_table)
+    elseif interp.reverse_rules && inference_rule_applies(EnzymeRules.augmented_primal, specTypes, interp.world, method_table)
         return :rrule
     end
     return nothing
