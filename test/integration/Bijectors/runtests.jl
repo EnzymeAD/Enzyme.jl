@@ -150,10 +150,12 @@ end
         sum_b_binv_test_case(Bijectors.VecCholeskyBijector(:U), 3),
         sum_b_binv_test_case(Bijectors.VecCholeskyBijector(:U), 0),
         sum_b_binv_test_case(Bijectors.Coupling(Bijectors.Shift, Bijectors.PartitionMask(3, [1], [2])), 3),
+        # Runtime activity is needed on 1.11-1.13. On 1.10 and 1.14 both modes give the
+        # correct gradient without it.
         sum_b_binv_test_case(
             Bijectors.InvertibleBatchNorm(3),
             (3, 3);
-            runtime_activity = (VERSION >= v"1.11" ? Both : Neither)
+            runtime_activity = (v"1.11" <= VERSION < v"1.14-" ? Both : Neither)
         ),
         sum_b_binv_test_case(Bijectors.LeakyReLU(0.2), 3),
         sum_b_binv_test_case(Bijectors.Logit(0.1, 0.3), 3),
