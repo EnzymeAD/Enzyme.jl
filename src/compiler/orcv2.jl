@@ -70,6 +70,20 @@ function define_absolute_symbol(jd, lljit, name::String)
     return false
 end
 
+# Define `name` in `jd` as the address that the name has in Julia's own JITDylib. This is for
+# a name that Julia defines there only, which the JITDylibs of Enzyme thus do not resolve.
+function define_julia_jit_symbol(jd, lljit, name::String)
+    julia_jd = something(LLVM.lookup_dylib(lljit.execution_session, "JuliaOJIT"))
+    addr = try
+        LLVM.lookup(lljit, julia_jd, name, true)
+    catch err
+        err isa LLVM.LLVMException || rethrow()
+        return false
+    end
+    define!(jd, absolute_symbols(mangle(lljit, name) => pointer(addr)))
+    return true
+end
+
 function setup_globals()
     opt_level = Base.JLOptions().opt_level
     if opt_level < 2
@@ -147,6 +161,14 @@ function __init__()
     if Sys.iswindows() && Int === Int64
         # TODO can we check isGNU?
         define_absolute_symbol(jd_globals, lljit, "___chkstk_ms")
+    end
+
+    @static if VERSION >= v"1.14.0-DEV.2171"
+        # `LowerPTLS` calls `jl_get_pgcstack_resolved` to get the pgcstack on a platform
+        # where it cannot read the thread pointer inline (Windows, x86_64 macOS). The
+        # process does not export this name: Julia defines it as the getter that it picked
+        # at startup, and only in its own JITDylib.
+        define_julia_jit_symbol(jd_globals, lljit, "jl_get_pgcstack_resolved")
     end
 
     # The well-known Julia values, defined in one go.

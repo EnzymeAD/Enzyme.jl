@@ -29,7 +29,8 @@ jobs:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ matrix.libEnzyme }} libEnzyme - assertions=${{ matrix.assertions }} llvm_args=${{ matrix.llvm_args }} - GPUCompiler=${{ matrix.gpucompiler || 'default' }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
     # Enzyme does not support Julia 1.14 yet, so its jobs show progress without blocking PRs.
-    continue-on-error: ${{ matrix.allow_failure || matrix.version == '1.14' }}
+    # They use the 1.14 nightly, which has fixes that 1.14.0-beta2 lacks (JuliaLang/julia#65588).
+    continue-on-error: ${{ matrix.allow_failure || matrix.version == '1.14-nightly' }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +39,7 @@ jobs:
           - '1.11'
           - '1.12'
           - '1.13'
-          - '1.14'
+          - '1.14-nightly'
         os:
           - ubuntu-24.04
           - macOS-latest
@@ -91,9 +92,9 @@ jobs:
           - os: ubuntu-24.04
             arch: default
             libEnzyme: packaged
-            version: '1.14'
+            version: '1.14-nightly'
             assertions: true
-            juliaup_channel: '1.14+assert'
+            juliaup_channel: '1.14-nightly+assert'
             allow_failure: true
           - os: ubuntu-24.04
             arch: default
@@ -252,7 +253,7 @@ jobs:
         include:
           # Enzyme does not support Julia 1.14 yet. This job shows the progress and does not
           # block PRs.
-          - version: '1.14'
+          - version: '1.14-nightly'
             os: ubuntu-latest
             arch: default
             libEnzyme: packaged
@@ -306,7 +307,7 @@ jobs:
           - '1.11'
           - '1.12'
           - '1.13'
-          - '1.14'
+          - '1.14-nightly'
         os:
           - ubuntu-latest
         arch:

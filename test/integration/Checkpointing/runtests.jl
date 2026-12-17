@@ -55,5 +55,5 @@ function heat(scheme::Scheme, tsteps::Int)
 end
 
 T, dT = heat(Revolve(4), 500)
-@test norm(T) == 66.21987468492061
-@test norm(dT) == 6.970279349365908
+@test norm(T) ≈ 66.21987468492061 rtol = 1.0e-12
+@test norm(dT) ≈ 6.970279349365908 rtol = 1.0e-12

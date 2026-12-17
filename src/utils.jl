@@ -381,6 +381,71 @@ function add_edge!(edges::Vector{Any}, mi::Core.MethodInstance)
     return edges
 end
 
+"""
+    add_method_set_edge!(edges, sig, world, min_world, max_world)
+
+Add the edge for code that depends on the set of methods that match `sig` in `world`: a
+method defined later that matches `sig` invalidates the code.
+
+An edge only catches methods defined after the code is cached. When `world` is not the
+newest one, the set may already have changed in a later world, so `min_world` and
+`max_world` are narrowed to the worlds the set holds in; the caller bounds the code it
+returns with them (see [`bound_worlds!`](@ref)).
+
+Since Julia 1.12 the edge also lists the methods, which is what Julia verifies against the
+loaded methods when a package image loads (it does not verify an edge on a bare signature).
+"""
+function add_method_set_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    matches = Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    min_world[] = max(min_world[], lo[])
+    max_world[] = min(max_world[], hi[])
+    add_edge!(edges, sig)
+    @static if VERSION >= v"1.12-"
+        if matches isa Vector
+            push!(edges, length(matches))
+            push!(edges, sig)
+            for match in matches
+                push!(edges, (match::Core.MethodMatch).method)
+            end
+        end
+    end
+    return edges
+end
+
+"""
+    bound_worlds!(ci, min_world, max_world)
+
+Narrow the worlds the generated code `ci` is valid in to `min_world:max_world`, the worlds
+the lookups it was built from hold in (see [`add_method_set_edge!`](@ref)).
+"""
+function bound_worlds!(ci::Core.CodeInfo, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    ci.min_world = max(ci.min_world, min_world[])
+    ci.max_world = min(ci.max_world, max_world[])
+    return ci
+end
+
+"""
+    lower_generated_body(mod, stub, world, source, ex)
+
+Lower the expression `ex` a generator built into the `Core.CodeInfo` the generator
+returns, so that the generator can set the `CodeInfo`'s edges. The `stub` names the slots
+(`Core.GeneratedFunctionStub(identity, slotnames, Core.svec())`); `ex` must not refer to
+static parameters, the generator interpolates their values instead.
+
+Since Julia 1.12 the stub lowers the expression itself. Before, the runtime lowered the
+expression after the generator returned, which is too late to set edges.
+"""
+function lower_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ex))
+    @static if VERSION >= v"1.12-"
+        return stub(world, source, ex)::Core.CodeInfo
+    else
+        lam = stub(world, source, ex)
+        return ccall(:jl_expand_and_resolve, Any, (Any, Any, Any), lam, mod, Core.svec())::Core.CodeInfo
+    end
+end
+
 @inline function my_methodinstance(@nospecialize(method_table::Union{Core.Compiler.MethodTableView, Nothing}), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, min_world::Union{Nothing, Base.RefValue{UInt}} = nothing, max_world::Union{Nothing, Base.RefValue{UInt}} = nothing)::Union{Core.MethodInstance, Nothing}
 
     if min_world === nothing
