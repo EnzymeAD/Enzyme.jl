@@ -3846,3 +3846,770 @@ function replace_nothing_loads!(mod::LLVM.Module)
     end
     return
 end
+
+const ENZYME_MATH_UNARY_OPS = Set{String}(
+    [
+        "sin", "cos", "tan", "asin", "acos", "atan",
+        "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        "exp", "exp2", "exp10", "expm1",
+        "log", "log2", "log10", "log1p",
+        "sqrt", "cbrt", "fabs", "floor", "ceil", "trunc", "rint",
+    ]
+)
+
+const ENZYME_MATH_BINARY_OPS = Set{String}(
+    [
+        "atan2", "pow", "copysign", "fmin", "fmax", "hypot",
+    ]
+)
+
+const ENZYME_MATH_TERNARY_OPS = Set{String}(
+    [
+        "fma",
+    ]
+)
+
+function is_known_pure_math_op(op::AbstractString, arity::Int)::Bool
+    if arity == 1
+        return op in ENZYME_MATH_UNARY_OPS
+    elseif arity == 2
+        return op in ENZYME_MATH_BINARY_OPS
+    elseif arity == 3
+        return op in ENZYME_MATH_TERNARY_OPS
+    end
+    return false
+end
+
+function scalar_type(ty::LLVM.LLVMType)::LLVM.LLVMType
+    return isa(ty, LLVM.VectorType) ? ty.element_type : ty
+end
+
+function is_fp_type(ty::LLVM.LLVMType)::Bool
+    st = scalar_type(ty)
+    return isa(st, LLVM.FloatingPointType)
+end
+
+function sincos_elem_type(ret_ty::LLVM.LLVMType)::Union{Nothing, LLVM.LLVMType}
+    if isa(ret_ty, LLVM.ArrayType)
+        if ret_ty.length == 2 && is_fp_type(ret_ty.element_type)
+            return ret_ty.element_type
+        end
+    elseif isa(ret_ty, LLVM.StructType)
+        elems = collect(ret_ty.elements)
+        if length(elems) == 2 && elems[1] == elems[2] && is_fp_type(elems[1])
+            return elems[1]
+        end
+    end
+    return nothing
+end
+
+function func_does_not_access_memory(fn::LLVM.Function)::Bool
+    for attr in fn.function_attributes
+        if isa(attr, LLVM.EnumAttribute)
+            if attr.kind == LLVM.EnumAttribute(:readnone).kind
+                return true
+            elseif attr.kind == LLVM.EnumAttribute(:memory).kind
+                return LLVM.value(attr) == 0
+            end
+        end
+    end
+    return false
+end
+
+function call_does_not_access_memory(ci::LLVM.CallBase, callee::LLVM.Function)::Bool
+    for attr in ci.function_attributes
+        if isa(attr, LLVM.EnumAttribute)
+            if attr.kind == LLVM.EnumAttribute(:readnone).kind
+                return true
+            elseif attr.kind == LLVM.EnumAttribute(:memory).kind
+                return LLVM.value(attr) == 0
+            end
+        end
+    end
+    return func_does_not_access_memory(callee)
+end
+
+function func_does_not_throw(fn::LLVM.Function)::Bool
+    return haskey(fn.function_attributes, :nounwind) || LLVM.isintrinsic(fn)
+end
+
+function call_does_not_throw(ci::LLVM.CallBase, callee::LLVM.Function)::Bool
+    return haskey(ci.function_attributes, :nounwind) || func_does_not_throw(callee)
+end
+
+function canonical_math_op(ci::LLVM.CallInst)::Union{Nothing, String}
+    callee = LLVM.called_operand(ci)
+    isa(callee, LLVM.Function) || return nothing
+    args = collect(LLVM.arguments(ci))
+    nargs = length(args)
+    (nargs == 0 || nargs > 3) && return nothing
+
+    emath = get(callee.function_attributes, "enzyme_math", nothing)
+    raw = emath !== nothing ? emath.value : callee.name
+    isempty(raw) && return nothing
+
+    ret_ty = LLVM.value_type(ci)
+
+    # 2-return sincos calls (e.g. Julia __fd_sincos_1 or llvm.sincos.*)
+    if nargs == 1
+        elem_ty = sincos_elem_type(ret_ty)
+        if elem_ty !== nothing && LLVM.value_type(args[1]) == elem_ty && (
+                raw == "__fd_sincos_1" || raw == "__fd_sincos_1f" ||
+                    raw == "__fd_sincos_1l" || raw == "sincos" || raw == "sincosf" ||
+                    raw == "sincosl" || startswith(raw, "llvm.sincos.")
+            )
+            return "sincos"
+        end
+    end
+
+    is_fp_type(ret_ty) || return nothing
+    for a in args
+        LLVM.value_type(a) == ret_ty || return nothing
+    end
+
+    if startswith(raw, "llvm.")
+        rest = SubString(raw, 6)
+        dot = findfirst('.', rest)
+        dot === nothing && return nothing
+        stem = SubString(rest, 1, prevind(rest, dot))
+        if stem == "minnum"
+            stem = "fmin"
+        elseif stem == "maxnum"
+            stem = "fmax"
+        end
+        return is_known_pure_math_op(stem, nargs) ? String(stem) : nothing
+    end
+
+    if is_known_pure_math_op(raw, nargs)
+        return String(raw)
+    end
+
+    if length(raw) > 1
+        st = scalar_type(ret_ty)
+        if st == LLVM.FloatType() && endswith(raw, "f")
+            stem = SubString(raw, 1, prevind(raw, lastindex(raw)))
+            is_known_pure_math_op(stem, nargs) && return String(stem)
+        elseif (st == LLVM.X86FP80Type() || st == LLVM.FP128Type() || st == LLVM.PPCFP128Type()) &&
+                endswith(raw, "l")
+            stem = SubString(raw, 1, prevind(raw, lastindex(raw)))
+            is_known_pure_math_op(stem, nargs) && return String(stem)
+        end
+    end
+
+    return nothing
+end
+
+function intersect_fast_math_flags!(dom_ci::LLVM.CallInst, ci::LLVM.CallInst)
+    if isdefined(LLVM, :supports_fast_math) &&
+            LLVM.supports_fast_math(dom_ci) &&
+            LLVM.supports_fast_math(ci)
+        a = LLVM.fast_math(dom_ci)
+        b = LLVM.fast_math(ci)
+        LLVM.fast_math!(
+            dom_ci,
+            (
+                nnan = a.nnan && b.nnan,
+                ninf = a.ninf && b.ninf,
+                nsz = a.nsz && b.nsz,
+                arcp = a.arcp && b.arcp,
+                contract = a.contract && b.contract,
+                afn = a.afn && b.afn,
+                reassoc = a.reassoc && b.reassoc,
+            ),
+        )
+    end
+    return
+end
+
+function has_at_least_two_math_calls(f::LLVM.Function)::Bool
+    count = 0
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        canonical_math_op(inst) === nothing && continue
+        count += 1
+        count >= 2 && return true
+    end
+    return false
+end
+
+const ENZYME_MATH_PURE_OPCODES = Set{LLVM.API.LLVMOpcode}(
+    [
+        LLVM.Opcode.FNeg,
+        LLVM.Opcode.Add,
+        LLVM.Opcode.FAdd,
+        LLVM.Opcode.Sub,
+        LLVM.Opcode.FSub,
+        LLVM.Opcode.Mul,
+        LLVM.Opcode.FMul,
+        LLVM.Opcode.FDiv,
+        LLVM.Opcode.FRem,
+        LLVM.Opcode.Shl,
+        LLVM.Opcode.LShr,
+        LLVM.Opcode.AShr,
+        LLVM.Opcode.And,
+        LLVM.Opcode.Or,
+        LLVM.Opcode.Xor,
+        LLVM.Opcode.GetElementPtr,
+        LLVM.Opcode.Trunc,
+        LLVM.Opcode.ZExt,
+        LLVM.Opcode.SExt,
+        LLVM.Opcode.FPToUI,
+        LLVM.Opcode.FPToSI,
+        LLVM.Opcode.UIToFP,
+        LLVM.Opcode.SIToFP,
+        LLVM.Opcode.FPTrunc,
+        LLVM.Opcode.FPExt,
+        LLVM.Opcode.PtrToInt,
+        LLVM.Opcode.IntToPtr,
+        LLVM.Opcode.BitCast,
+        LLVM.Opcode.AddrSpaceCast,
+        LLVM.Opcode.ICmp,
+        LLVM.Opcode.FCmp,
+        LLVM.Opcode.PHI,
+        LLVM.Opcode.Select,
+        LLVM.Opcode.ExtractElement,
+        LLVM.Opcode.InsertElement,
+        LLVM.Opcode.ShuffleVector,
+        LLVM.Opcode.ExtractValue,
+        LLVM.Opcode.InsertValue,
+        LLVM.Opcode.Freeze,
+    ]
+)
+
+function inst_is_side_effect_free(inst::LLVM.Instruction)::Bool
+    if isa(inst, LLVM.CallBase)
+        callee = LLVM.called_operand(inst)
+        return isa(callee, LLVM.Function) &&
+            call_does_not_access_memory(inst, callee) &&
+            call_does_not_throw(inst, callee)
+    elseif isa(inst, LLVM.LoadInst)
+        return !LLVM.volatile(inst) && !LLVM.isatomic(inst)
+    end
+    return LLVM.opcode(inst) in ENZYME_MATH_PURE_OPCODES
+end
+
+function has_intervening_side_effect(first_inst::LLVM.Instruction, second_inst::LLVM.Instruction)::Bool
+    cur = first_inst.next
+    while cur !== nothing && cur != second_inst
+        inst_is_side_effect_free(cur) || return true
+        cur = cur.next
+    end
+    return cur != second_inst
+end
+
+function compute_idom_children(f::LLVM.Function)
+    bbs = collect(f.blocks)
+    n = length(bbs)
+    n == 0 && return (bbs, Vector{Vector{Int}}())
+    idx = Dict{LLVM.BasicBlock, Int}(bb => i for (i, bb) in enumerate(bbs))
+
+    # Iterative DFS to compute reverse postorder from entry block (1).
+    visited = falses(n)
+    postorder = Int[]
+    sizehint!(postorder, n)
+    stack = Tuple{Int, Int}[(1, 0)]
+    succs_cache = [Int[] for _ in 1:n]
+    visited[1] = true
+    while !isempty(stack)
+        u, si = stack[end]
+        if si == 0
+            term = LLVM.terminator(bbs[u])
+            if term !== nothing
+                for succ in LLVM.successors(term)
+                    v = get(idx, succ, 0)
+                    v != 0 && push!(succs_cache[u], v)
+                end
+            end
+        end
+        if si < length(succs_cache[u])
+            stack[end] = (u, si + 1)
+            v = succs_cache[u][si + 1]
+            if !visited[v]
+                visited[v] = true
+                push!(stack, (v, 0))
+            end
+        else
+            pop!(stack)
+            push!(postorder, u)
+        end
+    end
+
+    rpo = reverse(postorder)
+    rpo_num = zeros(Int, n)
+    for (k, b) in enumerate(rpo)
+        rpo_num[b] = k
+    end
+
+    preds = [Int[] for _ in 1:n]
+    for u in rpo
+        for v in succs_cache[u]
+            rpo_num[v] != 0 && push!(preds[v], u)
+        end
+    end
+
+    idom = zeros(Int, n)
+    idom[1] = 1
+    function intersect(b1::Int, b2::Int)::Int
+        f1, f2 = b1, b2
+        while f1 != f2
+            while rpo_num[f1] > rpo_num[f2]
+                f1 = idom[f1]
+            end
+            while rpo_num[f2] > rpo_num[f1]
+                f2 = idom[f2]
+            end
+        end
+        return f1
+    end
+
+    changed = true
+    while changed
+        changed = false
+        for b in rpo
+            b == 1 && continue
+            new_idom = 0
+            for p in preds[b]
+                if idom[p] != 0
+                    new_idom = new_idom == 0 ? p : intersect(p, new_idom)
+                end
+            end
+            if new_idom != 0 && idom[b] != new_idom
+                idom[b] = new_idom
+                changed = true
+            end
+        end
+    end
+
+    children = [Int[] for _ in 1:n]
+    for b in rpo
+        b == 1 && continue
+        p = idom[b]
+        p != 0 && push!(children[p], b)
+    end
+    return (bbs, children)
+end
+
+function dedup_enzyme_math_fn!(f::LLVM.Function, bbs::Vector{LLVM.BasicBlock}, children::Vector{Vector{Int}})::Bool
+    isempty(bbs) && return false
+    changed = false
+    avail = Dict{Tuple{String, LLVM.LLVMType, Tuple}, Tuple{LLVM.CallInst, Int}}()
+    to_erase = LLVM.CallInst[]
+
+    stack = Tuple{Int, Vector{Tuple{String, LLVM.LLVMType, Tuple}}, Bool}[(1, Tuple{String, LLVM.LLVMType, Tuple}[], false)]
+    while !isempty(stack)
+        b, added_keys, done = stack[end]
+        if done
+            for k in added_keys
+                delete!(avail, k)
+            end
+            pop!(stack)
+            continue
+        end
+        stack[end] = (b, added_keys, true)
+
+        bb = bbs[b]
+        for inst in collect(bb.instructions)
+            isa(inst, LLVM.CallInst) || continue
+            callee = LLVM.called_operand(inst)
+            isa(callee, LLVM.Function) || continue
+            call_does_not_access_memory(inst, callee) || continue
+            op = canonical_math_op(inst)
+            op === nothing && continue
+
+            ret_ty = LLVM.value_type(inst)
+            args = Tuple(LLVM.arguments(inst))
+            key = (op, ret_ty, args)
+
+            dom = get(avail, key, nothing)
+            if dom !== nothing
+                dom_ci, ext_idx = dom
+                same_callee = (ext_idx == -1) && (LLVM.called_operand(dom_ci) == callee)
+                if call_does_not_throw(inst, callee) || same_callee
+                    if ext_idx == -1
+                        intersect_fast_math_flags!(dom_ci, inst)
+                        LLVM.replace_uses!(inst, dom_ci)
+                    else
+                        @dispose bld = LLVM.IRBuilder() begin
+                            LLVM.position!(bld, LLVM.before(inst))
+                            ev = LLVM.extract_value!(bld, dom_ci, ext_idx, "enzyme_math_cse")
+                            LLVM.replace_uses!(inst, ev)
+                        end
+                    end
+                    push!(to_erase, inst)
+                    changed = true
+                    continue
+                end
+            end
+
+            if !haskey(avail, key)
+                avail[key] = (inst, -1)
+                push!(added_keys, key)
+            end
+
+            if op == "sincos"
+                elem_ty = sincos_elem_type(ret_ty)
+                if elem_ty !== nothing
+                    for (subop, eidx) in (("sin", 0), ("cos", 1))
+                        skey = (subop, elem_ty, args)
+                        if !haskey(avail, skey)
+                            avail[skey] = (inst, eidx)
+                            push!(added_keys, skey)
+                        end
+                    end
+                end
+            end
+        end
+
+        chs = children[b]
+        for i in length(chs):-1:1
+            push!(stack, (chs[i], Tuple{String, LLVM.LLVMType, Tuple}[], false))
+        end
+    end
+
+    for ci in to_erase
+        erase!(ci)
+    end
+    return changed
+end
+
+function find_existing_sincos_candidates(mod::LLVM.Module)
+    nounwind_map = Dict{LLVM.LLVMType, LLVM.Function}()
+    throwing_map = Dict{LLVM.LLVMType, LLVM.Function}()
+    for cand in mod.functions
+        emath = get(cand.function_attributes, "enzyme_math", nothing)
+        raw = emath !== nothing ? emath.value : cand.name
+        (
+            raw == "__fd_sincos_1" || raw == "__fd_sincos_1f" ||
+                raw == "__fd_sincos_1l" || raw == "sincos" || raw == "sincosf" ||
+                raw == "sincosl"
+        ) || continue
+        func_does_not_access_memory(cand) || continue
+        ft = cand.function_type
+        params = ft.parameters
+        length(params) == 1 || continue
+        elem_ty = sincos_elem_type(ft.return_type)
+        (elem_ty !== nothing && params[1] == elem_ty) || continue
+        if func_does_not_throw(cand)
+            get!(nounwind_map, elem_ty, cand)
+        else
+            get!(throwing_map, elem_ty, cand)
+        end
+    end
+    return nounwind_map, throwing_map
+end
+
+function find_needed_throwing_sincos_types(
+        f::LLVM.Function,
+        bbs::Vector{LLVM.BasicBlock},
+        children::Vector{Vector{Int}},
+        needed::Set{LLVM.LLVMType},
+    )
+    isempty(bbs) && return
+    f64 = LLVM.DoubleType()
+    f32 = LLVM.FloatType()
+    TrigPair = Tuple{Union{Nothing, LLVM.CallInst}, Union{Nothing, LLVM.CallInst}}
+    TrigPrev = Tuple{Tuple{LLVM.LLVMType, LLVM.Value}, Union{Nothing, TrigPair}}
+    trig_map = Dict{Tuple{LLVM.LLVMType, LLVM.Value}, TrigPair}()
+    stack = Tuple{Int, Vector{TrigPrev}, Bool}[(1, TrigPrev[], false)]
+
+    while !isempty(stack)
+        b, prev_states, done = stack[end]
+        if done
+            for i in length(prev_states):-1:1
+                k, prev = prev_states[i]
+                if prev === nothing
+                    delete!(trig_map, k)
+                else
+                    trig_map[k] = prev
+                end
+            end
+            pop!(stack)
+            continue
+        end
+        stack[end] = (b, prev_states, true)
+
+        for inst in bbs[b].instructions
+            isa(inst, LLVM.CallInst) || continue
+            callee = LLVM.called_operand(inst)
+            isa(callee, LLVM.Function) || continue
+            call_does_not_access_memory(inst, callee) || continue
+            op = canonical_math_op(inst)
+            (op == "sin" || op == "cos") || continue
+            ty = LLVM.value_type(inst)
+            (ty == f64 || ty == f32) || continue
+            ty in needed && continue
+            x = first(LLVM.arguments(inst))
+            k = (ty, x)
+            prev = get(trig_map, k, nothing)
+            sin_ci = prev === nothing ? nothing : prev[1]
+            cos_ci = prev === nothing ? nothing : prev[2]
+            partner = op == "sin" ? cos_ci : sin_ci
+            if partner !== nothing
+                p_callee = LLVM.called_operand(partner)::LLVM.Function
+                if !call_does_not_throw(partner, p_callee) && (
+                        call_does_not_throw(inst, callee) || (
+                            LLVM.parent(partner) == LLVM.parent(inst) &&
+                                !has_intervening_side_effect(partner, inst)
+                        )
+                    )
+                    push!(needed, ty)
+                    continue
+                end
+            end
+            if (op == "sin" && sin_ci === nothing) || (op == "cos" && cos_ci === nothing)
+                push!(prev_states, (k, prev))
+                trig_map[k] = op == "sin" ? (inst, cos_ci) : (sin_ci, inst)
+            end
+        end
+
+        chs = children[b]
+        for i in length(chs):-1:1
+            push!(stack, (chs[i], TrigPrev[], false))
+        end
+    end
+    return
+end
+
+function emit_sincos_call!(
+        f::LLVM.Function,
+        partner::LLVM.CallInst,
+        sincos_fn::LLVM.Function,
+        x::LLVM.Value,
+        ty::LLVM.LLVMType,
+    )::LLVM.Value
+    ft = sincos_fn.function_type
+    params = ft.parameters
+    return @dispose bld = LLVM.IRBuilder() begin
+        if length(params) == 2 && ft.return_type == LLVM.VoidType()
+            # sret calling convention (e.g. Base.sincos(::Float64) -> void (ptr sret([2 x double]), double))
+            arr_ty = LLVM.ArrayType(ty, 2)
+            slot = @dispose ebld = LLVM.IRBuilder() begin
+                LLVM.position!(ebld, LLVM.before(first(first(f.blocks).instructions)))
+                LLVM.alloca!(ebld, arr_ty, "enzyme_sincos_sret")
+            end
+            LLVM.position!(bld, LLVM.before(partner))
+            sc_call = LLVM.call!(bld, ft, sincos_fn, LLVM.Value[slot, x])
+            push!(sc_call.argument_attributes[1], LLVM.TypeAttribute(:sret, arr_ty))
+            LLVM.callconv!(sc_call, LLVM.callconv(sincos_fn))
+            if haskey(LLVM.metadata(partner), "dbg")
+                LLVM.metadata(sc_call)["dbg"] = LLVM.metadata(partner)["dbg"]
+            elseif f.subprogram !== nothing
+                sc_call.debug_location = LLVM.DILocation(0, 0, f.subprogram)
+            end
+            return LLVM.load!(bld, arr_ty, slot, "enzyme_sincos_val")
+        else
+            LLVM.position!(bld, LLVM.before(partner))
+            sc_call = LLVM.call!(bld, ft, sincos_fn, LLVM.Value[x], "enzyme_sincos")
+            LLVM.callconv!(sc_call, LLVM.callconv(sincos_fn))
+            if haskey(LLVM.metadata(partner), "dbg")
+                LLVM.metadata(sc_call)["dbg"] = LLVM.metadata(partner)["dbg"]
+            elseif f.subprogram !== nothing
+                sc_call.debug_location = LLVM.DILocation(0, 0, f.subprogram)
+            end
+            return sc_call
+        end
+    end
+end
+
+function fuse_sincos_fn!(
+        f::LLVM.Function,
+        bbs::Vector{LLVM.BasicBlock},
+        children::Vector{Vector{Int}},
+        nounwind_map::Dict{LLVM.LLVMType, LLVM.Function},
+        throwing_map::Dict{LLVM.LLVMType, LLVM.Function},
+    )::Bool
+    isempty(bbs) && return false
+    changed = false
+    TrigPair = Tuple{Union{Nothing, LLVM.CallInst}, Union{Nothing, LLVM.CallInst}}
+    TrigPrev = Tuple{Tuple{LLVM.LLVMType, LLVM.Value}, Union{Nothing, TrigPair}}
+    trig_map = Dict{Tuple{LLVM.LLVMType, LLVM.Value}, TrigPair}()
+    replaced_by_sincos = IdDict{LLVM.CallInst, Tuple{LLVM.Value, LLVM.Value}}()
+    to_erase = LLVM.CallInst[]
+    stack = Tuple{Int, Vector{TrigPrev}, Bool}[(1, TrigPrev[], false)]
+
+    while !isempty(stack)
+        b, prev_states, done = stack[end]
+        if done
+            for i in length(prev_states):-1:1
+                k, prev = prev_states[i]
+                if prev === nothing
+                    delete!(trig_map, k)
+                else
+                    trig_map[k] = prev
+                end
+            end
+            pop!(stack)
+            continue
+        end
+        stack[end] = (b, prev_states, true)
+
+        for inst in collect(bbs[b].instructions)
+            isa(inst, LLVM.CallInst) || continue
+            callee = LLVM.called_operand(inst)
+            isa(callee, LLVM.Function) || continue
+            call_does_not_access_memory(inst, callee) || continue
+            op = canonical_math_op(inst)
+            (op == "sin" || op == "cos") || continue
+            ty = LLVM.value_type(inst)
+            nw_cand = get(nounwind_map, ty, nothing)
+            th_cand = get(throwing_map, ty, nothing)
+            (nw_cand === nothing && th_cand === nothing) && continue
+
+            x = first(LLVM.arguments(inst))
+            k = (ty, x)
+            prev = get(trig_map, k, nothing)
+            sin_ci = prev === nothing ? nothing : prev[1]
+            cos_ci = prev === nothing ? nothing : prev[2]
+
+            # Check if dominating sin/cos was already fused into a sincos value.
+            existing_sc = sin_ci !== nothing ? get(replaced_by_sincos, sin_ci, nothing) : nothing
+            if existing_sc === nothing && cos_ci !== nothing
+                existing_sc = get(replaced_by_sincos, cos_ci, nothing)
+            end
+            if existing_sc !== nothing
+                if call_does_not_throw(inst, callee)
+                    LLVM.replace_uses!(inst, op == "sin" ? existing_sc[1] : existing_sc[2])
+                    push!(to_erase, inst)
+                    changed = true
+                end
+                continue
+            end
+
+            partner = op == "sin" ? cos_ci : sin_ci
+            if partner !== nothing
+                p_callee = LLVM.called_operand(partner)::LLVM.Function
+                p_nothrow = call_does_not_throw(partner, p_callee)
+                c_nothrow = call_does_not_throw(inst, callee)
+                sincos_fn = nothing
+                if p_nothrow && c_nothrow
+                    sincos_fn = nw_cand
+                elseif !p_nothrow && (
+                        c_nothrow || (
+                            LLVM.parent(partner) == LLVM.parent(inst) &&
+                                !has_intervening_side_effect(partner, inst)
+                        )
+                    )
+                    sincos_fn = th_cand
+                end
+                if sincos_fn !== nothing && sincos_fn != f
+                    sc_val = emit_sincos_call!(f, partner, sincos_fn, x, ty)
+                    sin_val, cos_val = @dispose bld = LLVM.IRBuilder() begin
+                        LLVM.position!(bld, LLVM.before(partner))
+                        sv = LLVM.extract_value!(bld, sc_val, 0, "enzyme_sincos_s")
+                        cv = LLVM.extract_value!(bld, sc_val, 1, "enzyme_sincos_c")
+                        if op == "sin"
+                            LLVM.replace_uses!(partner, cv)
+                            LLVM.replace_uses!(inst, sv)
+                        else
+                            LLVM.replace_uses!(partner, sv)
+                            LLVM.replace_uses!(inst, cv)
+                        end
+                        (sv, cv)
+                    end
+                    push!(to_erase, partner)
+                    push!(to_erase, inst)
+                    replaced_by_sincos[partner] = (sin_val, cos_val)
+                    changed = true
+                    continue
+                end
+            end
+
+            if (op == "sin" && sin_ci === nothing) || (op == "cos" && cos_ci === nothing)
+                push!(prev_states, (k, prev))
+                trig_map[k] = op == "sin" ? (inst, cos_ci) : (sin_ci, inst)
+            end
+        end
+
+        chs = children[b]
+        for i in length(chs):-1:1
+            push!(stack, (chs[i], TrigPrev[], false))
+        end
+    end
+
+    for ci in to_erase
+        erase!(ci)
+    end
+    return changed
+end
+
+@inline _enzyme_sincos_impl(x::Float64) = Base.sincos(x)
+@inline _enzyme_sincos_impl(x::Float32) = Base.sincos(x)
+
+function dedup_and_fuse_enzyme_math!(
+        mod::LLVM.Module;
+        mode = nothing,
+        world = nothing,
+        enzyme_ctx = nothing,
+        allow_sincos_inject::Bool = false,
+    )::Bool
+    changed = false
+    # Snapshot function names before any on-demand Base.sincos injection.
+    orig_fn_names = String[]
+    dom_cache = Dict{String, Tuple{Vector{LLVM.BasicBlock}, Vector{Vector{Int}}}}()
+
+    for f in mod.functions
+        LLVM.isdeclaration(f) && continue
+        isempty(f.blocks) && continue
+        emath = get(f.function_attributes, "enzyme_math", nothing)
+        if emath !== nothing && (
+                emath.value == "__fd_sincos_1" || emath.value == "__fd_sincos_1f" ||
+                    emath.value == "__fd_sincos_1l" || emath.value == "sincos" ||
+                    emath.value == "sincosf" || emath.value == "sincosl"
+            )
+            continue
+        end
+        has_at_least_two_math_calls(f) || continue
+        bbs, children = compute_idom_children(f)
+        changed |= dedup_enzyme_math_fn!(f, bbs, children)
+        push!(orig_fn_names, f.name)
+        dom_cache[f.name] = (bbs, children)
+    end
+
+    isempty(orig_fn_names) && return changed
+
+    nounwind_map, throwing_map = find_existing_sincos_candidates(mod)
+
+    # Inject Base.sincos on demand for Float64/Float32 when a fusible throwing
+    # sin/cos pair exists and no throwing sincos candidate is already present.
+    if allow_sincos_inject && mode !== nothing && world !== nothing && enzyme_ctx !== nothing
+        needed = Set{LLVM.LLVMType}()
+        for fname in orig_fn_names
+            haskey(mod.functions, fname) || continue
+            f = mod.functions[fname]
+            bbs, children = dom_cache[fname]
+            find_needed_throwing_sincos_types(f, bbs, children, needed)
+        end
+        for (ty, JT) in ((LLVM.DoubleType(), Float64), (LLVM.FloatType(), Float32))
+            (ty in needed && !haskey(throwing_map, ty)) || continue
+            funcspec = my_methodinstance(
+                mode == API.DEM_ForwardMode ? Forward : Reverse,
+                typeof(_enzyme_sincos_impl),
+                Tuple{JT},
+                world,
+            )
+            llvmf = nested_codegen!(mode, mod, funcspec, true)
+            sc_name = llvmf.name
+            for otherMod in enzyme_ctx.modules_to_link
+                for fn in otherMod.functions
+                    if haskey(fn.function_attributes, "enzyme_math")
+                        delete!(fn.function_attributes, :noinline)
+                    end
+                end
+                link_split_existing!(mod, otherMod)
+            end
+            empty!(enzyme_ctx.modules_to_link)
+            throwing_map[ty] = mod.functions[sc_name]
+        end
+    end
+
+    if !isempty(nounwind_map) || !isempty(throwing_map)
+        for fname in orig_fn_names
+            haskey(mod.functions, fname) || continue
+            f = mod.functions[fname]
+            bbs, children = dom_cache[fname]
+            changed |= fuse_sincos_fn!(f, bbs, children, nounwind_map, throwing_map)
+        end
+    end
+
+    return changed
+end

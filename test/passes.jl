@@ -1392,3 +1392,227 @@ end
     @test !occursin("jl_throw", ir)
     @test !occursin("julia.gc_alloc_obj", ir)
 end
+
+@testset "EnzymeMathCSE pass (unit IR)" begin
+    @test @filecheck begin
+        @check_label "define double @test_dedup_sin_cos"
+        @check_next "entry:"
+        @check_next "%s0 = call double @julia_sin(double %x)"
+        @check_next "%c0 = call double @julia_cos(double %x)"
+        @check_not "@llvm.cos.f64"
+        @check_not "@llvm.sin.f64"
+        @check_next "%a = fmul fast double %d, %c0"
+        @check_next "%b = fmul fast double %d, %s0"
+
+        @check_label "define double @test_no_drop_throw"
+        @check_next "entry:"
+        @check_next "%s0 = call double @llvm.sin.f64(double %x)"
+        @check_next "%s1 = call double @julia_sin(double %x)"
+
+        @check_label "define double @test_fmf_intersect"
+        @check_next "entry:"
+        @check_next "%e0 = call double @llvm.exp.f64(double %x)"
+        @check_next "%r = fadd double %e0, %e0"
+
+        @check_label "define double @test_non_dominating"
+        @check "left:"
+        @check_next "%e1 = call double @julia_exp(double %x)"
+        @check "right:"
+        @check_next "%e2 = call double @llvm.exp.f64(double %x)"
+
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module, """
+                declare double @julia_sin(double) #0
+                declare double @julia_cos(double) #1
+                declare double @julia_exp(double) #2
+                declare double @llvm.sin.f64(double) #3
+                declare double @llvm.cos.f64(double) #3
+                declare double @llvm.exp.f64(double) #3
+
+                define double @test_dedup_sin_cos(double %x, double %d) {
+                entry:
+                  %s0 = call double @julia_sin(double %x)
+                  %c0 = call double @julia_cos(double %x)
+                  %c1 = call fast double @llvm.cos.f64(double %x)
+                  %s1 = call fast double @llvm.sin.f64(double %x)
+                  %a = fmul fast double %d, %c1
+                  %b = fmul fast double %d, %s1
+                  %r = fsub fast double %a, %b
+                  ret double %r
+                }
+
+                define double @test_no_drop_throw(double %x) {
+                entry:
+                  %s0 = call double @llvm.sin.f64(double %x)
+                  %s1 = call double @julia_sin(double %x)
+                  %r = fadd double %s0, %s1
+                  ret double %r
+                }
+
+                define double @test_fmf_intersect(double %x) {
+                entry:
+                  %e0 = call fast double @llvm.exp.f64(double %x)
+                  %e1 = call double @llvm.exp.f64(double %x)
+                  %r = fadd double %e0, %e1
+                  ret double %r
+                }
+
+                define double @test_non_dominating(i1 %cond, double %x) {
+                entry:
+                  br i1 %cond, label %left, label %right
+                left:
+                  %e1 = call double @julia_exp(double %x)
+                  br label %merge
+                right:
+                  %e2 = call double @llvm.exp.f64(double %x)
+                  br label %merge
+                merge:
+                  %res = phi double [ %e1, %left ], [ %e2, %right ]
+                  ret double %res
+                }
+
+                attributes #0 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="sin" }
+                attributes #1 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="cos" }
+                attributes #2 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="exp" }
+                attributes #3 = { nofree nosync nounwind speculatable willreturn memory(none) }
+                """
+            )
+            Enzyme.Compiler.dedup_and_fuse_enzyme_math!(mod)
+            LLVM.verify(mod)
+            string(mod)
+        end
+    end
+
+    @test @filecheck begin
+        @check_label "define double @test_dedup_from_sincos"
+        @check_next "entry:"
+        @check_next "%sc = call [2 x double] @julia_sincos(double %x)"
+        @check_not "@llvm.sin.f64"
+        @check_not "@llvm.cos.f64"
+        @check "extractvalue [2 x double] %sc, 0"
+        @check "extractvalue [2 x double] %sc, 1"
+
+        @check_label "define double @test_fuse_same_bb"
+        @check_next "entry:"
+        @check "call [2 x double] @julia_sincos(double %x)"
+        @check_not "@julia_sin"
+        @check_not "@julia_cos"
+
+        @check_label "define double @test_fuse_cross_bb_siblings"
+        @check_next "entry:"
+        @check "call [2 x double] @julia_sincos(double %x)"
+        @check "extractvalue [2 x double]"
+        @check "extractvalue [2 x double]"
+        @check_not "@julia_sin"
+        @check_not "@llvm.cos.f64"
+        @check "left:"
+        @check_not "@llvm.cos.f64"
+        @check "right:"
+        @check_not "@llvm.cos.f64"
+
+        @check_label "define double @test_no_fuse_nounwind_into_throwing"
+        @check_next "entry:"
+        @check_next "%s = call double @llvm.sin.f64(double %x)"
+        @check_next "%c = call double @llvm.cos.f64(double %x)"
+        @check_not "@julia_sincos"
+
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module, """
+                declare double @julia_sin(double) #0
+                declare double @julia_cos(double) #1
+                declare [2 x double] @julia_sincos(double) #2
+                declare double @llvm.sin.f64(double) #3
+                declare double @llvm.cos.f64(double) #3
+
+                define double @test_dedup_from_sincos(double %x) {
+                entry:
+                  %sc = call [2 x double] @julia_sincos(double %x)
+                  %s = call fast double @llvm.sin.f64(double %x)
+                  %c = call fast double @llvm.cos.f64(double %x)
+                  %r = fadd double %s, %c
+                  ret double %r
+                }
+
+                define double @test_fuse_same_bb(double %x) {
+                entry:
+                  %s = call double @julia_sin(double %x)
+                  %c = call double @julia_cos(double %x)
+                  %r = fadd double %s, %c
+                  ret double %r
+                }
+
+                define double @test_fuse_cross_bb_siblings(i1 %cond, double %x) {
+                entry:
+                  %s = call double @julia_sin(double %x)
+                  br i1 %cond, label %left, label %right
+                left:
+                  %c1 = call fast double @llvm.cos.f64(double %x)
+                  %r1 = fadd double %s, %c1
+                  br label %merge
+                right:
+                  %c2 = call fast double @llvm.cos.f64(double %x)
+                  %r2 = fsub double %s, %c2
+                  br label %merge
+                merge:
+                  %res = phi double [ %r1, %left ], [ %r2, %right ]
+                  ret double %res
+                }
+
+                define double @test_no_fuse_nounwind_into_throwing(double %x) {
+                entry:
+                  %s = call double @llvm.sin.f64(double %x)
+                  %c = call double @llvm.cos.f64(double %x)
+                  %r = fadd double %s, %c
+                  ret double %r
+                }
+
+                attributes #0 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="sin" }
+                attributes #1 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="cos" }
+                attributes #2 = { nofree noinline nosync willreturn memory(none) "enzyme_math"="__fd_sincos_1" }
+                attributes #3 = { nofree nosync nounwind speculatable willreturn memory(none) }
+                """
+            )
+            Enzyme.Compiler.dedup_and_fuse_enzyme_math!(mod)
+            LLVM.verify(mod)
+            string(mod)
+        end
+    end
+end
+
+mathcse_sin(x) = sin(x)
+mathcse_sincos_mul(x) = sin(x) * cos(x)
+mathcse_exp_sin(x) = exp(x) * sin(x) + cos(x)
+
+@testset "EnzymeMathCSE + Base.sincos fusion (end-to-end AD)" begin
+    for T in (Float64, Float32)
+        x = T(0.73)
+        @test autodiff(Reverse, mathcse_sin, Active, Active(x))[1][1] ≈ cos(x)
+        @test autodiff(ReverseWithPrimal, mathcse_sin, Active, Active(x))[2] ≈ sin(x)
+        @test autodiff(Reverse, mathcse_sincos_mul, Active, Active(x))[1][1] ≈ cos(x)^2 - sin(x)^2
+        @test autodiff(Reverse, mathcse_exp_sin, Active, Active(x))[1][1] ≈ exp(x) * (sin(x) + cos(x)) - sin(x)
+        @test autodiff(Forward, mathcse_sincos_mul, Duplicated(x, one(T)))[1] ≈ cos(x)^2 - sin(x)^2
+        @test autodiff(set_abi(Reverse, InlineABI), mathcse_sincos_mul, Active, Active(x))[1][1] ≈ cos(x)^2 - sin(x)^2
+        @test_throws DomainError autodiff(Reverse, mathcse_sin, Active, Active(T(Inf)))
+        @test_throws DomainError autodiff(Reverse, mathcse_sincos_mul, Active, Active(T(Inf)))
+    end
+
+    GPUCompiler.JuliaContext() do _
+        for (fn, T) in (
+                (mathcse_sin, Float64),
+                (mathcse_sincos_mul, Float64),
+                (mathcse_sincos_mul, Float32),
+                (mathcse_exp_sin, Float64),
+            )
+            llvmf, mod = Enzyme.Compiler.reflect(fn, Active, Tuple{Active{T}}; second_stage = true)
+            ir = string(llvmf)
+            @test !occursin("@llvm.sin.", ir)
+            @test !occursin("@llvm.cos.", ir)
+            @test !occursin("@llvm.exp.", ir)
+            @test !occursin("julia_sin_", ir)
+            @test !occursin("julia_cos_", ir)
+            LLVM.dispose(mod)
+        end
+    end
+end

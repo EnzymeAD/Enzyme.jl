@@ -7462,6 +7462,13 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     API.EnzymeReplaceFunctionImplementation(mod)
+    dedup_and_fuse_enzyme_math!(
+        mod;
+        mode,
+        world = job.world,
+        enzyme_ctx,
+        allow_sincos_inject = primal_target isa GPUCompiler.NativeCompilerTarget && !device_module,
+    )
 
     # Every deferred module is linked by now, so nothing declares the entry of
     # an imported cached thunk any more.
