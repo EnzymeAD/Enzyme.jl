@@ -1,6 +1,7 @@
 using Enzyme
 using Test
 using LinearAlgebra
+import Libdl
 
 f0(x) = 1.0 + x
 function vrec(start, x)
@@ -908,6 +909,15 @@ end
     )
 
     Enzyme.API.looseTypeAnalysis!(false)
+    if Libdl.dlsym(Libdl.dlopen(Enzyme.API.libEnzyme), :EnzymeNoTypeErrorLevel; throw_error = false) !== nothing
+        Enzyme.API.noTypeErrorLevel!(0)
+        autodiff(
+            Enzyme.Reverse,
+            permute_boundary_conditions,
+            Duplicated(bc, d_bc)
+        )
+        Enzyme.API.noTypeErrorLevel!(3)
+    end
 end
 
 const N_SAMPLES = 500
