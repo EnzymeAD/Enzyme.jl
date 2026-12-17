@@ -58,6 +58,7 @@ using LLVM.Interop
 import LLVM: Target, TargetMachine
 import SparseArrays
 using Printf
+import Logging
 
 using Preferences
 
@@ -6370,6 +6371,16 @@ function link_split_existing!(mod::LLVM.Module, newmod::LLVM.Module)
     return nothing
 end
 
+# The log state of a logger that writes to `Core.stderr`, which does not switch tasks
+# (see `GPUCompiler.@safe_warn`). Custom loggers are bypassed, except for the verbosity of
+# the global logger. That is queried in the latest world, as loggers are usually defined
+# after the compiler, which may run in an older world.
+function safe_logstate()
+    io = IOContext(Core.stderr, :color => get(stderr, :color, false)::Bool)
+    min_level = Base.invokelatest(Logging.min_enabled_level, Logging.global_logger())::Logging.LogLevel
+    return Base.CoreLogging.LogState(Logging.ConsoleLogger(io, min_level))
+end
+
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
@@ -6382,8 +6393,26 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
         job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
     end
     enzyme_ctx = EnzymeContext(job.world)
-    mod, meta = @with ENZYME_CONTEXT => enzyme_ctx begin
-        compile_unhooked_impl(output, job)
+    # LLVM.jl logs the warnings that Enzyme reports as LLVM diagnostics with `@warn`, from
+    # the diagnostic handler that LLVM calls. Writing to `stderr` may switch tasks, which
+    # is not allowed in the generated functions this runs in, so log to `Core.stderr`
+    # for the duration of the compilation, like `@safe_warn` does for a single message.
+    logstate = safe_logstate()
+    mod, meta = @static if VERSION < v"1.11-"
+        task = current_task()
+        previous_logstate = task.logstate
+        try
+            task.logstate = logstate
+            @with ENZYME_CONTEXT => enzyme_ctx begin
+                compile_unhooked_impl(output, job)
+            end
+        finally
+            task.logstate = previous_logstate
+        end
+    else
+        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
+            compile_unhooked_impl(output, job)
+        end
     end
     # The code a compilation in progress builds contains this one's, and is only as current
     # as the activity results this one used.
