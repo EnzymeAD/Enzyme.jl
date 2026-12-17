@@ -93,4 +93,32 @@ between_unrelated() = 1
     @test Base.invokelatest(between_grad) == 12.0
 end
 
+# A rule of the same group for another argument type does not change the derivative; the
+# relevant rule is deleted after the newest world compiled with it, then defined again.
+# Each world gets the thunk of the rules it has.
+group_g(x) = x * x
+group_f(x) = group_g(x) + 1
+group_grad() = autodiff(Forward, group_f, Duplicated(3.0, 1.0))[1]
+group_rules() = methods(inactive, Tuple{typeof(group_g), Float64})
+
+@testset "a rule deleted and defined again, with an unrelated rule of its group" begin
+    w_none = Base.get_world_counter()
+    @eval inactive(::typeof(group_g), ::Int) = nothing
+    w_unrelated = Base.get_world_counter()
+    @eval inactive(::typeof(group_g), ::Float64) = nothing
+    w_rule = Base.get_world_counter()
+    @test Base.invokelatest(group_grad) == 0.0
+    @test Base.invoke_in_world(w_unrelated, group_grad) == 6.0
+    @test Base.invoke_in_world(w_none, group_grad) == 6.0
+    Base.delete_method(only(Base.invokelatest(group_rules)))
+    w_deleted = Base.get_world_counter()
+    @test Base.invokelatest(group_grad) == 6.0
+    @test Base.invoke_in_world(w_rule, group_grad) == 0.0
+    @test Base.invoke_in_world(w_unrelated, group_grad) == 6.0
+    @eval inactive(::typeof(group_g), ::Float64) = nothing
+    @test Base.invokelatest(group_grad) == 0.0
+    @test Base.invoke_in_world(w_deleted, group_grad) == 6.0
+    @test Base.invoke_in_world(w_none, group_grad) == 6.0
+end
+
 end # module
