@@ -638,6 +638,130 @@ end
 
 const TypesNotToDisect = Set{Type}([BigFloat])
 
+"""
+    homogeneous_vararg_eltype(T)
+
+For a tuple of unknown length but uniform concrete element type -- such as
+`Tuple{Vararg{E}}`, the inferred type of `ntuple(f, n)` for a runtime `n` --
+return `E`, else `nothing`. Such a type is not concrete, but its layout is: every
+element sits at a multiple of `vararg_stride(E)`, whatever the length.
+"""
+function homogeneous_vararg_eltype(@nospecialize(T))
+    T isa DataType || return nothing
+    T <: Tuple || return nothing
+    params = T.parameters
+    length(params) == 1 || return nothing
+    va = params[1]
+    va isa Core.TypeofVararg || return nothing
+    isdefined(va, :N) && return nothing
+    E = va.T
+    (E isa DataType && Base.isconcretetype(E)) || return nothing
+    vararg_stride(E) > 0 || return nothing
+    return E
+end
+
+vararg_stride(@nospecialize(E::Type))::Int = Base.allocatedinline(E) ? sizeof(E) : sizeof(Ptr{Cvoid})
+
+"""
+    known_factor(v)
+
+An integer that the integer value `v` is known to be a multiple of, found by
+looking through constant multiplications and shifts, sums and phis (`0` if `v` is
+known to be zero, `1` if nothing is known).
+"""
+function known_factor(@nospecialize(v::LLVM.Value), seen::Set{LLVM.PHIInst} = Set{LLVM.PHIInst}())::Int
+    if isa(v, LLVM.ConstantInt)
+        return abs(convert(Int, v))
+    end
+    if isa(v, LLVM.PHIInst)
+        # A phi already being visited is reached around a loop: if every value
+        # entering the loop, and every step taken around it, is a multiple of
+        # the result, so is the phi.
+        v in seen && return 0
+        push!(seen, v)
+        g = 0
+        for (inc, _) in v.incoming
+            g = gcd(g, known_factor(inc, seen))
+            g == 1 && break
+        end
+        delete!(seen, v)
+        return g
+    end
+    if isa(v, LLVM.Instruction)
+        opc = v.opcode
+        if opc == LLVM.Opcode.Mul
+            return known_factor(v.operands[1], seen) * known_factor(v.operands[2], seen)
+        elseif opc == LLVM.Opcode.Shl
+            b = v.operands[2]
+            if isa(b, LLVM.ConstantInt) && 0 <= convert(Int, b) < 8 * sizeof(Int) - 2
+                return known_factor(v.operands[1], seen) << convert(Int, b)
+            end
+        elseif opc == LLVM.Opcode.Add || opc == LLVM.Opcode.Sub
+            return gcd(known_factor(v.operands[1], seen), known_factor(v.operands[2], seen))
+        end
+    end
+    return 1
+end
+
+"""
+    abs_typeof_vararg_tuple_gep(arg, enzyme_ctx, partial, seenphis)
+
+For a GEP `arg` with exactly one variable index off a tuple of unknown length but
+uniform element type (see [`homogeneous_vararg_eltype`](@ref)): if the step is a
+whole number of elements and the result lands on an element boundary, what follows
+is again such a tuple, so return `(true, T, byref)` of the tuple. Otherwise
+`(false, nothing, nothing)`.
+"""
+function abs_typeof_vararg_tuple_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+    # The pointer being indexed may itself be a constant-offset gep off of the
+    # typed base, so look through any such constant offsets here.
+    base, base_offset = get_base_and_offset(arg.operands[1])
+    legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
+    (legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF)) || return (false, nothing, nothing)
+    ET = homogeneous_vararg_eltype(typ)
+    ET === nothing && return (false, nothing, nothing)
+
+    indices = LLVM.Value[arg.operands[2:end]...]
+    var = findall(!Base.Fix2(isa, LLVM.ConstantInt), indices)
+    length(var) == 1 || return (false, nothing, nothing)
+    vi = only(var)
+    idx = indices[vi]
+    idx.value_type isa LLVM.IntegerType || return (false, nothing, nothing)
+
+    source_type = arg.source_element_type
+    base_ptr = arg.operands[1]
+    dl = arg.parent.parent.parent.datalayout
+
+    offset_0, offset_1 = @dispose b = LLVM.IRBuilder() begin
+        position!(b, LLVM.before(arg))
+
+        tmp_indices_0 = copy(indices)
+        tmp_indices_0[vi] = LLVM.ConstantInt(idx.value_type, 0)
+        tmp_gep_0 = LLVM.gep!(b, source_type, base_ptr, tmp_indices_0)
+
+        tmp_indices_1 = copy(indices)
+        tmp_indices_1[vi] = LLVM.ConstantInt(idx.value_type, 1)
+        tmp_gep_1 = LLVM.gep!(b, source_type, base_ptr, tmp_indices_1)
+
+        offsets = (
+            LLVM.constant_offset(tmp_gep_0, dl),
+            LLVM.constant_offset(tmp_gep_1, dl),
+        )
+
+        erase!(tmp_gep_0)
+        erase!(tmp_gep_1)
+        offsets
+    end
+    (offset_0 !== nothing && offset_1 !== nothing) || return (false, nothing, nothing)
+
+    stride = vararg_stride(ET)
+    if Base.mod((Int(offset_1) - Int(offset_0)) * known_factor(idx), stride) == 0 &&
+            Base.mod(base_offset + Int(offset_0), stride) == 0
+        return (true, typ, byref)
+    end
+    return (false, nothing, nothing)
+end
+
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
         partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
@@ -906,6 +1030,11 @@ function abs_typeof(
         end
 
         _, RT = enzyme_custom_extract_mi(arg, false)
+        if RT !== nothing && homogeneous_vararg_eltype(RT) !== nothing &&
+                arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+            # Not concrete, so returned boxed.
+            return (true, RT, GPUCompiler.MUT_REF)
+        end
         if RT !== nothing && arg.value_type != LLVM.VoidType() && (partial || Base.isconcretetype(RT))
             llrt, sret, returnRoots = get_return_info(RT)
             if sret === nothing
@@ -942,6 +1071,21 @@ function abs_typeof(
         dl = arg.parent.parent.parent.datalayout
 
         shouldLoad = true
+
+        if legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF)
+            ET = homogeneous_vararg_eltype(typ)
+            if ET !== nothing
+                # Every element is laid out alike, so which one is loaded from
+                # does not matter.
+                typ = ET
+                offset = Base.mod(offset, vararg_stride(ET))
+                if !Base.allocatedinline(ET)
+                    # The element slot holds a pointer to the element.
+                    shouldLoad = false
+                    byref = GPUCompiler.MUT_REF
+                end
+            end
+        end
 
         if legal && typ <: Ptr && Base.isconcretetype(typ) && byref == GPUCompiler.BITS_VALUE
             ET = eltype(typ)
@@ -1172,6 +1316,10 @@ function abs_typeof(
     end
 
     if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
+        legal, typ, byref = abs_typeof_vararg_tuple_gep(arg, enzyme_ctx, partial, seenphis)
+        if legal
+            return (true, typ, byref)
+        end
         legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
         if legal && inner == 0
             return (true, typ, byref)
