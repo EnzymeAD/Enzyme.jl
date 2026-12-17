@@ -70,6 +70,25 @@ function define_absolute_symbol(jd, lljit, name::String)
     return false
 end
 
+# Return the address of the function that returns the pgcstack of the current task, as Julia's
+# runtime selects it.
+#
+# Julia's `LowerPTLS` pass, which the Enzyme pipeline runs (see `optimize.jl`), lowers
+# `julia.get_pgcstack` in code for the JIT to a call of `jl_get_pgcstack_resolved` when it
+# cannot inline the access to the thread-local storage. This is the case on Windows. Julia
+# defines this name with this address only in its JITDylib "JuliaOJIT" (`add_named_global` in
+# `codegen.cpp`). Since Julia 1.14 (JuliaLang/julia#60988), the JITDylibs of `dylib` do not
+# resolve the names in that JITDylib, so `__init__` defines the name in the JITDylib of the
+# globals of Enzyme. JuliaLang/julia#64648 removes the call of `jl_get_pgcstack_resolved` on
+# Julia master.
+function pgcstack_getter()
+    getter = Ref{Ptr{Cvoid}}(C_NULL)
+    # `jl_pgcstack_key_t` is a `DWORD` on Windows and has the size of a pointer elsewhere.
+    key = Ref{UInt64}(0)
+    @ccall jl_pgcstack_getkey(getter::Ptr{Ptr{Cvoid}}, key::Ptr{UInt64})::Cvoid
+    return getter[]
+end
+
 function setup_globals()
     opt_level = Base.JLOptions().opt_level
     if opt_level < 2
@@ -159,6 +178,9 @@ function __init__()
     for (k, v) in Compiler.JuliaEnzymeNameMap
         ptr = Compiler.unsafe_to_ptr(Compiler.unbind(v))
         push!(pairs, mangle(lljit, "ejl_" * k) => ptr)
+    end
+    @static if VERSION >= v"1.14.0-DEV.2171"
+        push!(pairs, mangle(lljit, "jl_get_pgcstack_resolved") => pgcstack_getter())
     end
     define!(jd_globals, absolute_symbols(pairs))
 
