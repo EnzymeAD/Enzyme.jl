@@ -1211,22 +1211,44 @@ end
 
 
 """
+    noTypeErrorLevel!(val::Integer)
+
+Control how Enzyme handles missing type information during differentiation:
+- `3`: all missing-type warnings and errors emit an `EnzymeNoTypeError` (default in Enzyme.jl)
+- `2`: default Enzyme behavior (strict sites emit errors, load/store fallbacks emit warnings)
+- `1`: loose type analysis enabled, still printing warnings
+- `0`: loose type analysis enabled, no warnings
+"""
+function noTypeErrorLevel!(val::Integer)
+    ptr = cglobal((:EnzymeNoTypeErrorLevel, libEnzyme))
+    return ccall((:EnzymeSetCLInteger, libEnzyme), Cvoid, (Ptr{Cvoid}, Int64), ptr, Int64(val))
+end
+
+"""
     looseTypeAnalysis!(val::Bool)
 
 Enzyme runs a type analysis to deduce the corresponding types of all values being
 differentiated. This is necessary to compute correct derivatives of various values.
 For example, a copy of Float32's requires a different derivative than a memcpy of
 Float64's, Ptr's, etc. In some cases Enzyme may not be able to deduce all the types
-necessary and throw an unknown type error. If this is the case, open an issue. 
-One can silence these issues by setting `looseTypeAnalysis!(true)` which tells 
-Enzyme to make its best guess. This will remove the error and allow differentiation
-to continue, however, it may produce incorrect results. Alternatively one can
-consider increasing the space of the evaluated type lattice which gives Enzyme
-more time to run a more thorough analysis through the use of [`maxtypeoffset!`](@ref)
+necessary and throw an unknown type error. If this is the case, open an issue.
+One can silence these issues by setting `looseTypeAnalysis!(true)` which tells
+Enzyme to make its best guess (equivalent to [`noTypeErrorLevel!`](@ref)`(1)`,
+whereas `looseTypeAnalysis!(false)` restores [`noTypeErrorLevel!`](@ref)`(3)`).
+This will remove the error and allow differentiation to continue, however, it may
+produce incorrect results. Alternatively one can consider increasing the space of
+the evaluated type lattice which gives Enzyme more time to run a more thorough
+analysis through the use of [`maxtypeoffset!`](@ref).
 """
 function looseTypeAnalysis!(val)
+    handle = Libdl.dlopen(libEnzyme)
+    ptr = Libdl.dlsym(handle, :EnzymeNoTypeErrorLevel; throw_error = false)
+    if ptr !== nothing
+        lvl = Bool(val) ? Int64(1) : Int64(3)
+        return ccall((:EnzymeSetCLInteger, libEnzyme), Cvoid, (Ptr{Cvoid}, Int64), ptr, lvl)
+    end
     ptr = cglobal((:looseTypeAnalysis, libEnzyme))
-    return ccall((:EnzymeSetCLInteger, libEnzyme), Cvoid, (Ptr{Cvoid}, UInt8), ptr, val)
+    return ccall((:EnzymeSetCLBool, libEnzyme), Cvoid, (Ptr{Cvoid}, UInt8), ptr, Bool(val))
 end
 
 
@@ -1412,6 +1434,10 @@ function __init__()
     ptr = cglobal((:EnzymeJuliaAddrLoad, libEnzyme))
     val = true
     ccall((:EnzymeSetCLBool, libEnzyme), Cvoid, (Ptr{Cvoid}, UInt8), ptr, val)
+    handle = Libdl.dlopen(libEnzyme)
+    if Libdl.dlsym(handle, :EnzymeNoTypeErrorLevel; throw_error = false) !== nothing
+        noTypeErrorLevel!(3)
+    end
     return zcache!(true)
 end
 
