@@ -11,6 +11,7 @@ import Enzyme:
     BatchDuplicated,
     BatchDuplicatedNoNeed,
     BatchDuplicatedFunc,
+    BatchActiveFunc,
     Annotation,
     guess_activity,
     eltype,
@@ -3957,6 +3958,23 @@ function create_abi_wrapper(
             if arg_rooting && arg_roots != 0
                 push!(T_wrapperargs, convert(LLVMType, AnyArray(width * arg_roots)))
             end
+        elseif rettype <: BatchActiveFunc
+            @assert !sret_union
+            @assert width == batch_size(rettype)
+            if allocatedinline(actualRetType) != allocatedinline(literal_rt)
+                throw(NonInferredActiveReturn(actualRetType, rettype))
+            end
+            if !allocatedinline(actualRetType)
+                throw(
+                    AssertionError(
+                        "Base.allocatedinline(actualRetType) returns false: actualRetType = $(actualRetType), rettype = $(rettype)",
+                    ),
+                )
+            end
+            arg_roots = inline_roots_type(actualRetType)
+            if arg_rooting
+                @assert arg_roots == 0
+            end
         end
     end
 
@@ -4031,7 +4049,7 @@ function create_abi_wrapper(
                 end
             end
         else
-            @assert rettype <: Const || rettype <: Active
+            @assert rettype <: Const || rettype <: Active || rettype <: BatchActiveFunc
             push!(sret_types, Nothing)
         end
     end
@@ -4342,10 +4360,53 @@ function create_abi_wrapper(
         end
     end
 
-    if is_adjoint &&
-            (rettype <: Active || rettype <: MixedDuplicated || rettype <: BatchMixedDuplicated)
-        push!(realparms, params[i])
-        i += 1
+    if is_adjoint
+        if rettype <: Active || rettype <: MixedDuplicated || rettype <: BatchMixedDuplicated
+            push!(realparms, params[i])
+            i += 1
+        elseif rettype <: BatchActiveFunc
+            Func = get_func(rettype)
+            if !Base.issingletontype(Func)
+                throw(
+                    AssertionError(
+                        "BatchActiveFunc seed function type $Func must be a singleton type",
+                    ),
+                )
+            end
+            funcspec = my_methodinstance(Reverse, Func, Tuple{}, world)
+            llvmf = nested_codegen!(Mode, mod, funcspec, true)
+            push!(llvmf.function_attributes, EnumAttribute(:alwaysinline))
+            Func_RT = return_type(interp, funcspec)
+            expected_Func_RT = width == 1 ? actualRetType : NTuple{width, actualRetType}
+            if Func_RT != expected_Func_RT
+                throw(
+                    AssertionError(
+                        "BatchActiveFunc seed function $Func returned $Func_RT, expected $expected_Func_RT",
+                    ),
+                )
+            end
+            _, psret, preturnRoots = get_return_info(Func_RT)
+            @assert preturnRoots === nothing
+            seed_args = LLVM.Value[]
+            if psret !== nothing
+                psret = alloca!(builder, convert(LLVMType, Func_RT), "psret")
+                push!(seed_args, psret)
+            end
+            res = LLVM.call!(builder, llvmf.function_type, llvmf, seed_args)
+            if psret !== nothing
+                attr = TypeAttribute(:sret, convert(LLVMType, Func_RT))
+                push!(res.argument_attributes[1], attr)
+            end
+            if llvm_f.subprogram !== nothing
+                res.debug_location = DILocation(0, 0, llvm_f.subprogram)
+            end
+            if psret !== nothing
+                res = load!(builder, convert(LLVMType, Func_RT), psret)
+            end
+            expected_dret_ty = enzymefn.function_type.parameters[length(realparms) + 1]
+            res = calling_conv_fixup(builder, res, expected_dret_ty)
+            push!(realparms, res)
+        end
     end
 
     if needs_tape
@@ -5402,8 +5463,8 @@ function lower_convention(
     sret = sret !== nothing
     returnRoots = returnRoots !== nothing
 
-    loweredReturn = RetActivity <: Active && !allocatedinline(actualRetType)
-    if (RetActivity <: Active || RetActivity <: MixedDuplicated ||  RetActivity <: BatchMixedDuplicated) && (allocatedinline(actualRetType) != allocatedinline(eltype(RetActivity)))
+    loweredReturn = (RetActivity <: Active || RetActivity <: BatchActiveFunc) && !allocatedinline(actualRetType)
+    if (RetActivity <: Active || RetActivity <: BatchActiveFunc || RetActivity <: MixedDuplicated ||  RetActivity <: BatchMixedDuplicated) && (allocatedinline(actualRetType) != allocatedinline(eltype(RetActivity)))
         @assert !allocatedinline(actualRetType)
         loweredReturn = true
     end
@@ -8045,6 +8106,8 @@ const DumpLLVMCall = Ref(false)
             push!(types, j_drT)
             push!(ccexprs, argexprs[i])
             i += 1
+        elseif rettype <: BatchActiveFunc
+            @assert allocatedinline(jlRT)
         end
     end
 
