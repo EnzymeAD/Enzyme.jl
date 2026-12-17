@@ -189,3 +189,26 @@ end
             Enzyme.gradient(Reverse, Const(f_mulv), U, Const(v))[1]
     end
 end
+
+@testset "Fallback BLAS replacement for wrappers without a rule in current mode" begin
+    function complex_fwd_grad(f, A)
+        g = zeros(ComplexF64, size(A))
+        for i in eachindex(A)
+            dAr = zeros(ComplexF64, size(A))
+            dAr[i] = 1.0
+            dAi = zeros(ComplexF64, size(A))
+            dAi[i] = im
+            g[i] =
+                autodiff(Forward, Const(f), Duplicated(A, dAr))[1] +
+                im * autodiff(Forward, Const(f), Duplicated(A, dAi))[1]
+        end
+        return g
+    end
+    A = ComplexF64[2.0 + 0.3im 0.4 - 0.1im; 0.0 1.5 + 0.2im]
+    B0 = ComplexF64[1.0 - 0.2im 0.5 + 0.4im; -0.3 + 0.1im 0.8 - 0.5im]
+    α = ComplexF64(1.2 - 0.3im)
+    f_trmm(M) = (Y = copy(B0); BLAS.trmm!('L', 'U', 'N', 'N', α, M, Y); sum(real, Y))
+    f_trsm(M) = (Y = copy(B0); BLAS.trsm!('L', 'U', 'N', 'N', α, M, Y); sum(real, Y))
+    @test Enzyme.gradient(Reverse, Const(f_trmm), A)[1] ≈ complex_fwd_grad(f_trmm, A)
+    @test Enzyme.gradient(Reverse, Const(f_trsm), A)[1] ≈ complex_fwd_grad(f_trsm, A)
+end
