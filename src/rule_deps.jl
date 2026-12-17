@@ -458,6 +458,63 @@ function add_rule_group_edge!(edges::Vector{Any}, @nospecialize(group::Type), wo
 end
 
 """
+    add_overlay_rule_edges!(edges, sig, table, world, min_world, max_world)
+
+Add the edges for code that depends on the methods of the overlay method table `table`
+that match `sig` in `world`, and narrow `min_world` and `max_world` to the worlds the
+lookup holds in.
+
+Before Julia 1.12 these are the edges of the lookup ([`add_rule_lookup_edges!`](@ref)):
+Julia keeps the edge on a signature in the method table it is for. Since Julia 1.12 they
+are the methods that matched, so that the code is invalidated when one of them is replaced
+or deleted. An edge on a signature is then checked against a method defined in any method
+table, overlay tables included, and the caller takes the one of the internal method table
+([`add_rule_edges!`](@ref)). The record of the lookup is left out: Julia verifies it
+against the internal method table when a package image loads, where it would never hold.
+Nor does Julia then check the edge on a signature against the overlay tables
+(JuliaLang/julia#63959): code in a package image that depends on a lookup that found
+nothing in an overlay table does not notice a rule defined there before the image loads.
+"""
+function add_overlay_rule_edges!(edges::Vector{Any}, @nospecialize(sig), table::Core.MethodTable, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    @static if VERSION < v"1.12-"
+        return add_rule_lookup_edges!(edges, sig, table, world, min_world, max_world)
+    else
+        matches = lookup_rule_methods(sig, table, world, min_world, max_world)
+        if !(matches isa Vector)
+            # Not a lookup Julia answers in full: the code holds in `world` only.
+            min_world[] = max(min_world[], world)
+            max_world[] = min(max_world[], world)
+            return edges
+        end
+        for match in matches
+            match = match::Core.MethodMatch
+            push!(
+                edges, ccall(
+                    :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+                    (Any, Any, Any), match.method, match.spec_types, match.sparams
+                )
+            )
+        end
+        return edges
+    end
+end
+
+# The edge on the rule signature `sig` in the internal method table: the one of its group,
+# once for the signatures in `seen`.
+function add_rule_signature_edge!(edges::Vector{Any}, seen::Base.IdSet{Any}, @nospecialize(sig), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    group = rule_group_sig(sig)
+    key = group === nothing ? sig : group
+    key in seen && return edges
+    push!(seen, key)
+    if group === nothing
+        add_rule_lookup_edges!(edges, sig, nothing, world, min_world, max_world)
+    else
+        add_rule_group_edge!(edges, group, world, min_world, max_world)
+    end
+    return edges
+end
+
+"""
     add_rule_edges!(edges, deps, world, min_world, max_world)
 
 Add the edges that keep code built in `world` from the rule answers `deps` current, and
@@ -465,12 +522,11 @@ narrow `min_world` and `max_world` to the worlds the answers hold in; the caller
 the code it returns with them ([`bound_worlds!`](@ref)).
 
 For each lookup in the internal method table, the edge is the one of its group
-([`add_rule_group_edge!`](@ref)). A lookup in an overlay method table has an edge on
-every method of the rule function in that table before Julia 1.12, and none since: Julia
-then keeps the edges on a signature for the internal method table only, and does not
-verify one on an overlay table when a package image loads (JuliaLang/julia#63959). So a
-rule a back-end defines in its overlay table after the code is built goes unnoticed
-there. `deps` need not have all the answers the code depends on: the caller also takes
+([`add_rule_group_edge!`](@ref)). A lookup in an overlay method table has the edges of
+[`add_overlay_rule_edges!`](@ref), and since Julia 1.12 the edge of its group as well:
+Julia then checks the edges on a signature against a method defined in any method table,
+so the edge of the group also tells of a rule a back-end defines in its overlay table.
+`deps` need not have all the answers the code depends on: the caller also takes
 the edges on every rule (`add_compilation_edges!`).
 """
 function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
@@ -496,16 +552,7 @@ function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, world::UInt, min_wo
                 end
             end
             if table === nothing
-                group = rule_group_sig(lookup.sig)
-                key = group === nothing ? lookup.sig : group
-                if !(key in seen)
-                    push!(seen, key)
-                    if group === nothing
-                        add_rule_lookup_edges!(edges, lookup.sig, nothing, world, min_world, max_world)
-                    else
-                        add_rule_group_edge!(edges, group, world, min_world, max_world)
-                    end
-                end
+                add_rule_signature_edge!(edges, seen, lookup.sig, world, min_world, max_world)
             else
                 usig = Base.unwrap_unionall(lookup.sig)
                 rule = usig isa DataType && !isempty(usig.parameters) ? usig.parameters[1] : Any
@@ -513,13 +560,10 @@ function add_rule_edges!(edges::Vector{Any}, deps::RuleDeps, world::UInt, min_wo
                 key = (rule, table)
                 if !(key in seen)
                     push!(seen, key)
-                    @static if VERSION < v"1.12-"
-                        add_rule_lookup_edges!(edges, Tuple{rule, Vararg{Any}}, table, world, min_world, max_world)
-                    else
-                        # Julia keeps the edges on a signature for the internal method table
-                        # only: there is no edge to take, only the worlds the lookup holds in.
-                        lookup_rule_methods(Tuple{rule, Vararg{Any}}, table, world, min_world, max_world)
-                    end
+                    add_overlay_rule_edges!(edges, Tuple{rule, Vararg{Any}}, table, world, min_world, max_world)
+                end
+                @static if VERSION >= v"1.12-"
+                    add_rule_signature_edge!(edges, seen, lookup.sig, world, min_world, max_world)
                 end
             end
         end
