@@ -3910,11 +3910,8 @@ function create_abi_wrapper(
             end
         elseif T <: AnyMixedDuplicated || T <: AnyBatchMixedDuplicated
             S = mixed_shadow_pointer(T)
-            if S === nothing
-                push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, T_prjlvalue)))
-            else
-                push!(T_wrapperargs, convert(LLVMType, width == 1 ? S : NTuple{width, S}))
-            end
+            shadowty = S === nothing ? T_prjlvalue : convert(LLVMType, S)
+            push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, shadowty)))
             if inline_roots_type(source_typ) != 0
                 @assert isboxed == GPUCompiler.deserves_argbox(T)
             end
@@ -4317,6 +4314,15 @@ function create_abi_wrapper(
                 end
                 pv =
                     bitcast!(builder, pv, LLVM.PointerType(llty, pv.value_type.addrspace))
+                if shadow_is_pointer && pv.value_type.addrspace != 0
+                    # A device pointer (`Core.LLVMPtr{T, AS}`) goes through an integer.
+                    # Julia's `PropagateJuliaAddrspaces` pass lifts the accesses through
+                    # address space casts to the pointer that was cast, and gives the lifted
+                    # instructions the alloca address space, whatever the address space of
+                    # that pointer is. With a device pointer, that breaks the module.
+                    pv = ptrtoint!(builder, pv, convert(LLVMType, UInt))
+                    pv = inttoptr!(builder, pv, LLVM.PointerType(llty))
+                end
                 pv = addrspacecast!(builder, pv, LLVM.PointerType(llty, Derived))
                 if isboxed
                     pv = load!(builder, llty, pv, "mixedboxload")
