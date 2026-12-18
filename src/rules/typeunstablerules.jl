@@ -1111,9 +1111,25 @@ end
     return nothing
 end
 
+function needs_shadow_return(gutils::GradientUtils, orig::LLVM.CallInst, shadowR)::Bool
+    if is_constant_value(gutils, orig) || shadowR == C_NULL || unsafe_load(shadowR) == C_NULL
+        return false
+    end
+    needsShadowP = Ref{UInt8}(0)
+    needsPrimalP = Ref{UInt8}(0)
+    API.EnzymeGradientUtilsGetReturnDiffeType(
+        gutils,
+        orig,
+        needsPrimalP,
+        needsShadowP,
+        get_mode(gutils),
+    )
+    return needsShadowP[] != 0
+end
+
 function common_jl_getfield_fwd(offset, B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
 
@@ -1774,7 +1790,7 @@ end
 
 @register_fwd function jl_nthfield_fwd(B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
     width = get_width(gutils)
@@ -2015,7 +2031,7 @@ function common_setfield_fwd(offset, B, orig, gutils, normalR, shadowR)
         ) #=lookup=#
     end
 
-    if shadowR != C_NULL && !is_constant_value(gutils, orig)
+    if needs_shadow_return(gutils, orig, shadowR)
         shadowres = if !is_constant_value(gutils, origops[4])
             invert_pointer(gutils, origops[4], B)
         elseif !get_runtime_activity(gutils)
@@ -2220,7 +2236,7 @@ end
 
 function common_f_svec_ref_fwd(offset, B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
 
