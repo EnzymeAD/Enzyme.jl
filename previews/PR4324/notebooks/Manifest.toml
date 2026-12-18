@@ -421,7 +421,7 @@ version = "0.13.225"
 [[deps.EnzymeCore]]
 path = "../../../lib/EnzymeCore"
 uuid = "f151be2c-9106-41f4-ab19-57ee4f262869"
-version = "0.8.29"
+version = "0.8.30"
 weakdeps = ["Adapt", "ChainRulesCore"]
 
     [deps.EnzymeCore.extensions]
@@ -430,9 +430,9 @@ weakdeps = ["Adapt", "ChainRulesCore"]
 
 [[deps.Enzyme_jll]]
 deps = ["Artifacts", "JLLWrappers", "LazyArtifacts", "Libdl", "TOML"]
-git-tree-sha1 = "364ff68a6384e27bb9c9d4bf7a4e78ec87996520"
+git-tree-sha1 = "06b3111966a4f04477cd4ce42da682b34cf0813d"
 uuid = "7cc45869-7501-5eee-bdea-0790c847d4ef"
-version = "0.0.318+0"
+version = "0.0.319+0"
 
 [[deps.ExactPredicates]]
 deps = ["IntervalArithmetic", "Random", "StaticArrays"]
@@ -594,9 +594,9 @@ version = "1.0.19+0"
 
 [[deps.GPUCompiler]]
 deps = ["CompilerCaching", "ExprTools", "GPUToolbox", "InteractiveUtils", "LLVM", "Libdl", "Logging", "PrecompileTools", "Preferences", "REPL", "ScopedValues", "TOML", "Tracy", "UUIDs", "tree_sitter_gcn_jll", "tree_sitter_llvm_jll", "tree_sitter_ptx_jll", "tree_sitter_spirv_jll"]
-git-tree-sha1 = "6d4178430c4eb708d3979a8de1bdae7256222266"
+git-tree-sha1 = "eecc053be187c70a8d9e5dd6dfecfcb7b2bd2bf9"
 uuid = "61eb1bfa-7361-4325-ad38-22787b887f55"
-version = "2.31.0"
+version = "2.32.0"
 
     [deps.GPUCompiler.extensions]
     CthulhuExt = "Cthulhu"
@@ -907,10 +907,10 @@ uuid = "b835a17e-a41a-41e7-81f0-2f016b05efe0"
 version = "0.1.6"
 
 [[deps.JpegTurbo_jll]]
-deps = ["Artifacts", "JLLWrappers", "Libdl"]
-git-tree-sha1 = "e06b451acfb1c6fa5ea753b5042207226271f455"
+deps = ["Artifacts", "LazyJLLWrappers", "Libdl"]
+git-tree-sha1 = "0853ba3eb77ef3747a5d38f9e910ef8e6011bd88"
 uuid = "aacddb02-875f-59d6-b918-886e6ef4fbf8"
-version = "3.2.1+0"
+version = "3.2.2"
 
 [[deps.JuliaInterpreter]]
 deps = ["CodeTracking", "InteractiveUtils", "PrecompileTools", "Random"]
@@ -1548,9 +1548,9 @@ version = "0.5.2+0"
 
 [[deps.Roots]]
 deps = ["Accessors", "CommonSolve", "Printf"]
-git-tree-sha1 = "534a5d7d0ecd0b0c1ea426af0b82a521fc541463"
+git-tree-sha1 = "81bca0c354cad72c2f6ddf6c57ef7f968ee2e80f"
 uuid = "f2b01f46-fcfa-551c-844a-d8ac1e96c665"
-version = "3.0.17"
+version = "3.0.18"
 
     [deps.Roots.extensions]
     RootsChainRulesCoreExt = "ChainRulesCore"
