@@ -339,8 +339,8 @@ end
 What every PLT got of `mod` resolves to, keyed by the name of the got. Rewriting a load of a
 got reads the library and symbol out of the `ijl_load_and_lookup` call in its stub, and walking
 the stub folds that call away; reading them all before the walk makes the order in which
-`check_ir!` walks the functions irrelevant (GPUCompiler 1.x happens to list stubs after their
-users, 2.x before).
+`check_ir!` walks the functions irrelevant (GPUCompiler happens to list stubs before their
+users, but nothing guarantees that).
 """
 function plt_gots(mod::LLVM.Module)::Dict{String, PLTGot}
     gots = Dict{String, PLTGot}()
@@ -512,7 +512,7 @@ it is not known. It is only read from at compile time, never written into the IR
 inserts is a named global for the object, which the JIT or GPUCompiler resolves.
 """
 function slot_object_address(gv::LLVM.GlobalVariable, enzyme_ctx::EnzymeContext)::Union{LLVM.Value, Nothing}
-    # The address is the one `resolve_slots!` writes into the slot: GPUCompiler 2.x reports the
+    # The address is the one `resolve_slots!` writes into the slot: GPUCompiler reports the
     # value of a slot as it was emitted, and its address as that of the instance it roots, which
     # for an immutable value may be another, egal one.
     ptr = slot_address(enzyme_ctx, gv.name)

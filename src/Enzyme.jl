@@ -139,16 +139,17 @@ function guess_activity end
 The state one differentiation of one module accumulates: the modules
 `nested_codegen!` emitted and has yet to link, the edges the resulting
 `CodeInstance` must depend on, the cache of already emitted nested
-functions, the cached thunks already imported into one of those modules, and
-the Julia values the module's global slots refer to and their addresses
-(`julia_values` and `julia_slot_addrs`, keyed by the name of the slot; see
-`Compiler.record_julia_values!`), and the Julia values Enzyme refers to by name
-from the code it generates (`inserted_values`, keyed by the name of the `ejl_`
-global without the prefix; see `insert_julia_value!`). `inserted_names` is the
-inverse of `inserted_values` and compares the values with `===`. On GPUCompiler 2.x the
-values of the slots are read straight from the relocation records of the
-modules the compilation emitted (`relocations`), and `bakes` says whether the
-back-end lets their host addresses into the code.
+functions, the cached thunks already imported into one of those modules, the
+Julia values the global slots of the modules compiled earlier refer to and their
+addresses (`julia_values` and `julia_slot_addrs`, keyed by the name of the slot;
+see `Compiler.merge_julia_value_table!`), and the Julia values Enzyme refers to
+by name from the code it generates (`inserted_values`, keyed by the name of the
+`ejl_` global without the prefix; see `insert_julia_value!`). `inserted_names`
+is the inverse of `inserted_values` and compares the values with `===`. The
+values of the slots of the modules the compilation emitted are read straight
+from their relocation records (`relocations`, see
+`Compiler.record_julia_values!`), and `bakes` says whether the back-end lets
+their host addresses into the code.
 
 A context belongs to a single `compile_unhooked` invocation, and holds the
 world age that compilation runs in. It is not passed as an argument:

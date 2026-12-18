@@ -44,17 +44,12 @@ end
     @test GPUCompiler.method_table(backend_job) === mt_test_table
 
     interp = GPUCompiler.get_interpreter(backend_job)
-    # The view type depends on the GPUCompiler version (`MethodTableStack` from 2.22 on).
     @test first(Enzyme.Compiler.method_tables(Core.Compiler.method_table(interp))) === mt_test_table
     # Inference under the Enzyme job now sees the backend's overlay, as the primal job does.
     @test Enzyme.Compiler.return_type(interp, mi) === String
     @static if VERSION >= v"1.11.0-DEV.1552"
-        # GPUCompiler 2 adds its shared method table below the method table of the backend.
-        expected = if isdefined(GPUCompiler, :SHARED_METHOD_TABLE)
-            (mt_test_table, GPUCompiler.SHARED_METHOD_TABLE)
-        else
-            (mt_test_table,)
-        end
+        # GPUCompiler adds its shared method table below the method table of the backend.
+        expected = (mt_test_table, GPUCompiler.SHARED_METHOD_TABLE)
         @test Enzyme.Compiler.enzyme_cache_owner(backend_job).method_tables === expected
     end
 end

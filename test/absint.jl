@@ -498,8 +498,8 @@ function count_slot_loads(mod::LLVM.Module, julia_values::Dict{String, Any}, enz
     return nslots, nresolved
 end
 
-# GPUCompiler reports the object behind each slot of the module it emits, as `gv_to_value` (1.x)
-# or as relocation records (2.x); the table is filled from that, and resolves every load of a slot.
+# GPUCompiler reports the object behind each slot of the module it emits as relocation records;
+# the table is filled from that, and resolves every load of a slot.
 @testset "the table is filled from what GPUCompiler reports" begin
     world = Base.get_world_counter()
     mi = Enzyme.Compiler.my_methodinstance(Forward, typeof(slot_stores_constant), Tuple{Float64}, world)
@@ -516,8 +516,7 @@ end
 
         enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
         Enzyme.Compiler.record_julia_values!(enzyme_ctx, job, meta)
-        # The slots GPUCompiler reported a value for: copied from `gv_to_value` on 1.x, read
-        # straight from the relocation records on 2.x.
+        # The slots GPUCompiler reported a value for, read straight from the relocation records.
         julia_values = Dict{String, Any}()
         for gv in mod.globals
             found = Enzyme.Compiler.slot_value(enzyme_ctx, gv.name)
@@ -525,20 +524,18 @@ end
         end
         @static if VERSION < v"1.11-"
             # Julia 1.10's codegen writes the address of an object into the IR, not a slot, so
-            # neither GPUCompiler major reports one.
+            # GPUCompiler reports none.
             @test isempty(julia_values)
         else
             @test !isempty(julia_values)
             @test SlotConst{Float64}(1.0) in values(julia_values)
             # The host back-end bakes, so every slot has an address too.
             @test all(name -> Enzyme.Compiler.slot_address(enzyme_ctx, name) !== nothing, keys(julia_values))
-            @static if Enzyme.Compiler.HAS_GPUCOMPILER_2
-                # GPUCompiler 2.x leaves the slots of a job compiled on behalf of another
-                # symbolic: without the table there is nothing in the IR to read the value from.
-                nslots, nresolved = count_slot_loads(mod, julia_values, Enzyme.Compiler.EnzymeContext(world))
-                @test nslots > 0
-                @test nresolved == 0
-            end
+            # GPUCompiler leaves the slots of a job compiled on behalf of another
+            # symbolic: without the table there is nothing in the IR to read the value from.
+            nslots, nresolved = count_slot_loads(mod, julia_values, Enzyme.Compiler.EnzymeContext(world))
+            @test nslots > 0
+            @test nresolved == 0
             nslots, nresolved = count_slot_loads(mod, julia_values, enzyme_ctx)
             @test nslots > 0
             @test nresolved == nslots
@@ -574,7 +571,7 @@ const SLOT_RECORDED = Ref{Any}(("slot-recorded",))
         folded = Enzyme.Compiler.try_replace_constant_load!(value, enzyme_ctx; do_replace = false)
         @test Enzyme.Compiler.absint(folded, enzyme_ctx) == (true, SLOT_RECORDED[])
 
-        # The address is what the slot will hold. GPUCompiler 2.x reports an immutable value as
+        # The address is what the slot will hold. GPUCompiler reports an immutable value as
         # emitted and the address of the instance it roots, which may be another, egal one: the
         # fold takes the object at the address.
         egal = Ref{Any}((string("slot-", "recorded"),))
@@ -780,11 +777,10 @@ end
     end
 end
 
-# Enzyme works on a module with its slots as declarations, the way GPUCompiler 2.x hands over a
-# job compiled on behalf of another, and writes the addresses back in when it is linked.
-# Julia 1.10's codegen writes the address of an object into the IR, not a slot. GPUCompiler 2.x
-# leaves the slots of this job without an initializer to begin with.
-@static if VERSION >= v"1.11-" && !Enzyme.Compiler.HAS_GPUCOMPILER_2
+# Enzyme works on a module with its slots as declarations, the way GPUCompiler hands over a job
+# compiled on behalf of another, and writes the addresses back in when it is linked.
+# Julia 1.10's codegen writes the address of an object into the IR, not a slot.
+@static if VERSION >= v"1.11-"
     @testset "slots stay symbolic until the module is linked" begin
         world = Base.get_world_counter()
         mi = Enzyme.Compiler.my_methodinstance(Forward, typeof(slot_stores_constant), Tuple{Float64}, world)
@@ -797,27 +793,22 @@ end
         job = GPUCompiler.CompilerJob(mi, config, world)
         GPUCompiler.JuliaContext() do _
             GPUCompiler.prepare_job!(job)
-            mod, meta = GPUCompiler.emit_llvm(job)
+            mod, meta = Enzyme.Compiler.emit_unresolved_llvm(job)
             enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
             Enzyme.Compiler.record_julia_values!(enzyme_ctx, job, meta)
-            julia_values = enzyme_ctx.julia_values
-            baked = Dict(
-                gv.name => string(gv.initializer) for gv in mod.globals
-                    if haskey(julia_values, gv.name)
-            )
-            @test !isempty(baked)
+            julia_values = Dict{String, Any}()
+            for gv in mod.globals
+                haskey(gv.metadata, "julia.constgv") || continue
+                found = Enzyme.Compiler.slot_value(enzyme_ctx, gv.name)
+                found === nothing || (julia_values[gv.name] = something(found))
+            end
+            @test !isempty(julia_values)
 
             Enzyme.Compiler.make_slots_symbolic!(mod, enzyme_ctx)
-            for name in keys(baked)
+            for name in keys(julia_values)
                 gv = mod.globals[name]
                 @test LLVM.isdeclaration(gv)
                 @test gv.constant
-            end
-            # The addresses of the values are gone from the module.
-            str = string(mod)
-            for name in keys(baked)
-                addr = enzyme_ctx.julia_slot_addrs[name]
-                @test !occursin("i64 $(reinterpret(UInt, addr)) to", str)
             end
             # Analysis sees through the slots all the same.
             nslots, nresolved = count_slot_loads(mod, julia_values, enzyme_ctx)
@@ -826,7 +817,7 @@ end
             # The module takes its part of the table along, and a later compilation that links it
             # in sees through its slots from that.
             value_table = Enzyme.Compiler.julia_value_table(enzyme_ctx, mod)
-            @test Set(keys(value_table.slots)) == Set(keys(baked))
+            @test Set(keys(value_table.slots)) == Set(keys(julia_values))
             later_ctx = Enzyme.Compiler.EnzymeContext(world)
             nslots, nresolved = count_slot_loads(mod, julia_values, later_ctx)
             @test nresolved == 0
@@ -834,11 +825,13 @@ end
             nslots, nresolved = count_slot_loads(mod, julia_values, later_ctx)
             @test nresolved == nslots
 
+            # Linking writes the address of each value into its slot.
             Enzyme.Compiler.resolve_slots!(mod, value_table)
-            for (name, init) in baked
+            for name in keys(julia_values)
                 gv = mod.globals[name]
                 @test !LLVM.isdeclaration(gv)
-                @test string(gv.initializer) == init
+                addr = Enzyme.Compiler.slot_address(enzyme_ctx, name)
+                @test occursin("i64 $(reinterpret(UInt, addr)) to", string(gv.initializer))
             end
             @test LLVM.verify(mod) === nothing
         end
@@ -857,29 +850,6 @@ end
             @test all(!LLVM.isdeclaration, slots)
         end
         @test !isempty(sprint(io -> Enzyme.Compiler.enzyme_code_llvm(io, slot_stores_constant, Const, Tuple{Active{Float64}})))
-    end
-end
-
-# GPUCompiler 1.x resolves nothing in device code, so the Julia values Enzyme refers to there by
-# name get their address when the derivative is handed over.
-@testset "Julia-value globals of a device module are baked on GPUCompiler 1.x" begin
-    LLVM.Context() do ctx
-        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
-        T_prjlvalue = LLVM.PointerType(T_jlvalue, Enzyme.Compiler.Tracked)
-        mod = LLVM.Module("device")
-        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
-        key = Enzyme.insert_julia_value!(enzyme_ctx, SlotConst{Float64})
-        gv = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_" * key, Enzyme.Compiler.Tracked)
-        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_prjlvalue))
-        LLVM.IRBuilder() do B
-            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
-            LLVM.ret!(B, gv)
-        end
-        Enzyme.Compiler.bake_julia_value_globals!(mod, enzyme_ctx.inserted_values)
-        @test !haskey(mod.globals, "ejl_" * key)
-        @test occursin("inttoptr", string(mod))
-        @test LLVM.verify(mod) === nothing
-        LLVM.dispose(mod)
     end
 end
 

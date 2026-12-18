@@ -9,6 +9,13 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+### Changed
+
+- The minimum version of PrecompileTools is 1.0.2, which GPUCompiler 2.23 requires.
+
+### Removed
+
+- Support for GPUCompiler 1.x. The minimum version of GPUCompiler is 2.23.
 
 ## v0.13.224 - 2026-12-16
 

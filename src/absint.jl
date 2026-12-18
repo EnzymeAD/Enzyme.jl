@@ -69,7 +69,7 @@ end
 
 The Julia value a load of the global slot `gv` yields, as the compilation in flight knows it
 (`slot_value`: what codegen reported, or a module compiled earlier brought along), or the value
-of the box GPUCompiler 2.x materialized for it in device code (`materialized_box_value`);
+of the box GPUCompiler materialized for it in device code (`materialized_box_value`);
 `nothing` if neither.
 
 This is the preferred source: it is what codegen itself said the slot refers to, and it does

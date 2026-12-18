@@ -2,9 +2,8 @@ using Enzyme, Test
 using LLVM
 import GPUCompiler
 
-# How a Julia object referenced by generated code reaches Enzyme differs between GPUCompiler
-# majors: 1.x bakes the host address into the `julia.constgv` slot, 2.x keeps the slot symbolic
-# until it is resolved. Enzyme must end up with the host address either way.
+# GPUCompiler keeps the `julia.constgv` slot of a Julia object referenced by generated code
+# symbolic until it is resolved. Enzyme must end up with the host address.
 #
 # These tests cover a toplevel job, whose references `emit_llvm` already resolves. The non-toplevel
 # case, where Enzyme resolves a deferred job's references itself, is the "Nested Type Error"
@@ -38,57 +37,54 @@ end
     empty!(RELOC_KEEP)
 end
 
-# The module GPUCompiler 2.x hands Enzyme for a job compiled on behalf of another keeps its slots
+# The module GPUCompiler hands Enzyme for a job compiled on behalf of another keeps its slots
 # symbolic until the requesting job lowers them, so they are declarations when Enzyme validates
 # the module. Folding a load of one takes the object from the recorded values, and inserts a
 # global named after it: no address goes into the module.
-@static if Enzyme.Compiler.HAS_GPUCOMPILER_2
-    @testset "constant-load folding of a symbolic slot" begin
-        world = Base.get_world_counter()
-        mi = Enzyme.Compiler.my_methodinstance(Forward, typeof(reloc_stores_constant), Tuple{Float64}, world)
-        config = GPUCompiler.CompilerConfig(
-            Enzyme.Compiler.DefaultCompilerTarget(),
-            Enzyme.Compiler.PrimalCompilerParams(Enzyme.API.DEM_ForwardMode);
-            kernel = false, libraries = true, toplevel = false, optimize = false,
-            cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc,
-        )
-        job = GPUCompiler.CompilerJob(mi, config, world)
-        GPUCompiler.JuliaContext() do _
-            GPUCompiler.prepare_job!(job)
-            mod, meta = GPUCompiler.emit_llvm(job)
-            slots = Set(rec.name for rec in meta.relocations.records)
-            enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
-            Enzyme.Compiler.record_julia_values!(enzyme_ctx, job, meta)
-            nchecked = 0
-            for f in mod.functions, bb in f.blocks, inst in bb.instructions
-                isa(inst, LLVM.LoadInst) || continue
-                gv = inst.operands[1]
-                isa(gv, LLVM.GlobalVariable) && gv.name in slots || continue
-                gv.initializer === nothing || continue
-                for u in inst.uses
-                    user = u.user
-                    isa(user, LLVM.Instruction) || continue
-                    T = user.value_type
-                    isa(T, LLVM.PointerType) && T.addrspace == Enzyme.Compiler.Tracked || continue
-                    folded = Enzyme.Compiler.try_replace_constant_load!(user, enzyme_ctx; do_replace = false)
-                    folded === user && continue # e.g. a mutable object, which is not folded
-                    @test startswith(folded.name, "ejl_inserted")
-                    legal, val = Enzyme.Compiler.absint(folded, enzyme_ctx)
-                    @test legal
-                    addr = UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), val))
-                    @test !occursin(string(addr), folded.name)
-                    nchecked += 1
-                end
+@testset "constant-load folding of a symbolic slot" begin
+    world = Base.get_world_counter()
+    mi = Enzyme.Compiler.my_methodinstance(Forward, typeof(reloc_stores_constant), Tuple{Float64}, world)
+    config = GPUCompiler.CompilerConfig(
+        Enzyme.Compiler.DefaultCompilerTarget(),
+        Enzyme.Compiler.PrimalCompilerParams(Enzyme.API.DEM_ForwardMode);
+        kernel = false, libraries = true, toplevel = false, optimize = false,
+        cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc,
+    )
+    job = GPUCompiler.CompilerJob(mi, config, world)
+    GPUCompiler.JuliaContext() do _
+        GPUCompiler.prepare_job!(job)
+        mod, meta = GPUCompiler.emit_llvm(job)
+        slots = Set(rec.name for rec in meta.relocations.records)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+        Enzyme.Compiler.record_julia_values!(enzyme_ctx, job, meta)
+        nchecked = 0
+        for f in mod.functions, bb in f.blocks, inst in bb.instructions
+            isa(inst, LLVM.LoadInst) || continue
+            gv = inst.operands[1]
+            isa(gv, LLVM.GlobalVariable) && gv.name in slots || continue
+            gv.initializer === nothing || continue
+            for u in inst.uses
+                user = u.user
+                isa(user, LLVM.Instruction) || continue
+                T = user.value_type
+                isa(T, LLVM.PointerType) && T.addrspace == Enzyme.Compiler.Tracked || continue
+                folded = Enzyme.Compiler.try_replace_constant_load!(user, enzyme_ctx; do_replace = false)
+                folded === user && continue # e.g. a mutable object, which is not folded
+                @test startswith(folded.name, "ejl_inserted")
+                legal, val = Enzyme.Compiler.absint(folded, enzyme_ctx)
+                @test legal
+                addr = UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), val))
+                @test !occursin(string(addr), folded.name)
+                nchecked += 1
             end
-            # Only Julia 1.11+ emits the slots as declarations.
-            GPUCompiler.supports_relocatable_ir() && @test nchecked > 0
         end
+        # Only Julia 1.11+ emits the slots as declarations.
+        GPUCompiler.supports_relocatable_ir() && @test nchecked > 0
     end
 end
 
 # The device module of a derivative refers to Julia values through `ejl_` globals, which only the
-# host JIT resolves. GPUCompiler 2.x is handed a slot and a relocation record for each instead.
-# (GPUCompiler 1.x, which resolves nothing, gets the address; see test/absint.jl.)
+# host JIT resolves. GPUCompiler is handed a slot and a relocation record for each instead.
 @testset "Julia-value globals in a device module" begin
     LLVM.Context() do ctx
         T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
@@ -120,22 +116,20 @@ end
         end
         @test LLVM.verify(mod) === nothing
 
-        @static if Enzyme.Compiler.HAS_GPUCOMPILER_2
-            relocs = GPUCompiler.Relocations()
-            Enzyme.Compiler.relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, "job")
-            @test LLVM.verify(mod) === nothing
-            @test !haskey(mod.globals, "ejl_" * key)
-            slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_job"
-            @test haskey(mod.globals, slot_name)
-            @test (mod.globals[slot_name]).initializer === nothing
-            rec = only(relocs.records)
-            @test rec.name == slot_name
-            @test rec.target isa GPUCompiler.JuliaValueRef
-            @test rec.target.value === RelocConst{Float64}
-            # No address of the value is left in the module.
-            addr = string(UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), RelocConst{Float64})))
-            @test !occursin(addr, string(mod))
-        end
+        relocs = GPUCompiler.Relocations()
+        Enzyme.Compiler.relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, "job")
+        @test LLVM.verify(mod) === nothing
+        @test !haskey(mod.globals, "ejl_" * key)
+        slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_job"
+        @test haskey(mod.globals, slot_name)
+        @test (mod.globals[slot_name]).initializer === nothing
+        rec = only(relocs.records)
+        @test rec.name == slot_name
+        @test rec.target isa GPUCompiler.JuliaValueRef
+        @test rec.target.value === RelocConst{Float64}
+        # No address of the value is left in the module.
+        addr = string(UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), RelocConst{Float64})))
+        @test !occursin(addr, string(mod))
         LLVM.dispose(mod)
     end
 end
@@ -160,29 +154,27 @@ function reloc_device_module(name::String, @nospecialize(val), namespace::String
     return key, mod, relocs
 end
 
-@static if Enzyme.Compiler.HAS_GPUCOMPILER_2
-    @testset "Julia-value slots of two derivatives in one kernel" begin
-        LLVM.Context() do ctx
-            key1, mod1, relocs1 = reloc_device_module("f1", RelocConst{Float64}, "job1")
-            key2, mod2, relocs2 = reloc_device_module("f2", RelocConst{Float32}, "job2")
-            @test key1 == key2
-            kernel = LLVM.Module("kernel")
-            kernel_relocs = GPUCompiler.Relocations()
-            GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod1, relocs1)
-            GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod2, relocs2)
-            @test LLVM.verify(kernel) === nothing
-            targets = Dict(rec.name => rec.target.value for rec in kernel_relocs.records)
-            slot1 = "ejl_slot_" * GPUCompiler.safe_name(key1) * "_job1"
-            slot2 = "ejl_slot_" * GPUCompiler.safe_name(key2) * "_job2"
-            @test targets == Dict(slot1 => RelocConst{Float64}, slot2 => RelocConst{Float32})
-            @test haskey(kernel.globals, slot1)
-            @test haskey(kernel.globals, slot2)
-            LLVM.dispose(kernel)
-        end
+@testset "Julia-value slots of two derivatives in one kernel" begin
+    LLVM.Context() do ctx
+        key1, mod1, relocs1 = reloc_device_module("f1", RelocConst{Float64}, "job1")
+        key2, mod2, relocs2 = reloc_device_module("f2", RelocConst{Float32}, "job2")
+        @test key1 == key2
+        kernel = LLVM.Module("kernel")
+        kernel_relocs = GPUCompiler.Relocations()
+        GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod1, relocs1)
+        GPUCompiler.link_relocatable!(kernel, kernel_relocs, mod2, relocs2)
+        @test LLVM.verify(kernel) === nothing
+        targets = Dict(rec.name => rec.target.value for rec in kernel_relocs.records)
+        slot1 = "ejl_slot_" * GPUCompiler.safe_name(key1) * "_job1"
+        slot2 = "ejl_slot_" * GPUCompiler.safe_name(key2) * "_job2"
+        @test targets == Dict(slot1 => RelocConst{Float64}, slot2 => RelocConst{Float32})
+        @test haskey(kernel.globals, slot1)
+        @test haskey(kernel.globals, slot2)
+        LLVM.dispose(kernel)
     end
 end
 
-# In device code GPUCompiler 2.x gives an `isbits` value a box in the module instead of the
+# In device code GPUCompiler gives an `isbits` value a box in the module instead of the
 # address of a host one, `{header, bytes}`, and points the slot at the bytes: no relocation record
 # names the value. Analysis reads it out of the box; the type is the header's small type tag, or,
 # for a type without one, the target of the header's relocation record.
@@ -227,13 +219,11 @@ end
         @test Enzyme.Compiler.try_replace_constant_load!(int_load, enzyme_ctx; do_replace = false) === int_load
         # A type without a small tag needs the header's relocation record.
         @test Enzyme.Compiler.julia_value_of_slot(float_slot, enzyme_ctx) === nothing
-        @static if Enzyme.Compiler.HAS_GPUCOMPILER_2
-            relocs = GPUCompiler.Relocations()
-            GPUCompiler.add_relocation!(relocs, GPUCompiler.InteriorSite, "float_slot_box", 0, GPUCompiler.JuliaValueRef(Float64))
-            push!(enzyme_ctx.relocations, relocs)
-            @test Enzyme.Compiler.julia_value_of_slot(float_slot, enzyme_ctx) == Some{Any}(2.5)
-            @test Enzyme.Compiler.absint(float_load, enzyme_ctx) == (true, 2.5)
-        end
+        relocs = GPUCompiler.Relocations()
+        GPUCompiler.add_relocation!(relocs, GPUCompiler.InteriorSite, "float_slot_box", 0, GPUCompiler.JuliaValueRef(Float64))
+        push!(enzyme_ctx.relocations, relocs)
+        @test Enzyme.Compiler.julia_value_of_slot(float_slot, enzyme_ctx) == Some{Any}(2.5)
+        @test Enzyme.Compiler.absint(float_load, enzyme_ctx) == (true, 2.5)
         LLVM.dispose(mod)
     end
 end

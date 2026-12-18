@@ -104,9 +104,7 @@ end
 GPUCompiler.llvm_triple(target::EnzymeTarget) = GPUCompiler.llvm_triple(target.target)
 GPUCompiler.llvm_datalayout(target::EnzymeTarget) = GPUCompiler.llvm_datalayout(target.target)
 GPUCompiler.llvm_machine(target::EnzymeTarget) = GPUCompiler.llvm_machine(target.target)
-if isdefined(GPUCompiler, :llvm_targetinfo)
-    GPUCompiler.llvm_targetinfo(target::EnzymeTarget) = GPUCompiler.llvm_targetinfo(target.target)
-end
+GPUCompiler.llvm_targetinfo(target::EnzymeTarget) = GPUCompiler.llvm_targetinfo(target.target)
 GPUCompiler.nest_target(::EnzymeTarget, other::AbstractCompilerTarget) = EnzymeTarget(other)
 GPUCompiler.have_fma(target::EnzymeTarget, T::Type) = GPUCompiler.have_fma(target.target, T)
 GPUCompiler.dwarf_version(target::EnzymeTarget) = GPUCompiler.dwarf_version(target.target)
@@ -189,111 +187,95 @@ GPUCompiler.runtime_module(::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
 # GPUCompiler.isintrinsic(::CompilerJob{EnzymeTarget}, fn::String) = true
 # GPUCompiler.can_throw(::CompilerJob{EnzymeTarget}) = true
 
-# GPUCompiler 2.x moved the code-instance cache onto CompilerCaching.jl and renamed the hooks:
-# `ci_cache_token` became `cache_owner`, `ci_cache` (Julia 1.10) became `get_code_cache`,
-# `runtime_slug` and `codegen` are gone, and `compile_method_instance` drives inference
-# through `drive_inference!`, which it only provides for its own interpreter. Enzyme supports
-# both majors; every version split below keys on this one probe.
-const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
-
-@static if HAS_GPUCOMPILER_2
-    # Short, deterministic names of the annotations, for `relocation_namespace`.
-    function annotation_tag(@nospecialize(T))
-        T = Base.unwrap_unionall(T)
-        T isa DataType || return "U"
-        name = nameof(T)
-        name === :Const && return "C"
-        name === :Active && return "A"
-        name === :Duplicated && return "D"
-        name === :DuplicatedNoNeed && return "N"
-        name === :BatchDuplicated && return "B"
-        name === :BatchDuplicatedNoNeed && return "b"
-        name === :MixedDuplicated && return "M"
-        name === :BatchMixedDuplicated && return "m"
-        return string(name)
-    end
-
-    # The word for a derivative mode, for `relocation_namespace`. The values are those of
-    # `CDerivativeMode` in Enzyme's CApi.h, which also has the two forward split modes.
-    function mode_word(mode::API.CDerivativeMode)
-        m = Int(mode)
-        m == 0 && return "fwd"
-        m == 1 && return "aug"
-        m == 2 && return "grad"
-        m == 3 && return "rev"
-        m == 4 && return "fwdsplit"
-        m == 5 && return "fwderr"
-        return "mode" * string(m)
-    end
-
-    # The bits as hex digits, as `hexMask` in Enzyme's GradientUtils.cpp: bit i is argument i,
-    # 4 bits per digit, lowest index first, trailing '0' digits removed.
-    function hex_mask(bits)
-        io = IOBuffer()
-        nibble = 0
-        j = 0
-        for bit in bits
-            if bit
-                nibble |= 1 << j
-            end
-            j += 1
-            if j == 4
-                print(io, "0123456789abcdef"[nibble + 1])
-                nibble = 0
-                j = 0
-            end
-        end
-        if j != 0
-            print(io, "0123456789abcdef"[nibble + 1])
-        end
-        return String(rstrip(String(take!(io)), '0'))
-    end
-
-    # GPUCompiler gives the names of a job (relocation slots, and the entry of a nested module
-    # in `nested_codegen!`) its `relocation_namespace`, which is the mangled signature. Enzyme
-    # can compile one signature with different options, so add the options to the namespace.
-    # The result must be the same in each session, so it does not use `hash` or the world.
-    # Where the options overlap, the tokens are those of the names of separately compiled
-    # derivatives in Enzyme (`GradientUtils::externalShadowName`, EnzymeAD/Enzyme#3383).
-    function GPUCompiler.relocation_namespace(
-            @nospecialize(job::CompilerJob{<:Any, PrimalCompilerParams})
-        )
-        default = invoke(GPUCompiler.relocation_namespace, Tuple{CompilerJob}, job)
-        return default * "_primal_" * mode_word(job.config.params.mode)
-    end
-
-    function GPUCompiler.relocation_namespace(
-            @nospecialize(job::CompilerJob{<:Any, <:EnzymeCompilerParams})
-        )
-        default = invoke(GPUCompiler.relocation_namespace, Tuple{CompilerJob}, job)
-        params = job.config.params
-        io = IOBuffer()
-        print(io, default, "_", mode_word(params.mode), "_w", params.width)
-        params.runtimeActivity && print(io, "_ra")
-        params.strongZero && print(io, "_sz")
-        # The options below exist only in Enzyme.jl.
-        print(io, "_r", annotation_tag(params.rt), "_a")
-        for T in params.TT.parameters
-            print(io, annotation_tag(T))
-        end
-        print(io, "_", nameof(params.ABI))
-        params.returnPrimal && print(io, "_rp")
-        params.shadowInit && print(io, "_si")
-        params.abiwrap && print(io, "_aw")
-        params.err_if_func_written && print(io, "_ew")
-        params.run_enzyme || print(io, "_norun")
-        # The arguments that are not overwritten between the forward and the reverse pass.
-        mask = hex_mask(map(!, params.modifiedBetween))
-        isempty(mask) || print(io, "_o", mask)
-        return String(take!(io))
-    end
+# Short, deterministic names of the annotations, for `relocation_namespace`.
+function annotation_tag(@nospecialize(T))
+    T = Base.unwrap_unionall(T)
+    T isa DataType || return "U"
+    name = nameof(T)
+    name === :Const && return "C"
+    name === :Active && return "A"
+    name === :Duplicated && return "D"
+    name === :DuplicatedNoNeed && return "N"
+    name === :BatchDuplicated && return "B"
+    name === :BatchDuplicatedNoNeed && return "b"
+    name === :MixedDuplicated && return "M"
+    name === :BatchMixedDuplicated && return "m"
+    return string(name)
 end
 
-# GPUCompiler 1.x names the runtime library per back-end; 2.x derives it from the cache owner.
-@static if !HAS_GPUCOMPILER_2
-    # TODO: encode debug build or not in the compiler job
-    #       https://github.com/JuliaGPU/CUDAnative.jl/issues/368
-    GPUCompiler.runtime_slug(job::CompilerJob{EnzymeTarget}) = "enzyme"
+# The word for a derivative mode, for `relocation_namespace`. The values are those of
+# `CDerivativeMode` in Enzyme's CApi.h, which also has the two forward split modes.
+function mode_word(mode::API.CDerivativeMode)
+    m = Int(mode)
+    m == 0 && return "fwd"
+    m == 1 && return "aug"
+    m == 2 && return "grad"
+    m == 3 && return "rev"
+    m == 4 && return "fwdsplit"
+    m == 5 && return "fwderr"
+    return "mode" * string(m)
+end
+
+# The bits as hex digits, as `hexMask` in Enzyme's GradientUtils.cpp: bit i is argument i,
+# 4 bits per digit, lowest index first, trailing '0' digits removed.
+function hex_mask(bits)
+    io = IOBuffer()
+    nibble = 0
+    j = 0
+    for bit in bits
+        if bit
+            nibble |= 1 << j
+        end
+        j += 1
+        if j == 4
+            print(io, "0123456789abcdef"[nibble + 1])
+            nibble = 0
+            j = 0
+        end
+    end
+    if j != 0
+        print(io, "0123456789abcdef"[nibble + 1])
+    end
+    return String(rstrip(String(take!(io)), '0'))
+end
+
+# GPUCompiler gives the names of a job (relocation slots, and the entry of a nested module
+# in `nested_codegen!`) its `relocation_namespace`, which is the mangled signature. Enzyme
+# can compile one signature with different options, so add the options to the namespace.
+# The result must be the same in each session, so it does not use `hash` or the world.
+# Where the options overlap, the tokens are those of the names of separately compiled
+# derivatives in Enzyme (`GradientUtils::externalShadowName`, EnzymeAD/Enzyme#3383).
+function GPUCompiler.relocation_namespace(
+        @nospecialize(job::CompilerJob{<:Any, PrimalCompilerParams})
+    )
+    default = invoke(GPUCompiler.relocation_namespace, Tuple{CompilerJob}, job)
+    return default * "_primal_" * mode_word(job.config.params.mode)
+end
+
+function GPUCompiler.relocation_namespace(
+        @nospecialize(job::CompilerJob{<:Any, <:EnzymeCompilerParams})
+    )
+    default = invoke(GPUCompiler.relocation_namespace, Tuple{CompilerJob}, job)
+    params = job.config.params
+    io = IOBuffer()
+    print(io, default, "_", mode_word(params.mode), "_w", params.width)
+    params.runtimeActivity && print(io, "_ra")
+    params.strongZero && print(io, "_sz")
+    # The options below exist only in Enzyme.jl.
+    print(io, "_r", annotation_tag(params.rt), "_a")
+    for T in params.TT.parameters
+        print(io, annotation_tag(T))
+    end
+    print(io, "_", nameof(params.ABI))
+    params.returnPrimal && print(io, "_rp")
+    params.shadowInit && print(io, "_si")
+    params.abiwrap && print(io, "_aw")
+    params.err_if_func_written && print(io, "_ew")
+    params.run_enzyme || print(io, "_norun")
+    # The arguments that are not overwritten between the forward and the reverse pass.
+    mask = hex_mask(map(!, params.modifiedBetween))
+    isempty(mask) || print(io, "_o", mask)
+    return String(take!(io))
 end
 
 # The method tables a method table view looks up methods in, in order of priority. Unlike
@@ -321,30 +303,28 @@ end
     res !== nothing && return res
     return Enzyme.lookup_world(sig, view.world, view.parent, min_world, max_world)
 end
-# GPUCompiler 2.22 and later stack the method tables in a flat `MethodTableStack` instead,
-# which looks up methods in each table in turn and then in Base.
-@static if isdefined(GPUCompiler, :MethodTableStack)
-    method_tables(view::GPUCompiler.MethodTableStack) = (view.tables...,)
+# GPUCompiler's own view stacks the method tables in a flat `MethodTableStack`, which looks
+# up methods in each table in turn and then in Base.
+method_tables(view::GPUCompiler.MethodTableStack) = (view.tables...,)
 
-    @inline function Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::GPUCompiler.MethodTableStack)
-        for mt in view.tables
-            Enzyme.has_method(sig, view.world, mt) && return true
-        end
-        return Enzyme.has_method(sig, view.world, nothing)
+@inline function Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::GPUCompiler.MethodTableStack)
+    for mt in view.tables
+        Enzyme.has_method(sig, view.world, mt) && return true
     end
-    @inline function Enzyme.lookup_world(
-            @nospecialize(sig::Type),
-            world::UInt,
-            view::GPUCompiler.MethodTableStack,
-            min_world::Ref{UInt},
-            max_world::Ref{UInt},
-        )
-        for mt in view.tables
-            res = Enzyme.lookup_world(sig, view.world, mt, min_world, max_world)
-            res !== nothing && return res
-        end
-        return Enzyme.lookup_world(sig, view.world, nothing, min_world, max_world)
+    return Enzyme.has_method(sig, view.world, nothing)
+end
+@inline function Enzyme.lookup_world(
+        @nospecialize(sig::Type),
+        world::UInt,
+        view::GPUCompiler.MethodTableStack,
+        min_world::Ref{UInt},
+        max_world::Ref{UInt},
+    )
+    for mt in view.tables
+        res = Enzyme.lookup_world(sig, view.world, mt, min_world, max_world)
+        res !== nothing && return res
     end
+    return Enzyme.lookup_world(sig, view.world, nothing, min_world, max_world)
 end
 @static if isdefined(Core.Compiler, :CachedMethodTable)
     method_tables(view::Core.Compiler.CachedMethodTable) = method_tables(view.table)
@@ -377,8 +357,7 @@ if VERSION >= v"1.11.0-DEV.1552"
         inactive_rule ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive, Tuple{Vararg{Any}}, world)...,) : nothing
     )
 
-    # The owner of the code instances Enzyme infers for `job`. GPUCompiler asks for it through
-    # a hook whose name differs between its majors.
+    # The owner of the code instances Enzyme infers for `job`.
     enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         EnzymeCacheToken(
         method_tables(GPUCompiler.method_table_view(job)),
@@ -388,13 +367,8 @@ if VERSION >= v"1.11.0-DEV.1552"
         true
     )
 
-    @static if HAS_GPUCOMPILER_2
-        GPUCompiler.cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
-            enzyme_cache_owner(job)
-    else
-        GPUCompiler.ci_cache_token(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
-            enzyme_cache_owner(job)
-    end
+    GPUCompiler.cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
+        enzyme_cache_owner(job)
 
     GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         Interpreter.EnzymeInterpreter(
@@ -419,13 +393,8 @@ else
         end
     end
 
-    @static if HAS_GPUCOMPILER_2
-        GPUCompiler.get_code_cache(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
-            enzyme_ci_cache(job)
-    else
-        GPUCompiler.ci_cache(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
-            enzyme_ci_cache(job)
-    end
+    GPUCompiler.get_code_cache(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
+        enzyme_ci_cache(job)
 
     GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         Interpreter.EnzymeInterpreter(
@@ -842,38 +811,26 @@ Make the Julia value each global slot of a freshly emitted module refers to know
 That is the authoritative answer to "which object is this global?", and unlike an address
 decoded from an initializer it does not depend on the address having been written into the IR,
 which no back-end has before Enzyme is done (see [`emit_unresolved_llvm`](@ref) and
-[`make_slots_symbolic!`](@ref)). GPUCompiler 1.x reports the address of the object behind each
-slot as `gv_to_value`, keyed by the name of the slot, which is copied into the tables of `ctx`.
-GPUCompiler 2.x reports a relocation record per slot, keyed the same way, whose target is the
-value: `ctx` keeps the records themselves, and whether the back-end of `job` lets host addresses
-into the module (see [`bakes_julia_values`](@ref)). Either way `absint` and `abs_typeof` read
-the value through [`slot_value`](@ref), [`resolve_slots!`](@ref) writes the address back in
-from [`slot_address`](@ref), and the context keeps the values rooted for the duration of the
-compilation.
+[`make_slots_symbolic!`](@ref)). GPUCompiler reports a relocation record per slot, keyed by the
+name of the slot, whose target is the value: `ctx` keeps the records themselves, and whether the
+back-end of `job` lets host addresses into the module (see [`bakes_julia_values`](@ref)).
+`absint` and `abs_typeof` read the value through [`slot_value`](@ref),
+[`resolve_slots!`](@ref) writes the address back in from [`slot_address`](@ref), and the
+context keeps the values rooted for the duration of the compilation.
 """
 function record_julia_values!(ctx::EnzymeContext, @nospecialize(job::CompilerJob), meta)
-    @static if HAS_GPUCOMPILER_2
-        push!(ctx.relocations, meta.relocations)
-        ctx.bakes = bakes_julia_values(job)
-    else
-        for (name, ptr) in meta.gv_to_value
-            # A slot whose initializer GPUCompiler could not match to an object.
-            ptr == C_NULL && continue
-            record_julia_value!(ctx, name, Base.unsafe_pointer_to_objref(ptr), ptr)
-        end
-    end
+    push!(ctx.relocations, meta.relocations)
+    ctx.bakes = bakes_julia_values(job)
     return nothing
 end
 
 # The relocation record of the slot called `name` in the modules the compilation emitted, if it
-# has one and it refers to a Julia value (GPUCompiler 2.x).
+# has one and it refers to a Julia value.
 function slot_record(ctx::EnzymeContext, name::String)
-    @static if HAS_GPUCOMPILER_2
-        for relocs in ctx.relocations
-            rec = GPUCompiler.find_relocation(relocs, name)
-            rec === nothing && continue
-            rec.kind === GPUCompiler.SlotSite && rec.target isa GPUCompiler.JuliaValueRef && return rec
-        end
+    for relocs in ctx.relocations
+        rec = GPUCompiler.find_relocation(relocs, name)
+        rec === nothing && continue
+        rec.kind === GPUCompiler.SlotSite && rec.target isa GPUCompiler.JuliaValueRef && return rec
     end
     return nothing
 end
@@ -882,9 +839,8 @@ end
     slot_value(ctx, name)::Union{Some{Any}, Nothing}
 
 The Julia value the slot called `name` refers to, as the compilation `ctx` knows it: from its
-tables (GPUCompiler 1.x's `gv_to_value`, or a module compiled earlier, see
-[`merge_julia_value_table!`](@ref)), or from the relocation records of the modules it emitted
-(GPUCompiler 2.x); `nothing` if neither knows the slot.
+tables (of a module compiled earlier, see [`merge_julia_value_table!`](@ref)), or from the
+relocation records of the modules it emitted; `nothing` if neither knows the slot.
 """
 function slot_value(ctx::EnzymeContext, name::String)::Union{Some{Any}, Nothing}
     haskey(ctx.julia_values, name) && return Some{Any}(ctx.julia_values[name])
@@ -898,21 +854,17 @@ end
 
 The address [`resolve_slots!`](@ref) writes into the slot called `name`, or `nothing` if the
 compilation `ctx` has none: it does not know the slot, or the back-end keeps it symbolic
-(GPUCompiler 2.x's `:patch` and `:table`), in which case a host address must not go into the
-module. On GPUCompiler 2.x the address is that of the instance GPUCompiler roots, which gives an
-`isbits` value a box whose address stays valid.
+(GPUCompiler's `:patch` and `:table`), in which case a host address must not go into the
+module. The address is that of the instance GPUCompiler roots, which gives an `isbits` value a
+box whose address stays valid.
 """
 function slot_address(ctx::EnzymeContext, name::String)::Union{Ptr{Cvoid}, Nothing}
     ptr = get(ctx.julia_slot_addrs, name, nothing)
     ptr === nothing || return ptr
-    @static if HAS_GPUCOMPILER_2
-        ctx.bakes || return nothing
-        rec = slot_record(ctx, name)
-        rec === nothing && return nothing
-        return Ptr{Cvoid}(GPUCompiler.resolve_relocation_target(rec.target))
-    else
-        return nothing
-    end
+    ctx.bakes || return nothing
+    rec = slot_record(ctx, name)
+    rec === nothing && return nothing
+    return Ptr{Cvoid}(GPUCompiler.resolve_relocation_target(rec.target))
 end
 
 # The type a small type tag stands for: codegen refers to some types by their tag in Julia's
@@ -943,7 +895,7 @@ end
 """
     materialized_box_value(ctx, gv)::Union{Some{Any}, Nothing}
 
-The value of the box the slot `gv` points into, if GPUCompiler 2.x materialized one for it: in
+The value of the box the slot `gv` points into, if GPUCompiler materialized one for it: in
 device code it gives an `isbits` value a box in the module instead of the address of a host
 one, `{[padding,] header, bytes}`, and points the initializer of the slot at its bytes. The
 type is the header's small type tag, or, for a type that has none, the target of the relocation
@@ -974,17 +926,15 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
         small_typeof(tag)
     else
         found = nothing
-        @static if HAS_GPUCOMPILER_2
-            # The box has one record, for its header. It is matched by the name of the box
-            # alone: the offset of a field is numbered from 0 or from 1 depending on the major
-            # of LLVM.jl that GPUCompiler pairs with.
-            boxname = box.name
-            for relocs in ctx.relocations, rec in relocs.records
-                rec.name == boxname && rec.kind === GPUCompiler.InteriorSite || continue
-                rec.target isa GPUCompiler.JuliaValueRef || continue
-                found = Some{Any}(rec.target.value)
-                break
-            end
+        # The box has one record, for its header. It is matched by the name of the box
+        # alone: the offset of a field is numbered from 0 or from 1 depending on the major
+        # of LLVM.jl that GPUCompiler pairs with.
+        boxname = box.name
+        for relocs in ctx.relocations, rec in relocs.records
+            rec.name == boxname && rec.kind === GPUCompiler.InteriorSite || continue
+            rec.target isa GPUCompiler.JuliaValueRef || continue
+            found = Some{Any}(rec.target.value)
+            break
         end
         found
     end
@@ -1001,8 +951,8 @@ end
     bakes_julia_values(job)
 
 Whether the back-end of `job` lets the host addresses of Julia values into the code it
-compiles. GPUCompiler 1.x always does; 2.x asks the back-end's `relocation_lowering`, which keeps
-them symbolic on `:patch` and `:table`.
+compiles, as the back-end's `relocation_lowering` says: it keeps them symbolic on `:patch` and
+`:table`.
 
 The strategy is asked of a `kernel = true` flavour of the job: a deferred derivative is
 linked into the kernel that requested it, and a back-end whose strategy depends on
@@ -1010,12 +960,8 @@ linked into the kernel that requested it, and a back-end whose strategy depends 
 non-kernel primal job Enzyme holds and let host addresses into a persisted kernel.
 """
 function bakes_julia_values(@nospecialize(job::CompilerJob))::Bool
-    @static if HAS_GPUCOMPILER_2
-        kernel_job = CompilerJob(job; config = CompilerConfig(job.config; kernel = true))
-        return GPUCompiler.relocation_lowering(kernel_job) === :bake
-    else
-        return true
-    end
+    kernel_job = CompilerJob(job; config = CompilerConfig(job.config; kernel = true))
+    return GPUCompiler.relocation_lowering(kernel_job) === :bake
 end
 
 function record_julia_value!(ctx::EnzymeContext, name::String, @nospecialize(val), ptr::Ptr{Cvoid})
@@ -1136,12 +1082,11 @@ end
 """
     make_slots_symbolic!(mod, ctx)
 
-Drop the address GPUCompiler 1.x writes into each `julia.constgv` slot of `mod` whose value is
-recorded in the table of `ctx`, leaving the slot a declaration: the shape GPUCompiler 2.x
-emits for a job compiled on behalf of another, with the value known only by name. Enzyme works
-on the module through the table of Julia values, and [`resolve_slots!`](@ref) writes the
-addresses back in once the module is linked into what runs: late, as GPUCompiler 2.x resolves
-its relocations.
+Drop the address in each `julia.constgv` slot of `mod` whose value is recorded in the table of
+`ctx`, leaving the slot a declaration: the shape GPUCompiler emits for a job compiled on behalf
+of another, with the value known only by name. Enzyme works on the module through the table of
+Julia values, and [`resolve_slots!`](@ref) writes the addresses back in once the module is
+linked into what runs: late, as GPUCompiler resolves its relocations.
 """
 function make_slots_symbolic!(mod::LLVM.Module, ctx::EnzymeContext)
     for gv in mod.globals
@@ -1154,7 +1099,7 @@ function make_slots_symbolic!(mod::LLVM.Module, ctx::EnzymeContext)
             gv.linkage = LLVM.API.LLVMExternalLinkage
             gv.initializer = nothing
         end
-        # GPUCompiler 2.x emits the slot as a declaration to begin with.
+        # GPUCompiler emits the slot as a declaration to begin with.
         mark_symbolic_slot!(gv)
     end
     return nothing
@@ -1183,9 +1128,8 @@ end
 
 Write the address of its value back into every `julia.constgv` slot of `mod` that
 [`make_slots_symbolic!`](@ref) left a declaration, from the module's table (see
-[`julia_value_table`](@ref)). This is the resolver for GPUCompiler 1.x, which resolves nothing itself:
-it runs where the module is linked into code that runs, so that everything before sees the
-slots as names.
+[`julia_value_table`](@ref)). It runs where the module is linked into code that runs, so that
+everything before sees the slots as names.
 """
 function resolve_slots!(mod::LLVM.Module, table::JuliaValueTable)
     slots = table.slots
@@ -1234,28 +1178,6 @@ function bake_julia_value_global!(g::LLVM.GlobalVariable, @nospecialize(val))
 end
 
 """
-    bake_julia_value_globals!(mod, inserted)
-
-Replace each `ejl_<key>` global of the device module `mod`, which stands for the Julia value
-`JuliaGlobalNameMap[key]`, `JuliaEnzymeNameMap[key]` or `inserted[key]` (the values the
-compilation inserted, see `unsafe_to_llvm`), with the address of that value. On the host the JIT
-resolves the well-known names, and the module the values were inserted into gets their addresses
-when it is linked ([`bake_inserted_values!`](@ref)); GPUCompiler 1.x resolves nothing in device
-code, so the address is written in when the derivative is handed to the kernel that requested
-it.
-"""
-function bake_julia_value_globals!(mod::LLVM.Module, inserted::Dict{String, Any})
-    for g in collect(mod.globals)
-        name = g.name
-        startswith(name, "ejl_") || continue
-        found = ejl_value(name[(ncodeunits("ejl_") + 1):end], inserted)
-        found === nothing && continue
-        bake_julia_value_global!(g, something(found))
-    end
-    return nothing
-end
-
-"""
     bake_inserted_values!(mod, inserted)
 
 Write the address of each Julia value the compilation inserted (`inserted`, see
@@ -1272,30 +1194,28 @@ function bake_inserted_values!(mod::LLVM.Module, inserted::Dict{String, Any})
     return nothing
 end
 
-# GPUCompiler 2.x's `compile_method_instance` drives inference through this hook, which
+# GPUCompiler's `compile_method_instance` drives inference through this hook, which
 # GPUCompiler only defines for its own `GPUInterpreter`.
-@static if HAS_GPUCOMPILER_2
-    @static if VERSION >= v"1.11.0-DEV.1552"
-        GPUCompiler.drive_inference!(interp::Interpreter.EnzymeInterpreter, mi::Core.MethodInstance) =
-            GPUCompiler.CompilerCaching.typeinf!(interp, mi)
-    else
-        # Mirrors GPUCompiler's own `CodeCache`-based `drive_inference!` (jlgen.jl), which
-        # is typed on `GPUInterpreter` and therefore cannot be reused for ours.
-        function GPUCompiler.drive_inference!(interp::Interpreter.EnzymeInterpreter, mi::Core.MethodInstance)
-            src = Core.Compiler.typeinf_ext_toplevel(interp, mi)
-            @assert src !== nothing "Inference of $mi failed"
+@static if VERSION >= v"1.11.0-DEV.1552"
+    GPUCompiler.drive_inference!(interp::Interpreter.EnzymeInterpreter, mi::Core.MethodInstance) =
+        GPUCompiler.CompilerCaching.typeinf!(interp, mi)
+else
+    # Mirrors GPUCompiler's own `CodeCache`-based `drive_inference!` (jlgen.jl), which
+    # is typed on `GPUInterpreter` and therefore cannot be reused for ours.
+    function GPUCompiler.drive_inference!(interp::Interpreter.EnzymeInterpreter, mi::Core.MethodInstance)
+        src = Core.Compiler.typeinf_ext_toplevel(interp, mi)
+        @assert src !== nothing "Inference of $mi failed"
 
-            # For const-return CIs the inference result wasn't recorded; set it from the
-            # returned source so callers re-using the CI don't need to re-infer.
-            wvc = Core.Compiler.code_cache(interp)
-            if Core.Compiler.haskey(wvc, mi)
-                ci = Core.Compiler.getindex(wvc, mi)
-                if ci.inferred === nothing
-                    @atomic ci.inferred = src
-                end
+        # For const-return CIs the inference result wasn't recorded; set it from the
+        # returned source so callers re-using the CI don't need to re-infer.
+        wvc = Core.Compiler.code_cache(interp)
+        if Core.Compiler.haskey(wvc, mi)
+            ci = Core.Compiler.getindex(wvc, mi)
+            if ci.inferred === nothing
+                @atomic ci.inferred = src
             end
-            return nothing
         end
+        return nothing
     end
 end
 
@@ -1329,7 +1249,7 @@ end
 """
     relocate_julia_value_globals!(mod, relocs, inserted, namespace)
 
-Hand the Julia values Enzyme refers to in the device module `mod` to GPUCompiler 2.x's
+Hand the Julia values Enzyme refers to in the device module `mod` to GPUCompiler's
 relocation machinery. `namespace` is the `GPUCompiler.relocation_namespace` of the job that
 compiled `mod`.
 
@@ -1410,18 +1330,13 @@ end
 """
     emit_unresolved_llvm(job)
 
-`GPUCompiler.emit_llvm(job)`, without resolving the references to Julia values on GPUCompiler
-2.x: what it returns for a job compiled on behalf of another, also for a toplevel one, so that
-nothing is baked into the module before Enzyme is done with it. The relocation records say
-what each slot holds; [`link_julia_values!`](@ref) resolves them once the module is linked.
-GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
+`GPUCompiler.emit_llvm(job)`, without resolving the references to Julia values: what it
+returns for a job compiled on behalf of another, also for a toplevel one, so that nothing is
+baked into the module before Enzyme is done with it. The relocation records say what each slot
+holds; [`link_julia_values!`](@ref) resolves them once the module is linked.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
-    @static if HAS_GPUCOMPILER_2
-        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
-    else
-        return GPUCompiler.emit_llvm(job)
-    end
+    return GPUCompiler.emit_llvm(job; resolve_relocations = false)
 end
 
 """
@@ -1433,17 +1348,15 @@ with records; those of a module linked in later (`nested_codegen!`, an imported 
 and whoever resolves the records must see them too.
 """
 function record_symbolic_slots!(mod::LLVM.Module, relocs, ctx::EnzymeContext)
-    @static if HAS_GPUCOMPILER_2
-        named = Set{String}(rec.name for rec in relocs.records)
-        for gv in mod.globals
-            haskey(gv.metadata, "julia.constgv") || continue
-            LLVM.isdeclaration(gv) || continue
-            name = gv.name
-            name in named && continue
-            found = slot_value(ctx, name)
-            found === nothing && continue
-            GPUCompiler.add_relocation!(relocs, GPUCompiler.SlotSite, name, 0, GPUCompiler.JuliaValueRef(something(found)))
-        end
+    named = Set{String}(rec.name for rec in relocs.records)
+    for gv in mod.globals
+        haskey(gv.metadata, "julia.constgv") || continue
+        LLVM.isdeclaration(gv) || continue
+        name = gv.name
+        name in named && continue
+        found = slot_value(ctx, name)
+        found === nothing && continue
+        GPUCompiler.add_relocation!(relocs, GPUCompiler.SlotSite, name, 0, GPUCompiler.JuliaValueRef(something(found)))
     end
     return nothing
 end
@@ -1452,18 +1365,16 @@ end
     link_julia_values!(mod, meta)
 
 Resolve the Julia values the toplevel module `mod` refers to, as it is linked into what runs:
-on GPUCompiler 2.x by baking its relocation records (`meta.relocations`), which also cover
+by baking its relocation records (`meta.relocations`), which also cover
 what is not a slot of a Julia value, and from the module's table (`meta.value_table`): its
 slots ([`resolve_slots!`](@ref)) and the values the compilation inserted
 ([`bake_inserted_values!`](@ref)).
 """
 function link_julia_values!(mod::LLVM.Module, meta)
-    @static if HAS_GPUCOMPILER_2
-        relocs = meta.relocations
-        if !isempty(relocs)
-            GPUCompiler.prune_dead_relocations!(mod, relocs)
-            GPUCompiler.bake_relocations!(mod, relocs)
-        end
+    relocs = meta.relocations
+    if !isempty(relocs)
+        GPUCompiler.prune_dead_relocations!(mod, relocs)
+        GPUCompiler.bake_relocations!(mod, relocs)
     end
     resolve_slots!(mod, meta.value_table)
     bake_inserted_values!(mod, meta.value_table.inserted)
@@ -2199,12 +2110,8 @@ function nested_codegen!(
     # the entry of another nested module, or a function of `mod`. Add GPUCompiler's namespace
     # of the job to the name: the mangled signature and the Enzyme options (see the
     # `relocation_namespace` methods above).
-    # GPUCompiler 1.x only supports Julia versions where Julia's names are unique in the
-    # session.
-    @static if HAS_GPUCOMPILER_2
-        entry = entry * "_" * GPUCompiler.relocation_namespace(job)
-        LLVM.name!(lfn, entry)
-    end
+    entry = entry * "_" * GPUCompiler.relocation_namespace(job)
+    LLVM.name!(lfn, entry)
     # The entry is all that `mod` refers to. Everything else the module defines keeps the names
     # Julia gave it, which other modules reuse (e.g. the slot `ccall_jl_n_threads_per_pool_0`
     # of a `ccall`), so make it local to the module. The Julia values it refers to by name are
@@ -6881,11 +6788,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     #     target_machine = JIT.get_tm()
     # else
     target_machine = GPUCompiler.llvm_machine(job.config.target)
-    target_info = if isdefined(GPUCompiler, :llvm_targetinfo)
-        GPUCompiler.llvm_targetinfo(job.config.target)
-    else
-        nothing
-    end
+    target_info = GPUCompiler.llvm_targetinfo(job.config.target)
 
     parallel = false
     process_module = false
@@ -7545,41 +7448,25 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # are two jobs that each define the two functions). Make the function that is not the entry
     # local to the module. Add the namespace of the job to the name of the entry: the mangled
     # signature and the options of Enzyme (see the `relocation_namespace` methods above).
-    # GPUCompiler 1.x only supports Julia versions where Julia's names are unique in the session.
-    @static if HAS_GPUCOMPILER_2
-        if !job.config.toplevel
-            other = use_primal ? adjointf : augmented_primalf
-            if other !== nothing
-                other.linkage = LLVM.Linkage.LinkerPrivate
-            end
-            LLVM.name!(entry, LLVM.name(entry) * "_" * GPUCompiler.relocation_namespace(job))
+    if !job.config.toplevel
+        other = use_primal ? adjointf : augmented_primalf
+        if other !== nothing
+            other.linkage = LLVM.Linkage.LinkerPrivate
         end
+        LLVM.name!(entry, LLVM.name(entry) * "_" * GPUCompiler.relocation_namespace(job))
     end
     # A derivative compiled on behalf of another job is linked into it here. A toplevel one is
     # linked by `_thunk`, once it has kept the symbolic bitcode. A host derivative's inserted
     # values are handed on with the module (`compile_unhooked`).
-    @static if !HAS_GPUCOMPILER_2
-        # GPUCompiler 1.x resolves nothing: resolve the slots, and write the addresses of Julia
-        # values into device code, where nothing resolves their names.
-        if !job.config.toplevel
-            resolve_slots!(mod, julia_value_table(enzyme_ctx, mod))
-            device_module && bake_julia_value_globals!(mod, enzyme_ctx.inserted_values)
-        end
-    end
     # What is still symbolic leaves the compilation with the module.
     value_table = julia_value_table(enzyme_ctx, mod)
-    # GPUCompiler 2.x hands every Julia value a derivative compiled on behalf of another job
+    # GPUCompiler hands every Julia value a derivative compiled on behalf of another job
     # refers to on as a relocation, which the requesting job lowers with its own strategy:
     # `link_relocatable!` reads the records off this tuple.
-    relocations = @static if HAS_GPUCOMPILER_2
-        relocs = meta.relocations
-        record_symbolic_slots!(mod, relocs, enzyme_ctx)
-        # Nothing resolves the names of Julia values in device code: they become relocations.
-        device_module && relocate_julia_value_globals!(mod, relocs, enzyme_ctx.inserted_values, GPUCompiler.relocation_namespace(job))
-        relocs
-    else
-        nothing
-    end
+    relocations = meta.relocations
+    record_symbolic_slots!(mod, relocations, enzyme_ctx)
+    # Nothing resolves the names of Julia values in device code: they become relocations.
+    device_module && relocate_julia_value_globals!(mod, relocations, enzyme_ctx.inserted_values, GPUCompiler.relocation_namespace(job))
     return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps)
 end
 
