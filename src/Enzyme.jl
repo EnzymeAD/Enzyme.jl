@@ -87,8 +87,8 @@ export Annotation,
 import EnzymeCore: BatchDuplicatedFunc
 export BatchDuplicatedFunc
 
-import EnzymeCore: MixedDuplicated, BatchMixedDuplicated
-export MixedDuplicated, BatchMixedDuplicated
+import EnzymeCore: MixedDuplicated, BatchMixedDuplicated, MixedDuplicatedPtr, BatchMixedDuplicatedPtr
+export MixedDuplicated, BatchMixedDuplicated, MixedDuplicatedPtr, BatchMixedDuplicatedPtr
 
 import EnzymeCore: batch_size, get_func
 export batch_size, get_func
@@ -277,9 +277,9 @@ end
             arg = @inbounds args[i]
             if arg isa Active
                 return true
-            elseif arg isa MixedDuplicated
+            elseif arg isa MixedDuplicated || arg isa MixedDuplicatedPtr
                 return true
-            elseif arg isa BatchMixedDuplicated
+            elseif arg isa BatchMixedDuplicated || arg isa BatchMixedDuplicatedPtr
                 return true
             else
                 return false
@@ -320,12 +320,30 @@ end
     end
 end
 
+# Enzyme makes the shadow of a mixed return, and it is always a `Base.RefValue`.
+# Thus a pointer shadow annotation is not valid as a return activity.
+@inline check_return_activity(::Type{A}) where {A} = nothing
+@inline check_return_activity(::Type{<:Union{MixedDuplicatedPtr, BatchMixedDuplicatedPtr}}) =
+    throw_pointer_return_error()
+@noinline throw_pointer_return_error() = throw(
+    ArgumentError(
+        "MixedDuplicatedPtr and BatchMixedDuplicatedPtr are not valid as a return activity. Use MixedDuplicated or BatchMixedDuplicated.",
+    ),
+)
+
 @inline same_or_one_rec(current) = current
 @inline same_or_one_rec(current, arg::BatchMixedDuplicated{T, N}, args...) where {T, N} =
     same_or_one_rec(same_or_one_helper(current, N), args...)
 @inline same_or_one_rec(
     current,
     arg::Type{BatchMixedDuplicated{T, N}},
+    args...,
+) where {T, N} = same_or_one_rec(same_or_one_helper(current, N), args...)
+@inline same_or_one_rec(current, arg::BatchMixedDuplicatedPtr{T, N}, args...) where {T, N} =
+    same_or_one_rec(same_or_one_helper(current, N), args...)
+@inline same_or_one_rec(
+    current,
+    arg::Type{<:BatchMixedDuplicatedPtr{T, N}},
     args...,
 ) where {T, N} = same_or_one_rec(same_or_one_helper(current, N), args...)
 @inline same_or_one_rec(current, arg::BatchDuplicatedFunc{T, N}, args...) where {T, N} =
@@ -487,6 +505,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         Nargs,
         ErrIfFuncWritten,
     }
+    check_return_activity(A0)
     tt′ = vaTypeof(args...)
     width = same_or_one(1, f, args...)
     if width == 0
@@ -728,6 +747,7 @@ f(x) = x*x
         FA <: Annotation,
         A <: Annotation,
     } where {ReturnPrimal, RABI <: ABI, Nargs, ErrIfFuncWritten, RuntimeActivity, StrongZero}
+    check_return_activity(A)
     if any_active(args...)
         throw(ErrorException("Active arguments not allowed in forward mode"))
     end
@@ -812,6 +832,7 @@ code, as well as high-order differentiation.
         RuntimeActivity,
         StrongZero,
     }
+    check_return_activity(A)
     tt′ = vaTypeof(args...)
     width = same_or_one(1, f, args...)
     if width == 0
@@ -948,6 +969,7 @@ code, as well as high-order differentiation.
         RuntimeActivity,
         StrongZero,
     }
+    check_return_activity(A)
     if any_active(args...)
         throw(ErrorException("Active arguments not allowed in forward mode"))
     end
@@ -1094,6 +1116,7 @@ result, ∂v, ∂A
         RuntimeActivity,
         StrongZero,
     }
+    check_return_activity(A0)
     width = if Width == 0
         w = same_or_one(1, FA, args...)
         if w == 0
@@ -1234,6 +1257,7 @@ forward = autodiff_thunk(Forward, Const{typeof(f)}, Duplicated, Duplicated{Float
         RuntimeActivity,
         StrongZero,
     }
+    check_return_activity(A)
     width = same_or_one(1, FA, A, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
@@ -1306,6 +1330,7 @@ end
         StrongZero,
         ShadowInit,
     }
+    check_return_activity(A)
     width = if Width == 0
         w = same_or_one(1, FA, args...)
         if w == 0
@@ -1388,6 +1413,7 @@ import .Compiler: remove_innerty, UnknownTapeType
         RuntimeActivity,
         StrongZero,
     }
+    check_return_activity(A)
     width = if Width == 0
         w = same_or_one(1, FA, args...)
         if w == 0
@@ -1550,6 +1576,7 @@ result, ∂v, ∂A
         StrongZero,
         ShadowInit,
     }
+    check_return_activity(A2)
     @assert RABI == FFIABI
     width = if Width == 0
         w = same_or_one(1, FA, args...)

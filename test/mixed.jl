@@ -172,3 +172,92 @@ end
     res = Enzyme.gradient(Enzyme.set_runtime_activity(Enzyme.Reverse), f, [0.5])
     @test res[1] ≈ [1.0]
 end
+
+struct MixedWidthParams
+    α::Float64
+    β::Float64
+end
+mixed_width_f!(out, p) = (out[1] = p.α * 2 + p.β * 3; nothing)
+
+@testset "MixedDuplicated in a batched thunk is rejected" begin
+    @test_throws r"Use BatchMixedDuplicated\{.*MixedWidthParams, 2\}" autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        BatchDuplicated{Vector{Float64}, 2}, MixedDuplicated{MixedWidthParams},
+    )
+    bd = BatchDuplicated(zeros(1), ([1.0], [10.0]))
+
+    # The batched annotation works
+    r1 = Ref(MixedWidthParams(0.0, 0.0))
+    r2 = Ref(MixedWidthParams(0.0, 0.0))
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        BatchDuplicated{Vector{Float64}, 2}, BatchMixedDuplicated{MixedWidthParams, 2},
+    )
+    bmd = BatchMixedDuplicated(MixedWidthParams(1.0, 1.0), (r1, r2))
+    tape = fwd(Const(mixed_width_f!), bd, bmd)[1]
+    rev(Const(mixed_width_f!), bd, bmd, tape)
+    @test r1[] == MixedWidthParams(2.0, 3.0)
+    @test r2[] == MixedWidthParams(20.0, 30.0)
+end
+
+@testset "MixedDuplicatedPtr" begin
+    p = MixedWidthParams(1.0, 1.0)
+    dp = [MixedWidthParams(0.0, 0.0), MixedWidthParams(0.0, 0.0)]
+    GC.@preserve dp begin
+        autodiff(Reverse, mixed_width_f!, Const, Duplicated(zeros(1), [1.0]), MixedDuplicatedPtr(p, pointer(dp)))
+        @test dp[1] == MixedWidthParams(2.0, 3.0)
+        @test dp[2] == MixedWidthParams(0.0, 0.0)
+
+        fill!(dp, MixedWidthParams(0.0, 0.0))
+        autodiff(
+            Reverse, mixed_width_f!, Const, BatchDuplicated(zeros(1), ([1.0], [10.0])),
+            BatchMixedDuplicatedPtr(p, (pointer(dp, 1), pointer(dp, 2))),
+        )
+        @test dp == [MixedWidthParams(2.0, 3.0), MixedWidthParams(20.0, 30.0)]
+
+        # Split mode, with the pointer shadow in the thunk type
+        fill!(dp, MixedWidthParams(0.0, 0.0))
+        md = MixedDuplicatedPtr(p, pointer(dp))
+        fwd, rev = autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+            Duplicated{Vector{Float64}}, typeof(md),
+        )
+        d = Duplicated(zeros(1), [1.0])
+        tape = fwd(Const(mixed_width_f!), d, md)[1]
+        rev(Const(mixed_width_f!), d, md, tape)
+        @test dp[1] == MixedWidthParams(2.0, 3.0)
+
+        # A thunk for `MixedDuplicated{T}` does not take a `MixedDuplicatedPtr`
+        fwd, rev = autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+            Duplicated{Vector{Float64}}, MixedDuplicated{MixedWidthParams},
+        )
+        @test_throws Enzyme.Compiler.ThunkCallError fwd(Const(mixed_width_f!), d, md)
+    end
+
+    # Enzyme makes the shadow of a mixed return, thus a pointer shadow is not valid there
+    @test_throws ArgumentError autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(identity)},
+        MixedDuplicatedPtr{MixedWidthParams, Ptr{MixedWidthParams}}, Active{Float64},
+    )
+    @test_throws ArgumentError autodiff(
+        Reverse, identity, BatchMixedDuplicatedPtr{MixedWidthParams, 2, Ptr{MixedWidthParams}},
+        Active(1.0),
+    )
+
+    # The width of the annotation must be the width of the thunk
+    @test_throws r"Use BatchMixedDuplicatedPtr\{.*MixedWidthParams, 2\}" autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        BatchDuplicated{Vector{Float64}, 2}, MixedDuplicatedPtr{MixedWidthParams, Ptr{MixedWidthParams}},
+    )
+    @test_throws r"Use MixedDuplicatedPtr\{.*MixedWidthParams\}" autodiff_thunk(
+        ReverseSplitWidth(ReverseSplitWithPrimal, Val(1)), Const{typeof(mixed_width_f!)}, Const{Nothing},
+        Duplicated{Vector{Float64}}, BatchMixedDuplicatedPtr{MixedWidthParams, 2, Ptr{MixedWidthParams}},
+    )
+
+    # The annotation must give the pointer type of the shadow
+    @test_throws ArgumentError autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        Duplicated{Vector{Float64}}, MixedDuplicatedPtr{MixedWidthParams},
+    )
+end
