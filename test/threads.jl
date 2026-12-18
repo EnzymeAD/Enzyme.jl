@@ -706,3 +706,128 @@ end
     @test autodiff(Reverse, f_sync_chan, Active, Duplicated(c_ev, dc_ev), Active(3.0))[1][2] ≈ 6.0
     @test !isopen(c_ev)
 end
+
+@testset "Dynamic-type Threads.@threads closures ($(Threads.nthreads()))" begin
+    # Reassignment after capture forces a Core.Box, making `eachindex(x)` type `Any`
+    # and giving the `@threads` loop-body closure a dynamic type.
+    function boxed_threads_sum(x, flag::Bool)
+        y = zeros(length(x))
+        Threads.@threads for i in eachindex(x)
+            y[i] = x[i]^2
+        end
+        if flag
+            x = copy(x)
+        end
+        return sum(y)
+    end
+
+    # MixedState dynamic closure: captures both an active scalar and a mutable array,
+    # with an abstractly typed loop range.
+    function mixed_threads_scale(x, scale::Float64, use_range::Bool)
+        y = zeros(length(x))
+        range::Any = use_range ? (1:length(x)) : collect(1:length(x))
+        Threads.@threads for i in range
+            y[i] = scale * x[i]^2
+        end
+        return sum(y)
+    end
+
+    function static_threads_sum(x, use_range::Bool)
+        y = zeros(length(x))
+        range::Any = use_range ? (1:length(x)) : collect(1:length(x))
+        Threads.@threads :static for i in range
+            y[i] = x[i]^3
+        end
+        return sum(y)
+    end
+
+    x = [1.0, 2.0, 3.0, 4.0]
+    for rta in (false, true)
+        # Reverse + ReverseWithPrimal
+        dx = zero(x)
+        autodiff(set_runtime_activity(Reverse, rta), boxed_threads_sum, Active, Duplicated(copy(x), dx), Const(false))
+        @test dx ≈ 2 .* x
+
+        dx = zero(x)
+        _, val = autodiff(set_runtime_activity(ReverseWithPrimal, rta), boxed_threads_sum, Active, Duplicated(copy(x), dx), Const(false))
+        @test val ≈ sum(abs2, x)
+        @test dx ≈ 2 .* x
+
+        # Forward + Batched Forward
+        res = autodiff(set_runtime_activity(Forward, rta), boxed_threads_sum, Duplicated, Duplicated(copy(x), ones(4)), Const(false))[1]
+        @test res ≈ sum(2 .* x)
+
+        d1 = [1.0, 0.0, 0.0, 0.0]
+        d2 = [0.0, 1.0, 2.0, 3.0]
+        bres = autodiff(set_runtime_activity(Forward, rta), boxed_threads_sum, BatchDuplicated, BatchDuplicated(copy(x), (d1, d2)), Const(false))[1]
+        @test bres[1] ≈ 2.0 * x[1]
+        @test bres[2] ≈ sum(2 .* x .* d2)
+
+        # MixedState (Active scalar + Duplicated array)
+        for use_range in (true, false)
+            dx = zero(x)
+            (_, dscale, _) = autodiff(set_runtime_activity(Reverse, rta), mixed_threads_scale, Active, Duplicated(copy(x), dx), Active(3.0), Const(use_range))[1]
+            @test dx ≈ 6.0 .* x
+            @test dscale ≈ sum(abs2, x)
+
+            fres = autodiff(set_runtime_activity(Forward, rta), mixed_threads_scale, Duplicated, Duplicated(copy(x), ones(4)), Duplicated(3.0, 1.0), Const(use_range))[1]
+            @test fres ≈ sum(6.0 .* x) + sum(abs2, x)
+        end
+
+        # `:static` schedule
+        dx = zero(x)
+        autodiff(set_runtime_activity(Reverse, rta), static_threads_sum, Active, Duplicated(copy(x), dx), Const(true))
+        @test dx ≈ 3.0 .* x .^ 2
+        @test autodiff(set_runtime_activity(Forward, rta), static_threads_sum, Duplicated, Duplicated(copy(x), ones(4)), Const(true))[1] ≈ sum(3.0 .* x .^ 2)
+    end
+
+    # Batched Reverse (in-place, avoiding jl_new_structv by selecting between concrete closures)
+    function dyn_threads_inplace!(y, x, mode::Bool)
+        fn::Any = if mode
+            tid -> begin
+                for i in tid:Threads.nthreads():length(x)
+                    y[i] = x[i]^2
+                end
+                nothing
+            end
+        else
+            tid -> begin
+                for i in tid:Threads.nthreads():length(x)
+                    y[i] = 2 * x[i]
+                end
+                nothing
+            end
+        end
+        Base.Threads.threading_run(fn, false)
+        return nothing
+    end
+    for rta in (false, true)
+        y = zeros(4)
+        dy1, dy2 = [1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]
+        dx1, dx2 = zeros(4), zeros(4)
+        autodiff(
+            set_runtime_activity(Reverse, rta), dyn_threads_inplace!, Const,
+            BatchDuplicated(y, (dy1, dy2)), BatchDuplicated(copy(x), (dx1, dx2)), Const(true),
+        )
+        @test dx1 ≈ 2 .* x .* [1.0, 2.0, 3.0, 4.0]
+        @test dx2 ≈ 2 .* x .* [4.0, 3.0, 2.0, 1.0]
+    end
+
+    # Split reverse mode (`autodiff_thunk`)
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(boxed_threads_sum)}, Active{Float64}, Duplicated{Vector{Float64}}, Const{Bool})
+    dx = zero(x)
+    tape, primal, _ = fwd(Const(boxed_threads_sum), Duplicated(copy(x), dx), Const(false))
+    @test primal ≈ sum(abs2, x)
+    rev(Const(boxed_threads_sum), Duplicated(copy(x), dx), Const(false), 1.0, tape)
+    @test dx ≈ 2 .* x
+
+    # Runtime-inactive (dx === x) and Const closure
+    @test autodiff(set_runtime_activity(Forward, true), boxed_threads_sum, Duplicated, Duplicated(copy(x), copy(x)), Const(false))[1] ≈ sum(2 .* x .* x)
+    x_same = copy(x)
+    @test autodiff(set_runtime_activity(Forward, true), boxed_threads_sum, Duplicated, Duplicated(x_same, x_same), Const(false))[1] == 0.0
+    @test autodiff(set_runtime_activity(Reverse, true), boxed_threads_sum, Active, Duplicated(x_same, x_same), Const(false))[1] == (nothing, nothing)
+    @test autodiff(set_runtime_activity(Forward, true), boxed_threads_sum, Const, Const(copy(x)), Const(false)) === ()
+    @test autodiff(set_runtime_activity(Reverse, true), boxed_threads_sum, Const, Const(copy(x)), Const(false)) === ((nothing, nothing),)
+    @test autodiff(Forward, static_threads_sum, Const, Const(copy(x)), Const(true)) === ()
+    @test autodiff(set_runtime_activity(Reverse, true), static_threads_sum, Const, Const(copy(x)), Const(true)) === ((nothing, nothing),)
+end

@@ -259,8 +259,8 @@ end
     boxed = funcT === Any
     if boxed
         legal, funcT, _ = abs_typeof(orig.operands[1], enzyme_ctx)
-        if !legal
-            throw(AssertionError("Could not determine the type of the Threads.@threads loop body $(string(orig.operands[1]))"))
+        if !legal || !Base.isconcretetype(funcT)
+            return nothing
         end
         fwdmodenm = nothing
         augfwdnm = nothing
@@ -724,19 +724,186 @@ end
     return refed, subfunc.name, dfuncT, vals, thunkTy, TapeType, copies
 end
 
+@noinline _typed_threading_run(fun::F) where {F} = Base.Threads.threading_run(fun)
+@noinline _typed_threading_run(fun::F, static::Bool) where {F} =
+    Base.Threads.threading_run(fun, static)
+
+# When `threading_run` does not specialize on its closure argument (JuliaLang/julia#63184)
+# and the closure's concrete type is only known at runtime (e.g. a type-unstable loop),
+# dispatch dynamically through `runtime_generic_*` to `_typed_threading_run`, which
+# specializes on `typeof(fun)` so the inner `threading_run` call has a known concrete type.
+function threadsfor_dynamic_setup(
+        orig,
+        func,
+        ReturnType,
+        gutils,
+        B::LLVM.IRBuilder,
+        lookup::Bool,
+        enzyme_ctx::EnzymeContext;
+        tape = nothing,
+    )
+    width = get_width(gutils)
+    mode = get_mode(gutils)
+    fill_val = unsafe_to_llvm(B, nothing)
+
+    nargs = length(orig.arguments)
+    @assert nargs == 1 || nargs == 2 "Unexpected argument count $nargs for threading_run: $(string(orig))"
+    has_static = nargs == 2
+
+    fun_op = orig.arguments[1]
+    fun_val = new_from_original(gutils, fun_op)
+    if lookup
+        fun_val = lookup_value(gutils, fun_val, B)
+    end
+
+    inverted = nothing
+    if is_constant_value(gutils, fun_op)
+        fun_act = unsafe_to_llvm(B, false)
+    else
+        inverted = invert_pointer(gutils, fun_op, B)
+        if lookup
+            inverted = lookup_value(gutils, inverted, B)
+        end
+        if get_runtime_activity(gutils)
+            any_act = if width == 1
+                icmp!(B, LLVM.IntPredicate.NE, fun_val, inverted)
+            else
+                acc = icmp!(B, LLVM.IntPredicate.NE, fun_val, extract_value!(B, inverted, 0))
+                for w in 2:width
+                    acc = or!(B, acc, icmp!(B, LLVM.IntPredicate.NE, fun_val, extract_value!(B, inverted, w - 1)))
+                end
+                acc
+            end
+            fun_act = select!(B, any_act, unsafe_to_llvm(B, true), unsafe_to_llvm(B, false))
+        else
+            fun_act = unsafe_to_llvm(B, true)
+        end
+    end
+
+    ActivityList = LLVM.Value[unsafe_to_llvm(B, false), fun_act]
+    if has_static
+        push!(ActivityList, unsafe_to_llvm(B, false))
+    end
+
+    etup0 = emit_tuple!(B, ActivityList, enzyme_ctx)
+    etup = emit_apply_type!(B, Base.Val, LLVM.Value[etup0], enzyme_ctx)
+    if isa(etup, LLVM.Instruction)
+        @assert length(collect(etup0.uses)) == 1
+    end
+
+    vals = LLVM.Value[
+        unsafe_to_llvm(B, func),
+        etup,
+        unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
+        unsafe_to_llvm(B, Val(get_strong_zero(gutils))),
+        unsafe_to_llvm(B, Val(Int(width))),
+    ]
+
+    if mode != API.DEM_ForwardMode
+        uncacheable = get_uncacheable(gutils, orig)
+        mb = has_static ? (false, uncacheable[1] != 0, false) : (false, uncacheable[1] != 0)
+        push!(vals, unsafe_to_llvm(B, Val(mb)))
+        if func == runtime_generic_rev
+            push!(vals, unsafe_to_llvm(B, Val(get_atomic_add(gutils))))
+        end
+    end
+
+    if tape !== nothing
+        push!(vals, tape)
+    else
+        push!(vals, unsafe_to_llvm(B, Val(ReturnType)))
+    end
+
+    # Callee: `_typed_threading_run` (constant)
+    push!(vals, unsafe_to_llvm(B, _typed_threading_run))
+    for _ in 1:width
+        push!(vals, fill_val)
+    end
+
+    # Argument 1: loop body closure
+    push!(vals, fun_val)
+    for w in 1:width
+        if inverted === nothing
+            push!(vals, fill_val)
+        elseif width == 1
+            push!(vals, inverted)
+        else
+            push!(vals, extract_value!(B, inverted, w - 1))
+        end
+    end
+
+    # Argument 2 (if present): `static::Bool`, boxed via singleton select
+    if has_static
+        static_val = new_from_original(gutils, orig.arguments[2])
+        if lookup
+            static_val = lookup_value(gutils, static_val, B)
+        end
+        is_true = icmp!(
+            B,
+            LLVM.IntPredicate.NE,
+            static_val,
+            LLVM.ConstantInt(static_val.value_type, 0),
+        )
+        boxed_static = select!(B, is_true, unsafe_to_llvm(B, true), unsafe_to_llvm(B, false))
+        push!(vals, boxed_static)
+        for _ in 1:width
+            push!(vals, fill_val)
+        end
+    end
+
+    cal = emit_apply_generic!(B, vals)
+    debug_from_orig!(gutils, cal, orig)
+
+    if func == runtime_generic_augfwd
+        T_jlvalue = LLVM.StructType(LLVMType[])
+        llty = convert(LLVMType, ReturnType)
+        cal = LLVM.addrspacecast!(B, cal, LLVM.PointerType(T_jlvalue, Derived))
+        cal = LLVM.pointercast!(B, cal, LLVM.PointerType(llty, Derived))
+    end
+
+    return cal
+end
+
+function erase_threadsfor_primal!(gutils, orig, normal, normalR, repl)
+    if normal !== nothing
+        unsafe_store!(normalR, C_NULL)
+    else
+        ni = new_from_original(gutils, orig)
+        API.EnzymeReplaceOriginalToNew(gutils, orig, repl)
+        API.EnzymeGradientUtilsErase(gutils, ni)
+    end
+    return nothing
+end
+
 @register_fwd function threadsfor_fwd(B, orig, gutils, normalR, shadowR)
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
 
     normal =
         (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
     shadow =
         (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) : nothing
 
-    _, sname, dfuncT, vals, thunkTy, _, _ =
-        threadsfor_common(orig, gutils, B, API.DEM_ForwardMode, enzyme_context())
+    common = threadsfor_common(orig, gutils, B, API.DEM_ForwardMode, enzyme_ctx)
+    if common === nothing
+        width = get_width(gutils)
+        cal = threadsfor_dynamic_setup(
+            orig,
+            runtime_generic_fwd,
+            AnyArray(1 + Int(width)),
+            gutils,
+            B,
+            false,
+            enzyme_ctx,
+        )
+        erase_threadsfor_primal!(gutils, orig, normal, normalR, cal)
+        return false
+    end
+
+    _, sname, dfuncT, vals, thunkTy, _, _ = common
 
     tt = Tuple{thunkTy, dfuncT, Bool}
     mode = get_mode(gutils)
@@ -754,18 +921,13 @@ end
     debug_from_orig!(gutils, cal, orig)
 
     # Delete the primal code
-    if normal !== nothing
-        unsafe_store!(normalR, C_NULL)
-    else
-        ni = new_from_original(gutils, orig)
-        API.EnzymeReplaceOriginalToNew(gutils, orig, cal)
-        API.EnzymeGradientUtilsErase(gutils, ni)
-    end
+    erase_threadsfor_primal!(gutils, orig, normal, normalR, cal)
     return false
 end
 
 @register_aug function threadsfor_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
 
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
@@ -776,8 +938,32 @@ end
     shadow =
         (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) : nothing
 
-    byRef, sname, dfuncT, vals, thunkTy, _, copies =
-        threadsfor_common(orig, gutils, B, API.DEM_ReverseModePrimal, enzyme_context())
+    common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModePrimal, enzyme_ctx)
+    if common === nothing
+        width = get_width(gutils)
+        T_jlvalue = LLVM.StructType(LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+        sret = threadsfor_dynamic_setup(
+            orig,
+            runtime_generic_augfwd,
+            AnyArray(2 + Int(width)),
+            gutils,
+            B,
+            false,
+            enzyme_ctx,
+        )
+        AT = LLVM.ArrayType(T_prjlvalue, 2 + Int(width))
+        tape = LLVM.load!(
+            B,
+            T_prjlvalue,
+            LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(1 + width)]),
+        )
+        erase_threadsfor_primal!(gutils, orig, normal, normalR, tape)
+        unsafe_store!(tapeR, tape.ref)
+        return false
+    end
+
+    byRef, sname, dfuncT, vals, thunkTy, _, copies = common
 
     tt = Tuple{
         thunkTy,
@@ -808,13 +994,7 @@ end
     end
 
     # Delete the primal code
-    if normal !== nothing
-        unsafe_store!(normalR, C_NULL)
-    else
-        ni = new_from_original(gutils, orig)
-        API.EnzymeReplaceOriginalToNew(gutils, orig, tape)
-        API.EnzymeGradientUtilsErase(gutils, ni)
-    end
+    erase_threadsfor_primal!(gutils, orig, normal, normalR, tape)
 
     unsafe_store!(tapeR, tape.ref)
 
@@ -823,12 +1003,28 @@ end
 
 @register_rev function threadsfor_rev(B, orig, gutils, tape)
     mod = orig.parent.parent.parent
+    enzyme_ctx = enzyme_context()
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return
     end
 
-    byRef, sname, dfuncT, vals, thunkTy, TapeType, copies =
-        threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_context(), tape)
+    common = threadsfor_common(orig, gutils, B, API.DEM_ReverseModeGradient, enzyme_ctx, tape)
+    if common === nothing
+        @assert tape !== C_NULL
+        threadsfor_dynamic_setup(
+            orig,
+            runtime_generic_rev,
+            Nothing,
+            gutils,
+            B,
+            true,
+            enzyme_ctx;
+            tape,
+        )
+        return nothing
+    end
+
+    byRef, sname, dfuncT, vals, thunkTy, TapeType, copies = common
 
     STT = if !any_jltypes(TapeType)
         Ptr{TapeType}
