@@ -175,8 +175,11 @@ function iddict_scalar_sum(x::Float64, y::Float64)
     return (get(cache, :a, 0.0)::Float64) + (get(cache, :b, 0.0)::Float64) + (get(cache, :missing, 0.0)::Float64)
 end
 
+# The default is `nothing`: a freshly allocated array would be constant memory that is
+# returned to a differentiable variable, which is an error on Julia 1.10 and 1.11.
 function iddict_existing_lookup(d::IdDict{Any, Any}, k::Symbol)
-    return sum(get(d, k, zeros(2))::Vector{Float64})
+    v = get(d, k, nothing)
+    return v === nothing ? 0.0 : sum(v::Vector{Float64})
 end
 
 @testset "Forward-mode jl_eqtable_get and jl_eqtable_put (IdDict)" begin
