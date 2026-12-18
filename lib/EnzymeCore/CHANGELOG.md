@@ -5,11 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For releases up to and including v0.8.28, see the [GitHub releases](https://github.com/EnzymeAD/Enzyme.jl/releases).
 
-## Unreleased
+## v0.8.30 - 2026-12-18
+
+### Changed
+
+- `EnzymeCore.TypeEgal` is declared `public` on Julia 1.11 and later. It is still not exported [#4316].
 
 ### Fixed
 
-- Julia 1.14.0-beta2: rules made with `@easy_rule` failed with `MethodError: no method matching iterate(::Nothing)`. The generated functions referred to their arguments `config` and `RTA` without `esc`.
+- Julia 1.14.0-beta2: rules made with `@easy_rule` failed with `MethodError: no method matching iterate(::Nothing)`. The generated functions referred to their arguments `config` and `RTA` without `esc` [#4176].
 
 
 ## v0.8.29 - 2026-12-07
@@ -30,3 +34,5 @@ For releases up to and including v0.8.28, see the [GitHub releases](https://gith
 [#4124]: https://github.com/EnzymeAD/Enzyme.jl/issues/4124
 [#4134]: https://github.com/EnzymeAD/Enzyme.jl/issues/4134
 [#4126]: https://github.com/EnzymeAD/Enzyme.jl/issues/4126
+[#4176]: https://github.com/EnzymeAD/Enzyme.jl/issues/4176
+[#4316]: https://github.com/EnzymeAD/Enzyme.jl/issues/4316
