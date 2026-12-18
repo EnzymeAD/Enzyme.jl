@@ -747,6 +747,8 @@ end
 
 @inline remove_innerty(::Type{<:Const}) = Const
 @inline remove_innerty(::Type{<:Active}) = Active
+@inline remove_innerty(::Type{<:BatchActiveFunc{<:Any, N, Func}}) where {N, Func} =
+    BatchActiveFunc{T, N, Func} where {T}
 @inline remove_innerty(::Type{<:Duplicated}) = Duplicated
 @inline remove_innerty(::Type{<:DuplicatedNoNeed}) = DuplicatedNoNeed
 @inline remove_innerty(::Type{<:BatchDuplicated}) = Duplicated
