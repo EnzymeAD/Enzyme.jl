@@ -30,6 +30,11 @@ struct BatchWidthCallable
     v::Vector{Float64}
 end
 (c::BatchWidthCallable)(out, x) = (out[1] = sum(c.v) * sum(x); nothing)
+mutable struct BatchWidthClosure
+    a::Float64
+end
+(c::BatchWidthClosure)(x) = c.a * x * x
+batch_width_h(x) = [x[1] * x[2]]
 
 # An annotation with a different batch width than the thunk gave wrong derivatives or a crash.
 @testset "Batch width mismatch of annotations" begin
@@ -84,4 +89,65 @@ end
     # Const and Active are valid at all widths
     fwd, rev = autodiff_thunk(mode, Const{typeof(batch_width_g)}, Active, Const{VF}, Const{VF})
     @test fwd isa Enzyme.Compiler.AugmentedForwardThunk
+
+    # The function annotation gives the width if no argument has a batch annotation
+    c = BatchWidthClosure(3.0)
+    d1 = BatchWidthClosure(0.0)
+    d2 = BatchWidthClosure(0.0)
+    res = autodiff(Reverse, BatchDuplicated(c, (d1, d2)), Active, Active(2.0))
+    @test res[1][1] == (12.0, 12.0)
+    @test (d1.a, d2.a) == (4.0, 4.0)
+    res = autodiff(Forward, BatchDuplicated(c, (BatchWidthClosure(1.0), BatchWidthClosure(10.0))), Const(2.0))
+    @test values(res[1]) == (4.0, 40.0)
+    d1 = BatchWidthClosure(0.0)
+    d2 = BatchWidthClosure(0.0)
+    res = autodiff_deferred(Reverse, BatchDuplicated(c, (d1, d2)), Active, Active(2.0))
+    @test res[1][1] == (12.0, 12.0)
+    @test (d1.a, d2.a) == (4.0, 4.0)
+    d1 = BatchWidthClosure(0.0)
+    d2 = BatchWidthClosure(0.0)
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, BatchDuplicated{BatchWidthClosure, 2}, Active, Active{Float64})
+    fa = BatchDuplicated(c, (d1, d2))
+    tape = fwd(fa, Active(2.0))[1]
+    @test rev(fa, Active(2.0), (1.0, 10.0), tape)[1][1] == (12.0, 120.0)
+    @test (d1.a, d2.a) == (4.0, 40.0)
+    res = autodiff_deferred(Forward, BatchDuplicated(c, (BatchWidthClosure(1.0), BatchWidthClosure(10.0))), Duplicated, Const(2.0))
+    @test values(res[1]) == (4.0, 40.0)
+    d1 = BatchWidthClosure(0.0)
+    d2 = BatchWidthClosure(0.0)
+    FA = BatchDuplicated{BatchWidthClosure, 2}
+    TapeType = tape_type(ReverseSplitWithPrimal, FA, Active{Float64}, Active{Float64})
+    fwd, rev = autodiff_deferred_thunk(ReverseSplitWithPrimal, TapeType, FA, Active{Float64}, Active{Float64})
+    fa = BatchDuplicated(c, (d1, d2))
+    tape = fwd(fa, Active(2.0))[1]
+    @test rev(fa, Active(2.0), (1.0, 10.0), tape)[1][1] == (12.0, 120.0)
+    @test (d1.a, d2.a) == (4.0, 40.0)
+    @test_throws "Multiple distinct batch sizes" autodiff(Forward, BatchDuplicated(c, (d1, d2, d1)), BatchDuplicated(2.0, (1.0, 1.0)))
+
+    # A `Duplicated` return annotation is not valid in a thunk of width 2
+    @test_throws mismatch tape_type(ReverseSplitWithPrimal, Const{typeof(batch_width_h)}, Duplicated, BD2)
+    @test_throws mismatch tape_type(ReverseSplitWithPrimal, Const{typeof(batch_width_h)}, Duplicated{VF}, BD2)
+    TapeType = tape_type(ReverseSplitWithPrimal, Const{typeof(batch_width_h)}, BD2, BD2)
+    @test_throws mismatch autodiff_deferred_thunk(ReverseSplitWithPrimal, TapeType, Const{typeof(batch_width_h)}, Duplicated, BD2)
+    @test_throws mismatch autodiff_deferred_thunk(ReverseSplitWithPrimal, TapeType, Const{typeof(batch_width_h)}, Duplicated{VF}, BD2)
+
+    # A `BatchDuplicated` return annotation without parameters gets the return type and the width
+    @testset "deferred thunk with return annotation $A" for A in (BatchDuplicated, BD2)
+        TapeType = tape_type(ReverseSplitWithPrimal, Const{typeof(batch_width_h)}, A, BD2)
+        fwd, rev = autodiff_deferred_thunk(ReverseSplitWithPrimal, TapeType, Const{typeof(batch_width_h)}, A, BD2)
+        @test fwd isa Enzyme.Compiler.AugmentedForwardThunk{Ptr{Cvoid}, Const{typeof(batch_width_h)}, BD2}
+        x = BatchDuplicated([2.0, 5.0], (zeros(2), zeros(2)))
+        tape, prim, shadows = fwd(Const(batch_width_h), x)
+        @test prim == [10.0]
+        shadows[1][1] = 1.0
+        shadows[2][1] = 10.0
+        rev(Const(batch_width_h), x, tape)
+        @test x.dval == ([5.0, 2.0], [50.0, 20.0])
+    end
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(batch_width_h)}, BatchDuplicated, BD2)
+    @test fwd isa Enzyme.Compiler.AugmentedForwardThunk{Ptr{Cvoid}, Const{typeof(batch_width_h)}, BD2}
+    res = autodiff_deferred(Forward, Const(batch_width_g), BatchDuplicated, bx(), Const([1.0]))
+    @test values(res[1]) == (0.0, 0.0)
+    res = autodiff_deferred(Forward, BatchDuplicated(c, (BatchWidthClosure(1.0), BatchWidthClosure(10.0))), BatchDuplicated, Const(2.0))
+    @test values(res[1]) == (4.0, 40.0)
 end
