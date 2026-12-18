@@ -198,6 +198,8 @@ end
 function activity_instances(T::Type)
     C = Enzyme.Compiler
     for mi in Base.specializations(only(methods(C.active_reg_nothrow)))
+        # A test that ran earlier on the same worker may leave a non-concrete instance.
+        mi.specTypes isa DataType || continue
         is_type_arg(mi.specTypes.parameters[2], T) && return code_instances(mi)
     end
     return Core.CodeInstance[]
