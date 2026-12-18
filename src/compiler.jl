@@ -789,7 +789,10 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
             end
         end
 
-        if returnRoots
+        # Only a fresh function still has the roots argument at position 2. Under nested AD
+        # this may be the copy rewritten by the inner compile, whose sret and roots arguments
+        # were already removed, so position 2 is some other argument.
+        if returnRoots && fresh
             attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
             push!(llvmfn.parameter_attributes[2], attr)
             for u in llvmfn.users
