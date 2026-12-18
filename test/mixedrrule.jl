@@ -108,4 +108,61 @@ end
     @test x[1] ≈ 0.0
 end
 
+struct BatchMixedRuleArg
+    v::Vector{Float64}
+    s::Float64
+end
+batchmixed_dot(p::BatchMixedRuleArg, x) = p.s * sum(p.v) * x
+batchmixed_outer(p, x) = batchmixed_dot(p, x) + 0.0
+
+function augmented_primal(
+        config, ::Const{typeof(batchmixed_dot)}, ::Type{<:Active},
+        p::Union{MixedDuplicated, BatchMixedDuplicated}, x::Active
+    )
+    primal = EnzymeRules.needs_primal(config) ? batchmixed_dot(p.val, x.val) : nothing
+    return AugmentedReturn(primal, nothing, nothing)
+end
+
+function reverse(
+        config, ::Const{typeof(batchmixed_dot)}, dret, tape,
+        p::Union{MixedDuplicated, BatchMixedDuplicated}, x::Active
+    )
+    W = EnzymeRules.width(config)
+    dr = W == 1 ? (dret.val,) : ntuple(i -> dret[i].val, Val(W))
+    shadows = W == 1 ? (p.dval,) : p.dval
+    for i in 1:W
+        old = shadows[i][]
+        shadows[i][] = BatchMixedRuleArg(old.v, old.s + dr[i] * sum(p.val.v) * x.val)
+        old.v .+= dr[i] * p.val.s * x.val
+    end
+    dx = ntuple(i -> dr[i] * p.val.s * sum(p.val.v), Val(W))
+    return (nothing, W == 1 ? dx[1] : dx)
+end
+
+# Issue #3559: each lane of a BatchMixedDuplicated argument to a rule has a different box.
+@testset "BatchMixedDuplicated argument to a rule" begin
+    p = BatchMixedRuleArg([1.0, 2.0], 3.0)
+    d1 = Ref(BatchMixedRuleArg([0.0, 0.0], 0.0))
+    d2 = Ref(BatchMixedRuleArg([0.0, 0.0], 0.0))
+    fwd, rev = autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(batchmixed_outer)}, Active,
+        BatchMixedDuplicated{BatchMixedRuleArg, 2}, Active{Float64}
+    )
+    bm = BatchMixedDuplicated(p, (d1, d2))
+    tape, prim, _ = fwd(Const(batchmixed_outer), bm, Active(2.0))
+    @test prim ≈ 18.0
+    res = rev(Const(batchmixed_outer), bm, Active(2.0), (1.0, 10.0), tape)
+    @test res[1][2][1] ≈ 9.0
+    @test res[1][2][2] ≈ 90.0
+    @test d1[].s ≈ 6.0
+    @test d2[].s ≈ 60.0
+    @test d1[].v ≈ [6.0, 6.0]
+    @test d2[].v ≈ [60.0, 60.0]
+
+    dm = Ref(BatchMixedRuleArg([0.0, 0.0], 0.0))
+    autodiff(Reverse, batchmixed_outer, Active, MixedDuplicated(p, dm), Active(2.0))
+    @test dm[].s ≈ 6.0
+    @test dm[].v ≈ [6.0, 6.0]
+end
+
 end # ReverseMixedRules
