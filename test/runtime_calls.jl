@@ -158,3 +158,56 @@ end
     @test du0 ≈ [4.5, 9.0]
     @test dp[].a ≈ 15.0
 end
+
+function iddict_vec_sum(x::Vector{Float64})
+    cache = IdDict{Any, Any}()
+    k = :val
+    v = get!(cache, k) do
+        x .^ 2
+    end
+    return sum(cache[k]::Vector{Float64}) + sum(v::Vector{Float64})
+end
+
+function iddict_scalar_sum(x::Float64, y::Float64)
+    cache = IdDict{Any, Any}()
+    cache[:a] = x^2
+    cache[:b] = y^3
+    return (get(cache, :a, 0.0)::Float64) + (get(cache, :b, 0.0)::Float64) + (get(cache, :missing, 0.0)::Float64)
+end
+
+function iddict_existing_lookup(d::IdDict{Any, Any}, k::Symbol)
+    return sum(get(d, k, zeros(2))::Vector{Float64})
+end
+
+@testset "Forward-mode jl_eqtable_get and jl_eqtable_put (IdDict)" begin
+    x = [1.0, 2.0, 3.0]
+    dx = [1.0, 0.5, -1.0]
+    for rta in (false, true)
+        @test autodiff(set_runtime_activity(Forward, rta), iddict_vec_sum, Duplicated, Duplicated(x, dx))[1] ≈ sum(4 .* x .* dx)
+
+        d1 = [1.0, 0.0, 0.0]
+        d2 = [0.0, 1.0, 2.0]
+        bres = autodiff(set_runtime_activity(Forward, rta), iddict_vec_sum, BatchDuplicated, BatchDuplicated(x, (d1, d2)))[1]
+        @test bres[1] ≈ 4 * x[1]
+        @test bres[2] ≈ sum(4 .* x .* d2)
+
+        @test autodiff(set_runtime_activity(Forward, rta), iddict_scalar_sum, Duplicated, Duplicated(3.0, 1.0), Duplicated(2.0, 0.5))[1] ≈ 6.0 + 12.0 * 0.5
+        sres = autodiff(set_runtime_activity(Forward, rta), iddict_scalar_sum, BatchDuplicated, BatchDuplicated(3.0, (1.0, 0.0)), BatchDuplicated(2.0, (0.0, 1.0)))[1]
+        @test sres[1] ≈ 6.0
+        @test sres[2] ≈ 12.0
+    end
+
+    # Existing IdDict passed in: active and runtime-inactive
+    v = [2.0, 5.0]
+    dv = [1.0, 3.0]
+    d = IdDict{Any, Any}(:k => v)
+    dd = IdDict{Any, Any}(:k => dv)
+    @test autodiff(set_runtime_activity(Forward, true), iddict_existing_lookup, Duplicated, Duplicated(d, dd), Const(:k))[1] ≈ 4.0
+    @test autodiff(set_runtime_activity(Forward, true), iddict_existing_lookup, Duplicated, Duplicated(d, d), Const(:k))[1] == 0.0
+    @test autodiff(set_runtime_activity(Forward, true), iddict_existing_lookup, Duplicated, Duplicated(d, dd), Const(:other))[1] == 0.0
+
+    # Reverse mode still works for mutable values in IdDict
+    dxr = zero(x)
+    autodiff(Reverse, iddict_vec_sum, Active, Duplicated(x, dxr))
+    @test dxr ≈ 4 .* x
+end
