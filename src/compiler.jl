@@ -8579,28 +8579,49 @@ end
     batched_annotation_name(A, width)
 
 Return the name of the annotation to use in place of `A` in a thunk of width `width`.
+A thunk of width 1 uses the annotations that are not batch annotations.
 """
 function batched_annotation_name(@nospecialize(A::Type), width::Int)
     T = A isa DataType ? string(eltype(A)) : "T"
     name = if A <: Duplicated || A <: BatchDuplicated
-        "BatchDuplicated"
+        "Duplicated"
     elseif A <: DuplicatedNoNeed || A <: BatchDuplicatedNoNeed
-        "BatchDuplicatedNoNeed"
+        "DuplicatedNoNeed"
     elseif A <: MixedDuplicated || A <: BatchMixedDuplicated
-        "BatchMixedDuplicated"
+        "MixedDuplicated"
     else
         return string(nameof(Base.unwrap_unionall(A)), "{", T, ", ", width, ", ...}")
     end
-    return string(name, "{", T, ", ", width, "}")
+    width == 1 && return string(name, "{", T, "}")
+    return string("Batch", name, "{", T, ", ", width, "}")
 end
 
-function check_annotation_width(@nospecialize(A::Type), position::String, width::Int)
+function annotation_width_mismatch(@nospecialize(A::Type), position::String, width::Int)
     w = annotation_width(A)
     if w !== nothing && w != width
-        error(
-            "Batch width mismatch: the thunk has width $width, but $position has annotation $A of width $w. " *
-                "Use $(batched_annotation_name(A, width))."
-        )
+        return "Batch width mismatch: the thunk has width $width, but $position has annotation $A of width $w. " *
+            "Use $(batched_annotation_name(A, width))."
+    end
+    return nothing
+end
+
+"""
+    annotation_widths_mismatch(FA, A, TT, width)
+
+Return an error message if the function annotation `FA`, the return annotation `A`,
+or an argument annotation in `TT` has a batch width that is not `width`.
+Return `nothing` if all widths are correct.
+"""
+function annotation_widths_mismatch(
+        @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), width::Int
+    )
+    msg = annotation_width_mismatch(FA, "the function", width)
+    msg === nothing || return msg
+    msg = annotation_width_mismatch(A, "the return value", width)
+    msg === nothing || return msg
+    for (i, T) in enumerate(TT.parameters)
+        msg = annotation_width_mismatch(T, "argument $i", width)
+        msg === nothing || return msg
     end
     return nothing
 end
@@ -8618,11 +8639,8 @@ memory that is not a shadow. This gives incorrect derivatives or a crash.
 function check_annotation_widths(
         @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), width::Int
     )
-    check_annotation_width(FA, "the function", width)
-    check_annotation_width(A, "the return value", width)
-    for (i, T) in enumerate(TT.parameters)
-        check_annotation_width(T, "argument $i", width)
-    end
+    msg = annotation_widths_mismatch(FA, A, TT, width)
+    msg === nothing || error(msg)
     return nothing
 end
 
@@ -9072,7 +9090,9 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         @assert A isa DataType
         A
     end
-    check_annotation_widths(FA, rt2, TT, Width)
+    # Return the error as the body of the function, as for the other errors of this generator.
+    width_msg = annotation_widths_mismatch(FA, rt2, TT, Width)
+    width_msg === nothing || return stub(world, source, :(error($width_msg)))
 
     params = EnzymeCompilerParams(
         PrimalCompilerParams(Mode),

@@ -78,6 +78,9 @@ end
     @test r2[] == BatchWidthParams(30.0, 0.0)
     @test x.dval == ([2.0, 2.0], [20.0, 20.0])
 
+    # A batch annotation in a thunk of width 1
+    @test_throws r"Use Duplicated\{Vector\{Float64\}\}" autodiff_thunk(ReverseSplitWidth(ReverseSplitWithPrimal, Val(1)), Const{typeof(batch_width_f!)}, Const{Nothing}, BD2, BD2, BD2)
+
     # Const and Active are valid at all widths
     fwd, rev = autodiff_thunk(mode, Const{typeof(batch_width_g)}, Active, Const{VF}, Const{VF})
     @test fwd isa Enzyme.Compiler.AugmentedForwardThunk
