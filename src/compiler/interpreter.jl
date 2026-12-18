@@ -303,11 +303,12 @@ Core.Compiler.unlock_mi_inference(@nospecialize(::EnzymeInterpreter), ::MethodIn
 
 Core.Compiler.may_optimize(@nospecialize(::EnzymeInterpreter)) = true
 Core.Compiler.may_compress(@nospecialize(::EnzymeInterpreter)) = true
-# From @aviatesk:
-#     `may_discard_trees = true`` means a complicated (in terms of inlineability) source will be discarded,
-#      but as far as I understand Enzyme wants "always inlining, except special cased functions",
-#      so I guess we really don't want to discard sources?
-Core.Compiler.may_discard_trees(@nospecialize(::EnzymeInterpreter)) = false
+# Before Julia 1.12.0-DEV.1823, codegen looks up callees in our cache itself and
+# re-infers discarded ones with NativeInterpreter (bypassing our interpreter).
+# From 1.12.0-DEV.1823 onward, GPUCompiler/CompilerCaching recovers discarded
+# non-inlineable sources by re-inferring them at top level with our interpreter,
+# which avoids retaining cycle-limited inference trees (e.g. nested `_foldl_impl`).
+Core.Compiler.may_discard_trees(@nospecialize(::EnzymeInterpreter)) = VERSION >= v"1.12.0-DEV.1823"
 if isdefined(Core.Compiler, :verbose_stmt_inf)
     Core.Compiler.verbose_stmt_info(@nospecialize(::EnzymeInterpreter)) = false
 end
