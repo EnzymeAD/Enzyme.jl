@@ -560,7 +560,7 @@ end
     enzyme_ctx = enzyme_context()
     ctx = orig.context
 
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
 
@@ -881,7 +881,7 @@ end
     enzyme_ctx = enzyme_context()
     ctx = orig.context
 
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
 
@@ -949,7 +949,7 @@ end
 @register_fwd function genericmemory_slice_fwd(B, orig, gutils, normalR, shadowR)
     ctx = orig.context
 
-    if is_constant_value(gutils, orig) || unsafe_load(shadowR) == C_NULL
+    if !needs_shadow_return(gutils, orig, shadowR)
         return true
     end
 
@@ -1031,7 +1031,7 @@ end
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
-    if unsafe_load(shadowR) != C_NULL
+    if needs_shadow_return(gutils, orig, shadowR)
         origops = orig.operands
         if is_constant_value(gutils, origops[2])
             emit_error(B, orig, "Enzyme: reshape array has active return, but inactive input")
@@ -1851,7 +1851,7 @@ end
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
-    if unsafe_load(shadowR) != C_NULL
+    if needs_shadow_return(gutils, orig, shadowR)
         width = get_width(gutils)
         shadowin = if is_constant_value(gutils, orig.operands[2])
             new_from_original(gutils, orig.operands[2])
