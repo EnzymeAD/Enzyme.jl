@@ -561,3 +561,35 @@ end
         @test res[1][2] ≈ 320.0
     end
 end
+
+mutable struct ActiveIterClosure
+    a::Float64
+end
+(c::ActiveIterClosure)(x, y) = c.a * x * y
+function active_iter_closure!(out, c, x)
+    t = Any[x[1], x[2]]
+    out[1] = c(t...)
+    return nothing
+end
+
+# The runtime iterate path gave only one shadow of the function to `BatchDuplicated`.
+@testset "Batched active closure within apply iterate" begin
+    c = ActiveIterClosure(3.0)
+    x = [2.0, 5.0]
+
+    dc1 = ActiveIterClosure(0.0)
+    dc2 = ActiveIterClosure(0.0)
+    dx = (zeros(2), zeros(2))
+    out = BatchDuplicated([0.0], ([1.0], [10.0]))
+    autodiff(Reverse, active_iter_closure!, Const, out, BatchDuplicated(c, (dc1, dc2)), BatchDuplicated(x, dx))
+    @test dc1.a ≈ 10.0
+    @test dc2.a ≈ 100.0
+    @test dx[1] ≈ [15.0, 6.0]
+    @test dx[2] ≈ [150.0, 60.0]
+
+    out = BatchDuplicated([0.0], ([0.0], [0.0]))
+    dc = (ActiveIterClosure(1.0), ActiveIterClosure(0.0))
+    autodiff(Forward, active_iter_closure!, Const, out, BatchDuplicated(c, dc), BatchDuplicated(x, ([1.0, 0.0], [0.0, 1.0])))
+    @test out.dval[1] ≈ [25.0]
+    @test out.dval[2] ≈ [6.0]
+end
