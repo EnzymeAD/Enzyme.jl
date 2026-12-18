@@ -180,13 +180,11 @@ end
 mixed_width_f!(out, p) = (out[1] = p.α * 2 + p.β * 3; nothing)
 
 @testset "MixedDuplicated in a batched thunk is rejected" begin
-    fwd, rev = autodiff_thunk(
+    @test_throws r"Use BatchMixedDuplicated\{.*MixedWidthParams, 2\}" autodiff_thunk(
         ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
         BatchDuplicated{Vector{Float64}, 2}, MixedDuplicated{MixedWidthParams},
     )
     bd = BatchDuplicated(zeros(1), ([1.0], [10.0]))
-    md = MixedDuplicated(MixedWidthParams(1.0, 1.0), Ref(MixedWidthParams(0.0, 0.0)))
-    @test_throws ErrorException fwd(Const(mixed_width_f!), bd, md)
 
     # The batched annotation works
     r1 = Ref(MixedWidthParams(0.0, 0.0))
@@ -245,6 +243,16 @@ end
     @test_throws ArgumentError autodiff(
         Reverse, identity, BatchMixedDuplicatedPtr{MixedWidthParams, 2, Ptr{MixedWidthParams}},
         Active(1.0),
+    )
+
+    # The width of the annotation must be the width of the thunk
+    @test_throws r"Use BatchMixedDuplicatedPtr\{.*MixedWidthParams, 2\}" autodiff_thunk(
+        ReverseSplitWithPrimal, Const{typeof(mixed_width_f!)}, Const{Nothing},
+        BatchDuplicated{Vector{Float64}, 2}, MixedDuplicatedPtr{MixedWidthParams, Ptr{MixedWidthParams}},
+    )
+    @test_throws r"Use MixedDuplicatedPtr\{.*MixedWidthParams\}" autodiff_thunk(
+        ReverseSplitWidth(ReverseSplitWithPrimal, Val(1)), Const{typeof(mixed_width_f!)}, Const{Nothing},
+        Duplicated{Vector{Float64}}, BatchMixedDuplicatedPtr{MixedWidthParams, 2, Ptr{MixedWidthParams}},
     )
 
     # The annotation must give the pointer type of the shadow

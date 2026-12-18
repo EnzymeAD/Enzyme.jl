@@ -7907,10 +7907,6 @@ const DumpLLVMCall = Ref(false)
         elseif !(FA <: Const)
             argexpr = :(fn.dval)
             F_ABI = F
-            if FA <: AnyMixedDuplicated && width != 1
-                # The wrapper reads `width` shadows, but a `MixedDuplicated` has only one.
-                error("MixedDuplicated function in a thunk of width $width; use BatchMixedDuplicated{T, $width}")
-            end
             if width == 1
                 if FA <: AnyMixedDuplicated
                     S = mixed_shadow_pointer(FA)
@@ -8018,10 +8014,6 @@ const DumpLLVMCall = Ref(false)
             end
             push!(ccexprs, argexpr)
         elseif T <: AnyMixedDuplicated
-            # The wrapper reads `width` shadows, but a `MixedDuplicated` has only one.
-            if width != 1
-                error("MixedDuplicated argument in a thunk of width $width; use BatchMixedDuplicated{T, $width}")
-            end
             if RawCall
                 argexpr = argexprs[i]
                 i += 1
@@ -8604,10 +8596,10 @@ Return `nothing` if `A` is valid at all widths (`Const`, `Active`) or if the
 width of `A` is not known.
 """
 function annotation_width(@nospecialize(A::Type))
-    if A <: Duplicated || A <: DuplicatedNoNeed || A <: MixedDuplicated
+    if A <: Duplicated || A <: DuplicatedNoNeed || A <: AnyMixedDuplicated
         return 1
     elseif A <: BatchDuplicated || A <: BatchDuplicatedNoNeed ||
-            A <: BatchDuplicatedFunc || A <: BatchMixedDuplicated
+            A <: BatchDuplicatedFunc || A <: AnyBatchMixedDuplicated
         A isa DataType || return nothing
         # All batch annotations have the width as the second type parameter.
         return A.parameters[2]
@@ -8629,6 +8621,8 @@ function batched_annotation_name(@nospecialize(A::Type), width::Int)
         "DuplicatedNoNeed"
     elseif A <: MixedDuplicated || A <: BatchMixedDuplicated
         "MixedDuplicated"
+    elseif A <: MixedDuplicatedPtr || A <: BatchMixedDuplicatedPtr
+        "MixedDuplicatedPtr"
     else
         return string(nameof(Base.unwrap_unionall(A)), "{", T, ", ", width, ", ...}")
     end
