@@ -1939,11 +1939,15 @@ function generic_setup(
         endcast = true,
         firstconst_after_tape = true,
         runtime_activity = true,
-        strong_zero = true
+        strong_zero = true,
+        # The value of a constant function to call, in place of an argument of `orig`.
+        callee = nothing,
+        # The index of the last argument of `orig` to pass.
+        stop = lastindex(orig.arguments),
     )
     width = get_width(gutils)
     mode = get_mode(gutils)
-    ops = @view orig.arguments[(start + firstconst):end]
+    ops = @view orig.arguments[(start + firstconst):stop]
     ops_count = length(ops)
 
     T_int8 = LLVM.Int8Type()
@@ -1966,6 +1970,14 @@ function generic_setup(
             val = lookup_value(gutils, val, B)
         end
         push!(vals, val)
+    end
+
+    if callee !== nothing
+        push!(ActivityList, unsafe_to_llvm(B, false))
+        push!(vals, callee)
+        for _ in 1:width
+            push!(vals, fill_val)
+        end
     end
 
     for (i, op) in enumerate(ops)
@@ -2019,7 +2031,7 @@ function generic_setup(
             push!(vals, ev)
         end
     end
-    @assert length(ActivityList) == ops_count
+    @assert length(ActivityList) == ops_count + (callee !== nothing)
 
     if tape !== nothing
         if tape isa Vector
@@ -2047,6 +2059,9 @@ function generic_setup(
         returnRoots = false
 
         ModifiedBetween = Bool[]
+        if callee !== nothing
+            push!(ModifiedBetween, false)
+        end
 
         for idx in 1:(ops_count + firstconst)
             push!(ModifiedBetween, uncacheable[(start - 1) + idx] != 0)

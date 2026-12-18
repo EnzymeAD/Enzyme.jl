@@ -3158,6 +3158,8 @@ end
 for (k, v) in (
         ("enz_runtime_newtask_fwd", Enzyme.Compiler.runtime_newtask_fwd),
         ("enz_runtime_newtask_augfwd", Enzyme.Compiler.runtime_newtask_augfwd),
+        ("enz_typed_threading_run", Enzyme.Compiler.typed_threading_run),
+        ("enz_typed_threading_run_static", Enzyme.Compiler.typed_threading_run_static),
         ("enz_runtime_generic_fwd", Enzyme.Compiler.runtime_generic_fwd),
         ("enz_runtime_generic_augfwd", Enzyme.Compiler.runtime_generic_augfwd),
         ("enz_runtime_generic_rev", Enzyme.Compiler.runtime_generic_rev),
