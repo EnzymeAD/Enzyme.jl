@@ -452,3 +452,45 @@ end
         @test Base.GC_Diff(Base.gc_num(), before).full_sweep == 0
     end
 end
+
+function nested_foldl_log(alpha, X)::Float64
+    return sum(col -> sum(p -> (p[1] - 1.0) * log(p[2]), zip(alpha, col)), eachcol(X))
+end
+
+@testset "Nested foldl does not retain cycle-limited inference tree" begin
+    alpha = fill(2.0, 5)
+    X = fill(0.2, 5, 10)
+    expected = (alpha .- 1.0) ./ X
+
+    dX = zero(X)
+    autodiff(set_runtime_activity(Reverse, true), Const(nested_foldl_log), Active, Const(alpha), Duplicated(X, dX))
+    @test dX ≈ expected
+
+    res = autodiff(set_runtime_activity(Forward, true), Const(nested_foldl_log), Duplicated, Const(alpha), Duplicated(X, ones(size(X))))[1]
+    @test res ≈ sum(expected)
+
+    @static if VERSION >= v"1.12.0-DEV.1823"
+        TT = Tuple{Const{Vector{Float64}}, Duplicated{Matrix{Float64}}}
+        for (mode, ret) in ((Enzyme.API.DEM_ForwardMode, Duplicated), (Enzyme.API.DEM_ReverseModeCombined, Active))
+            ir = sprint() do io
+                Enzyme.Compiler.enzyme_code_llvm(
+                    io, nested_foldl_log, ret, TT;
+                    mode, RuntimeActivity = true, dump_module = true,
+                )
+            end
+            in_foldl = false
+            found_foldl = false
+            has_runtime_generic = false
+            for line in split(ir, '\n')
+                if startswith(line, "define ")
+                    in_foldl = occursin("_foldl_impl", line)
+                    found_foldl |= in_foldl
+                elseif in_foldl && occursin("runtime_generic", line)
+                    has_runtime_generic = true
+                end
+            end
+            @test found_foldl
+            @test !has_runtime_generic
+        end
+    end
+end
