@@ -104,6 +104,8 @@ struct ModelParameters
 
 end
 
+#-
+
 function setup()
 
     blength = [5000.0e5; 1000.0e5; 5000.0e5]
@@ -114,18 +116,10 @@ function setup()
     bwidth = 4000.0 * 1.0e5  ## box width, centimeters
 
     ## box areas
-    barea = [
-        blength[1] * bwidth;
-        blength[2] * bwidth;
-        blength[3] * bwidth
-    ]
+    barea = blength .* bwidth
 
     ## box volumes
-    bvolume = [
-        barea[1] * bdepth[1];
-        barea[2] * bdepth[2];
-        barea[3] * bdepth[3]
-    ]
+    bvolume = barea .* bdepth
 
     ## parameters that are used to ensure units are in CGS (cent-gram-sec)
 
@@ -177,60 +171,83 @@ end
 
 # Here we define functions that will calculate quantities used in the forward steps.
 
-## function to compute transport
-##       Input: rho - the density vector
-##       Output: U - transport value
+"""
+Function to compute transport.
 
+### Arguments
+- `rho`: the density vector
+- `params`: the `ModelParameters` of the box model
+
+### Returns
+- `U`: transport value
+"""
 function compute_transport(rho, params)
-
-    U = params.u0 * (rho[2] - (params.delta * rho[1] + (1 - params.delta) * rho[3]))
+    (; delta, u0) = params
+    U = u0 * (rho[2] - (delta * rho[1] + (1 - delta) * rho[3]))
     return U
-
 end
 
-## function to compute density
-##       Input: state = [T1; T2; T3; S1; S2; S3]
-##       Output: rho
+#-
 
+"""
+Function to compute density.
+
+### Arguments
+- `state`: vector of `[T1; T2; T3; S1; S2; S3]`
+- `params`: the `ModelParameters` of the box model
+
+### Returns
+- `rho`
+"""
 function compute_density(state, params)
-
-    rho = -params.alpha * state[1:3] + params.beta * state[4:6]
+    (; alpha, beta) = params
+    rho = -alpha * state[1:3] + beta * state[4:6]
     return rho
-
 end
 
-## lastly, a function that takes one step forward
-##       Input: state_now = [T1(t), T2(t), ..., S3(t)]
-##              state_old = [T1(t-dt), ..., S3(t-dt)]
-##              u = transport(t)
-##              dt = time step
-##       Output: state_new = [T1(t+dt), ..., S3(t+dt)]
+#-
 
+# Lastly, we define a function that takes one step forward.
+
+"""
+Compute the state update.
+
+### Arguments
+- `state_now`: the current state `[T1(t), T2(t), ..., S3(t)]`
+- `state_old`: the previous state `[T1(t-dt), ..., S3(t-dt)]`
+- `u`: the transport at time `t`
+- `params`: the `ModelParameters` of the box model
+- `dt`: the time step
+
+### Returns
+- `state_new`: the next state `[T1(t+dt), ..., S3(t+dt)]`
+"""
 function compute_update(state_now, state_old, u, params, dt)
 
     dstate_now_dt = zeros(6)
     state_new = zeros(6)
+    (; boxvol, gamma, Tstar, FW) = params
 
     ## first computing the time derivatives of the various temperatures and salinities
     if u > 0
 
-        dstate_now_dt[1] = u * (state_now[3] - state_now[1]) / params.boxvol[1] + params.gamma * (params.Tstar[1] - state_now[1])
-        dstate_now_dt[2] = u * (state_now[1] - state_now[2]) / params.boxvol[2] + params.gamma * (params.Tstar[2] - state_now[2])
-        dstate_now_dt[3] = u * (state_now[2] - state_now[3]) / params.boxvol[3]
+        dstate_now_dt[1] = u * (state_now[3] - state_now[1]) / boxvol[1] + gamma * (Tstar[1] - state_now[1])
+        dstate_now_dt[2] = u * (state_now[1] - state_now[2]) / boxvol[2] + gamma * (Tstar[2] - state_now[2])
+        dstate_now_dt[3] = u * (state_now[2] - state_now[3]) / boxvol[3]
 
-        dstate_now_dt[4] = u * (state_now[6] - state_now[4]) / params.boxvol[1] + params.FW[1] / params.boxvol[1]
-        dstate_now_dt[5] = u * (state_now[4] - state_now[5]) / params.boxvol[2] + params.FW[2] / params.boxvol[2]
-        dstate_now_dt[6] = u * (state_now[5] - state_now[6]) / params.boxvol[3]
+        dstate_now_dt[4] = u * (state_now[6] - state_now[4]) / boxvol[1] + FW[1] / boxvol[1]
+        dstate_now_dt[5] = u * (state_now[4] - state_now[5]) / boxvol[2] + FW[2] / boxvol[2]
+        dstate_now_dt[6] = u * (state_now[5] - state_now[6]) / boxvol[3]
 
     elseif u <= 0
 
-        dstate_now_dt[1] = u * (state_now[2] - state_now[1]) / params.boxvol[1] + params.gamma * (params.Tstar[1] - state_now[1])
-        dstate_now_dt[2] = u * (state_now[3] - state_now[2]) / params.boxvol[2] + params.gamma * (params.Tstar[2] - state_now[2])
-        dstate_now_dt[3] = u * (state_now[1] - state_now[3]) / params.boxvol[3]
+        dstate_now_dt[1] = u * (state_now[2] - state_now[1]) / boxvol[1] + gamma * (Tstar[1] - state_now[1])
+        dstate_now_dt[2] = u * (state_now[3] - state_now[2]) / boxvol[2] + gamma * (Tstar[2] - state_now[2])
+        dstate_now_dt[3] = u * (state_now[1] - state_now[3]) / boxvol[3]
 
-        dstate_now_dt[4] = u * (state_now[5] - state_now[4]) / params.boxvol[1] + params.FW[1] / params.boxvol[1]
-        dstate_now_dt[5] = u * (state_now[6] - state_now[5]) / params.boxvol[2] + params.FW[2] / params.boxvol[2]
-        dstate_now_dt[6] = u * (state_now[4] - state_now[6]) / params.boxvol[3]
+        dstate_now_dt[4] = u * (state_now[5] - state_now[4]) / boxvol[1] + FW[1] / boxvol[1]
+        dstate_now_dt[5] = u * (state_now[6] - state_now[5]) / boxvol[2] + FW[2] / boxvol[2]
+        dstate_now_dt[6] = u * (state_now[4] - state_now[6]) / boxvol[3]
 
     end
 
@@ -322,7 +339,7 @@ states_after_smoother, states_before_smoother = integrate(
     parameters
 )
 
-## Run Enzyme one time on `one_step_forward``
+## Run Enzyme one time on `one_step_forward`
 dstate_now = zeros(6)
 dstate_old = zeros(6)
 out_now = zeros(6); dout_now = ones(6)
@@ -346,16 +363,20 @@ autodiff(
 
 # First we can look at what happened to the zero vectors `out_now` and `out_old`:
 
-@show out_now, out_old
+out_now
+#-
+out_old
 
 # Comparing to the results of forward func:
 
-@show states_before_smoother[2], states_after_smoother[2]
+states_before_smoother[2]
+#-
+states_after_smoother[2]
 
 # we see that Enzyme has computed and stored exactly the output of the
 # forward step. Next, let's look at `dstate_now`:
 
-@show dstate_now
+dstate_now
 
 # Just a few numbers, but this is what makes AD so nice: Enzyme has exactly computed
 # the derivative of all outputs with respect to the input `state_now`, evaluated at
@@ -386,12 +407,12 @@ autodiff(
 
 # Now checking `dstate_now` and `dstate_old` we see
 
-@show dstate_now_new
+dstate_now_new
 
 # What happened? Enzyme is actually taking the computed gradient and acting on what we
 # give as input to `dout_now` and `dout_old`. Checking this, we see
 
-@show 2 * dstate_now
+2 * dstate_now
 
 # and they match the new results. This exactly matches what we'd expect to happen since
 # we scaled `dout_now` by two.
@@ -488,7 +509,7 @@ dstate_now, dstate_old = compute_adjoint_values(
 # And we're done! We were interested in sensitivity to the initial salinity of box
 # two, which will live in what we've called `dstate_old`. Checking this value we see
 
-@show dstate_old[5]
+dstate_old[5]
 
 # As it stands this is just a number, but a good check that Enzyme has computed what we want
 # is to approximate the derivative with a Taylor series. Specifically,
@@ -518,11 +539,10 @@ for eps in step_sizes
 
     state_new_smoothed = zeros(6)
 
-    initial_temperature = [20.0; 1.0; 1.0]
-    perturbed_initial_salinity = [35.5; 34.5; 34.5] + [0.0; eps; 0.0]
+    perturbed_initial_salinity = Sbar + [0.0; eps; 0.0]
 
-    state_old = [initial_temperature; perturbed_initial_salinity]
-    state_now = [20.0; 1.0; 1.0; 35.5; 34.5; 34.5]
+    state_old = [Tbar; perturbed_initial_salinity]
+    state_now = [Tbar; Sbar]
 
     for t in 1:M
 
@@ -543,12 +563,12 @@ end
 
 # Then checking what we found the derivative to be analytically:
 
-@show diffs
+diffs
 
 # which comes very close to our calculated value. We can go further and check the
 # percent difference to see
 
-@show abs.(diffs .- dstate_old[5]) ./ dstate_old[5]
+abs.(diffs .- dstate_old[5]) ./ dstate_old[5]
 
-# and we get down to a percent difference on the order of ``1e^{-5}``, showing Enzyme calculated
+# and we get down to a percent difference on the order of ``{10}^{-5}``, showing Enzyme calculated
 # the correct derivative. Success!
