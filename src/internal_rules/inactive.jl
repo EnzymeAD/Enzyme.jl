@@ -155,6 +155,15 @@ end
 function EnzymeRules.inactive_noinl(::typeof(Base.methods), args...)
     return nothing
 end
+function EnzymeRules.inactive_noinl(::typeof(Base.hasmethod), args...)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.hasmethod), f, t, kwnames, args...)
+    return nothing
+end
+function EnzymeRules.inactive_noinl(::typeof(Core._hasmethod), args...)
+    return nothing
+end
 function EnzymeRules.inactive_noinl(::typeof(Base.fieldnames), args...)
     return nothing
 end
