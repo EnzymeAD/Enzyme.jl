@@ -6470,6 +6470,89 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
     return nothing
 end
 
+function is_concrete_truetype(@nospecialize(jTy::Type))
+    Base.isconcretetype(jTy) || return false
+    if jTy isa UnionAll ||
+            jTy isa Union ||
+            jTy == Union{} ||
+            jTy === Tuple ||
+            (is_concrete_tuple(jTy) && any(T2 isa Core.TypeofVararg for T2 in jTy.parameters))
+        return false
+    end
+    return !is_reference_typetree(jTy)
+end
+
+function value_layout_matches(dl::LLVM.DataLayout, @nospecialize(jTy::Type), size::Int)
+    jsize = Compiler.datatype_layoutsize(jTy)
+    size == jsize && return true
+    return inline_roots_type(jTy) != 0 &&
+        size == split_value_size(dl, convert(LLVMType, jTy))
+end
+
+function has_concrete_truetype_entry(entries::Vector{Tuple{API.CConcreteType, Int}})
+    for (ct, _) in entries
+        if ct != API.DT_Anything && ct != API.DT_Unknown
+            return true
+        end
+    end
+    return false
+end
+
+"""
+    value_truetype_entries(world, val, dl, size, enzyme_ctx)
+
+The `(type, offset)` entries for the by-value LLVM value `val` of byte size `size`,
+or `nothing` if `val` does not have a matching concrete Julia value type.
+"""
+function value_truetype_entries(world::UInt, @nospecialize(val::LLVM.Value), dl::LLVM.DataLayout, size::Int, enzyme_ctx::EnzymeContext)
+    size > 0 || return nothing
+    legal, jTy, byref = abs_typeof(val, enzyme_ctx)
+    (legal && byref == GPUCompiler.BITS_VALUE) || return nothing
+    is_concrete_truetype(jTy) || return nothing
+    value_layout_matches(dl, jTy, size) || return nothing
+    return fullmd_entries(world, jTy, 0, size)
+end
+
+"""
+    annotate_arg_truetype!(world, f, dl, enzyme_ctx)
+
+Attach function-level `!enzyme_arg_truetype` metadata to `f` along with
+`"enzyme_truetype_id"="<idx>"` parameter attributes on each by-value parameter
+that has concrete truetype entries, indexing into `!enzyme_arg_truetype`.
+"""
+function annotate_arg_truetype!(world::UInt, f::LLVM.Function, dl::LLVM.DataLayout, enzyme_ctx::EnzymeContext)
+    params = collect(f.parameters)
+    isempty(params) && return nothing
+    arg_mds = LLVM.Metadata[]
+    for (idx, p) in enumerate(params)
+        pty = LLVM.value_type(p)
+        entries = if pty isa LLVM.PointerType || pty isa LLVM.FloatingPointType || !LLVM.issized(pty)
+            nothing
+        else
+            size = Int(LLVM.storage_size(dl, pty))
+            value_truetype_entries(world, p, dl, size, enzyme_ctx)
+        end
+        if entries !== nothing && has_concrete_truetype_entry(entries)
+            md = fullmd_entries_to_md(entries)
+            existing = findfirst(==(md), arg_mds)
+            md_id = if existing !== nothing
+                existing - 1
+            else
+                push!(arg_mds, md)
+                length(arg_mds) - 1
+            end
+            push!(
+                f.parameter_attributes[idx],
+                LLVM.StringAttribute("enzyme_truetype_id", string(md_id)),
+            )
+        end
+    end
+    if !isempty(arg_mds)
+        f.metadata["enzyme_arg_truetype"] = LLVM.MDNode(arg_mds)
+    end
+    return nothing
+end
+
 """
     memtransfer_truetype(world, ptr, sz, enzyme_ctx)
 
@@ -6984,6 +7067,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     sretkind = :sret
 
     for f in mod.functions
+        if !isempty(f.blocks)
+            annotate_arg_truetype!(job.world, f, DL, enzyme_ctx)
+        end
+
         _, RT = enzyme_custom_extract_mi(f, false)
         valid_type = RT !== nothing && Base.isconcretetype(RT) && !(
             RT isa UnionAll ||
