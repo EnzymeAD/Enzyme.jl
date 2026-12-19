@@ -477,6 +477,49 @@ end
     @test autodiff(Reverse, c2, Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Const(c2), Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Duplicated(c2, RWClos2([2.7])), Active(3.0))[1][1] ≈ 1.0
+
+    # Reading an immutable struct out of a captured vector via llvm.memcpy is readonly
+    struct ROMemcpyInner
+        a::Float64
+        b::Float64
+    end
+    struct ROMemcpyItem
+        inner::ROMemcpyInner
+        tag::Symbol
+    end
+    items = [ROMemcpyItem(ROMemcpyInner(2.0, 3.0), :a), ROMemcpyItem(ROMemcpyInner(5.0, 7.0), :b)]
+    ro_memcpy = x -> begin
+        s = 0.0
+        for it in items
+            s += it.inner.a * x + it.inner.b
+        end
+        return s
+    end
+    @test autodiff(Reverse, ro_memcpy, Active, Active(2.0))[1][1] ≈ 7.0
+    @test autodiff(Forward, ro_memcpy, Duplicated, Duplicated(2.0, 1.0))[1] ≈ 7.0
+
+    # Storing a captured reference into a local stack slot (whose GC roots may be zero-initialized
+    # with llvm.memset) and passing it to a readonly helper does not mutate the closure
+    struct TwoRefs
+        a::Vector{Float64}
+        b::Symbol
+    end
+    @noinline ro_two_refs(r::TwoRefs, x::Float64) = r.a[1] * x
+    v_ro = [3.0]
+    ro_local_alloca = x -> ro_two_refs(TwoRefs(v_ro, :k), x)
+    @test autodiff(Reverse, ro_local_alloca, Active, Active(2.0))[1][1] ≈ 3.0
+    @test autodiff(Forward, ro_local_alloca, Duplicated, Duplicated(2.0, 1.0))[1] ≈ 3.0
+
+    # Writing into a captured array via memcpy (copyto!) still throws
+    dst = [1.0, 2.0, 3.0]
+    rw_copyto = x -> begin
+        src = [x, 2x, 3x]
+        copyto!(dst, src)
+        return sum(dst)
+    end
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, rw_copyto, Active, Active(2.0))
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Forward, rw_copyto, Duplicated, Duplicated(2.0, 1.0))
+    @test dst == [1.0, 2.0, 3.0]
 end
 
 
