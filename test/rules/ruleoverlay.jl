@@ -22,11 +22,12 @@ function probe_generator(world::UInt, source, self)
     generated[] += 1
     sig = C.rule_query_sig(EnzymeRules.inactive, Tuple{typeof(callee), Float64})
     answer = C.compute_rule_answer(sig, world, (rule_table,), nothing)
-    deps = C.RuleDeps()
+    # Only the edges of the answer, also where Enzyme takes those of every rule.
+    deps = C.RuleDeps(Base.IdSet{Any}(), false)
     push!(deps.answers, answer)
     min_world = Ref{UInt}(typemin(UInt))
     max_world = Ref{UInt}(typemax(UInt))
-    edges = C.add_rule_edges!(Any[], deps, world, min_world, max_world)
+    edges = C.add_rule_edges!(Any[], deps, Enzyme.API.DEM_ReverseModeCombined, world, min_world, max_world)
     stub = Core.GeneratedFunctionStub(identity, Core.svec(:self), Core.svec())
     ci = Enzyme.lower_generated_body(@__MODULE__, stub, world, source, :(return ($(generated[]), $(answer.value))))
     ci.edges = edges
