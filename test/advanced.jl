@@ -1627,6 +1627,27 @@ nested_const_hvp(Ws, x) = sum(Enzyme.hvp(nested_const_scalar_closure(Ws), x, one
     @test dWt[1][1] ≈ fd_hvp rtol = 1.0e-4
 end
 
+# EnzymeAD/Enzyme.jl#3651: `_replace_init` returns an sret with roots. The inner
+# reverse compile removes its unused roots argument, and the calling convention
+# fixup adds it back. The IR the outer forward pass imports must not still list
+# it as removed.
+@noinline nested_replace(s) = replace(s, "a" => "b")
+nested_replace_f(x, s) = x[1]^2 * length(nested_replace(s))
+function nested_replace_grad!(dx, x, s)
+    dx .= 0
+    autodiff(Reverse, nested_replace_f, Active, Duplicated(x, dx), Const(s))
+    return nothing
+end
+
+@testset "Nested AD: forward over reverse through an sret with roots" begin
+    x = [2.0]
+    dx = zeros(1)
+    ddx = zeros(1)
+    autodiff(Forward, nested_replace_grad!, Duplicated(dx, ddx), Duplicated(x, [1.0]), Const("abc"))
+    @test dx ≈ [12.0]
+    @test ddx ≈ [6.0]
+end
+
 catsin(x::Number) = hcat(sin.(x .* [1, 2]))
 
 function inner_reverse(x)
