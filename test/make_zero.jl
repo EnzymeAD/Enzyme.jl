@@ -866,6 +866,41 @@ svec_hasmethod_closure(x) = svec_hasmethod_pick(Base.inferencebarrier((i, y) -> 
     @test Enzyme.autodiff(set_runtime_activity(Reverse), svec_hasmethod_closure, Active, Active(3.0)) == ((1.0,),)
 end
 
+@testset "make_zero! and remake_zero! of Core.SimpleVector" begin
+    @test make_zero!(Core.svec()) === nothing
+    @test remake_zero!(Core.svec()) === nothing
+
+    a = [1.0, 2.0]
+    sv = Core.svec(a, a, Int)
+    @test make_zero!(sv) === nothing
+    @test a == [0.0, 0.0]
+
+    @test_throws ArgumentError make_zero!(Core.svec(1.0))
+    @test_throws ArgumentError make_zero!(Core.svec(1.0, [2.0]))
+    @test_throws ArgumentError make_zero!(Core.svec((1.0, [2.0])))
+    @test_throws ArgumentError make_zero!(MutableWrapper(Core.svec(1.0)))
+
+    b = [3.0, 4.0]
+    sv2 = Core.svec(0.0, b, Core.svec(0.0, b), Int)
+    @test remake_zero!(sv2) === nothing
+    @test b == [0.0, 0.0]
+
+    c = [5.0]
+    w = MutableWrapper(Core.svec(0.0, c))
+    @test remake_zero!(w) === nothing
+    @test c == [0.0]
+
+    d = [6.0]
+    t = (Core.svec(0.0, d),)
+    @test remake_zero!(t) === nothing
+    @test d == [0.0]
+
+    sv3 = make_zero(Core.svec(1.0, [2.0]))
+    sv3[2][1] = 7.0
+    @test remake_zero!(sv3) === nothing
+    @test sv3 == Core.svec(0.0, [0.0])
+end
+
 @testset "forward inactivity of make_zero shadow-init builtins" begin
     # both fields defined -> s = 2x, derivative 2
     @test Enzyme.autodiff(Forward, isdefined_field_walk, Duplicated(2.0, 1.0)) == (2.0,)

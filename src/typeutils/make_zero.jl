@@ -658,6 +658,43 @@ end
 @register_make_zero_inplace(Enzyme.make_zero!)
 @register_make_zero_inplace(Enzyme.remake_zero!)
 
+@inline function EnzymeCore.make_zero!(prev::Core.SimpleVector, seen::S)::Nothing where {S}
+    if prev in seen
+        return nothing
+    end
+    push!(seen, prev)
+    for i in eachindex(prev)
+        xi = prev[i]
+        SBT = Core.Typeof(xi)
+        activitystate = active_reg_nothrow(SBT)
+        if activitystate == AnyState  # guaranteed_const
+        elseif activitystate == DupState
+            EnzymeCore.make_zero!(xi, seen)
+        else
+            msg = "cannot set $xi to zero in-place, as it contains differentiable values in immutable positions\nIf the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
+            throw(ArgumentError(msg))
+        end
+    end
+    return nothing
+end
+
+@inline function EnzymeCore.remake_zero!(prev::Core.SimpleVector, seen::S)::Nothing where {S}
+    if prev in seen
+        return nothing
+    end
+    push!(seen, prev)
+    for i in eachindex(prev)
+        xi = prev[i]
+        SBT = Core.Typeof(xi)
+        activitystate = active_reg_nothrow(SBT)
+        if activitystate == AnyState  # guaranteed_const
+        elseif activitystate == DupState || activitystate == MixedState
+            EnzymeCore.remake_zero!(xi, seen)
+        end
+    end
+    return nothing
+end
+
 @inline function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
     if guaranteed_const(T)
         return nothing
@@ -726,9 +763,7 @@ end
                 else
                     setfield!(prev, i, yi)
                 end
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            elseif activitystate == MixedState
+            elseif activitystate == DupState || activitystate == MixedState
                 EnzymeCore.remake_zero!(xi, seen)
             end
         end
