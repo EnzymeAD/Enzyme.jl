@@ -1,5 +1,6 @@
 using Enzyme
 using EnzymeTestUtils
+using FiniteDifferences
 using LinearAlgebra
 using SparseArrays
 using Test
@@ -146,4 +147,89 @@ end
 
     @test dp_sparse ≈ [-0.94, 0.53]
     @test U_sparse_test.A1.nzval == [1.0]
+end
+
+@testset "Sparse mul! with overwritten inputs (#3725)" begin
+    K0 = sparse([1.0 2.0; 0.0 3.0])
+
+    # Overwritten dense input `x`
+    function f_overwritten_vec(v, K0)
+        K = SparseMatrixCSC(2, 2, K0.colptr, K0.rowval, v)
+        x = [1.0, 1.0]
+        y = zeros(eltype(v), 2)
+        mul!(y, K, x)
+        s = sum(y)
+        x .= 0
+        return s
+    end
+
+    # Overwritten sparse input `K.nzval`
+    function f_overwritten_sparse(x, K0)
+        K = copy(K0)
+        y = zeros(eltype(x), 2)
+        mul!(y, K, x)
+        s = sum(y)
+        K.nzval .= 0
+        return s
+    end
+
+    # Repeated mul! reusing buffers in a loop
+    K3 = sparse([0.8 0.2 0.0; 0.0 0.7 0.3; 0.1 0.0 0.9])
+    x3 = [0.5, 1.0, 1.5]
+    w3 = [1.0, -2.0, 0.5]
+    function f_overwritten_loop(v, x0, K3, w3)
+        K = SparseMatrixCSC(3, 3, K3.colptr, K3.rowval, v)
+        p = copy(x0)
+        q = similar(p)
+        acc = zero(eltype(v))
+        for _ in 1:10
+            mul!(q, K, p)
+            acc += dot(w3, q)
+            p .= q
+        end
+        return acc
+    end
+
+    v = [1.0, 2.0, 3.0]
+    x = [1.0, 2.0]
+    v3 = copy(nonzeros(K3))
+    fd_v3 = [
+        central_fdm(5, 1)(t -> f_overwritten_loop(v3 .+ t .* (eachindex(v3) .== i), x3, K3, w3), 0.0)
+            for i in eachindex(v3)
+    ]
+    fd_x3 = [
+        central_fdm(5, 1)(t -> f_overwritten_loop(v3, x3 .+ t .* (eachindex(x3) .== i), K3, w3), 0.0)
+            for i in eachindex(x3)
+    ]
+
+    for mode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+        @test Enzyme.gradient(mode, Const(f_overwritten_vec), v, Const(K0))[1] ≈ [1.0, 1.0, 1.0]
+        @test Enzyme.gradient(mode, Const(f_overwritten_sparse), x, Const(K0))[1] ≈ [1.0, 5.0]
+        gv, gx = Enzyme.gradient(mode, Const(f_overwritten_loop), v3, x3, Const(K3), Const(w3))[1:2]
+        @test gv ≈ fd_v3
+        @test gx ≈ fd_x3
+    end
+
+    # Batched reverse mode with overwritten inputs and batch width > length(A)
+    A1 = sparse(reshape([2.0, 3.0], 1, 2))
+    function f_batched_overwritten!(out, A, x)
+        mul!(out, A, x)
+        A.nzval .= 0
+        x .= 0
+        return nothing
+    end
+    out = zeros(1)
+    douts = ([1.0], [2.0], [3.0], [4.0])
+    dAs = ntuple(_ -> Enzyme.make_zero(A1), 4)
+    dxs = ntuple(_ -> zeros(2), 4)
+    Enzyme.autodiff(
+        Enzyme.Reverse, Const(f_batched_overwritten!), Const,
+        BatchDuplicated(out, douts),
+        BatchDuplicated(copy(A1), dAs),
+        BatchDuplicated([5.0, 7.0], dxs),
+    )
+    for b in 1:4
+        @test dAs[b].nzval ≈ b .* [5.0, 7.0]
+        @test dxs[b] ≈ b .* [2.0, 3.0]
+    end
 end
