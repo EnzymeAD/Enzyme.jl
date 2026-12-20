@@ -35,7 +35,7 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [extensions]
 EnzymeBFloat16sExt = "BFloat16s"
-EnzymeCUDAExt = "CUDA"
+EnzymeCUDAExt = ["CUDA", "GPUArraysCore"]
 EnzymeChainRulesCoreExt = "ChainRulesCore"
 EnzymeGPUArraysCoreExt = "GPUArraysCore"
 EnzymeGPUArraysExt = "GPUArrays"
