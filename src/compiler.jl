@@ -196,6 +196,10 @@ GPUCompiler.runtime_module(::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
 # through `drive_inference!`, which it only provides for its own interpreter. Enzyme supports
 # both majors; every version split below keys on this one probe.
 const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
+# Whether a job compiled on behalf of another one can have GPUCompiler resolve the deferred
+# requests in its module (JuliaGPU/GPUCompiler.jl#629).
+const GPUCOMPILER_RESOLVES_NESTED_DEFERRED =
+    any(m -> :resolve_nested_deferred in Base.kwarg_decl(m), methods(GPUCompiler.emit_llvm))
 
 @static if HAS_GPUCOMPILER_2
     # Short, deterministic names of the annotations, for `relocation_namespace`.
@@ -1417,8 +1421,10 @@ nothing is baked into the module before Enzyme is done with it. The relocation r
 what each slot holds; [`link_julia_values!`](@ref) resolves them once the module is linked.
 GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
 """
-function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
-    @static if HAS_GPUCOMPILER_2
+function emit_unresolved_llvm(@nospecialize(job::CompilerJob); resolve_nested_deferred::Bool = false)
+    @static if GPUCOMPILER_RESOLVES_NESTED_DEFERRED
+        return GPUCompiler.emit_llvm(job; resolve_relocations = false, resolve_nested_deferred)
+    elseif HAS_GPUCOMPILER_2
         return GPUCompiler.emit_llvm(job; resolve_relocations = false)
     else
         return GPUCompiler.emit_llvm(job)
@@ -6664,7 +6670,13 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     primal_job = CompilerJob(primal, primal_config, job.world)
     @safe_debug "Emit LLVM with" primal_job
     GPUCompiler.prepare_job!(primal_job)
-    mod, meta = emit_unresolved_llvm(primal_job)
+    # The primal function may request derivatives itself (`autodiff_deferred` in it, i.e.
+    # higher-order AD). A toplevel job resolves those requests when emitting the primal
+    # module. One compiled on behalf of another job (e.g. for `autodiff_deferred` in a GPU
+    # kernel) would leave them to the job that requested it, which only resolves them once
+    # this derivative is done: differentiating the primal would see an opaque marker
+    # (see `deferred_fwd`). Have them compiled into the primal module, innermost first.
+    mod, meta = emit_unresolved_llvm(primal_job; resolve_nested_deferred = true)
     # `emit_llvm` is not concretely inferred, so without this assertion every
     # subsequent use of `mod` (e.g. `LLVM.context(mod)`) is a dynamic dispatch
     # through jl_apply_generic, which forces boxing and GC-rooting across it.
