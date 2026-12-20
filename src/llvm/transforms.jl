@@ -425,6 +425,190 @@ function unfold_root_phi_loads!(f::LLVM.Function)::Bool
 end
 
 """
+    unfold_decayed_phi_loads!(f::LLVM.Function) -> Bool
+
+Turn a load through a phi of field addresses of different objects back into a phi
+of loads.
+
+LLVM's instcombine folds a phi of loads into one load of a phi of their addresses.
+When those addresses are fields at different offsets of objects of different
+types, say the data pointer of an `Array` (offset 0) on one edge and of the
+`Memory` that `copy` allocated (offset 8) on the other, the `addrspace(11)` phi is
+still well typed: both point at a slot holding a data pointer. `nodecayed_phis!`
+would however root it with a phi of the two objects and a phi of the two offsets,
+which no longer says which offset belongs to which object. Type analysis then
+finds the field at every offset in every object and fails on the layout that does
+not have it ("Illegal updateAnalysis", EnzymeAD/Enzyme.jl#4093). Sinking the load
+back into the predecessors leaves every load with one object, and nothing to root.
+
+Only rewrite what is certainly equivalent: a phi whose incoming values are all at a
+constant offset into a tracked object, at offsets that differ, and whose users are
+all plain (non-volatile, non-atomic) loads in its own block that only instructions
+without side effects precede. Each load is re-created before the terminator of
+every predecessor, which has to be a branch or a switch. That load is speculative
+on an edge whose predecessor has other successors, so it is then only done for a
+load of at most a pointer's size and alignment from a pointer that is always
+dereferenceable (see `dereferenceable_root_ptr`).
+"""
+function unfold_decayed_phi_loads!(f::LLVM.Function)::Bool
+    dl = f.parent.datalayout
+    changed = false
+    for bb in f.blocks
+        for phi in collect(bb.instructions)
+            isa(phi, LLVM.PHIInst) || break
+            pty = phi.value_type
+            (isa(pty, LLVM.PointerType) && pty.addrspace == Derived) || continue
+
+            incs = collect(phi.incoming)
+            length(incs) > 1 || continue
+
+            # Every incoming value is a field of a tracked object, and they are not
+            # all the same field: a uniform offset keeps the object and its layout
+            # together once rooted.
+            ok = true
+            offsets = Int[]
+            for (v, _) in incs
+                base, offset = get_base_and_offset(v; inst = phi)
+                bty = base.value_type
+                if !(isa(bty, LLVM.PointerType) && bty.addrspace == Tracked)
+                    ok = false
+                    break
+                end
+                push!(offsets, offset)
+            end
+            (ok && !allequal(offsets)) || continue
+
+            loads = LLVM.LoadInst[]
+            for u in phi.uses
+                ld = u.user
+                if !(
+                        isa(ld, LLVM.LoadInst) && ld.parent == bb && ld.operands[1] == phi &&
+                            !ld.volatile && !LLVM.isatomic(ld) && decayed_unfoldable_type(ld.value_type)
+                    )
+                    ok = false
+                    break
+                end
+                push!(loads, ld)
+            end
+            (ok && !isempty(loads)) || continue
+
+            # Nothing before the last of the loads may write memory, throw or not
+            # return: the loads move ahead of all of it.
+            remaining = Set{LLVM.Instruction}(loads)
+            for inst in bb.instructions
+                isempty(remaining) && break
+                if inst in remaining
+                    delete!(remaining, inst)
+                elseif !decayed_unfold_may_precede(inst)
+                    ok = false
+                    break
+                end
+            end
+            ok || continue
+
+            speculative = Set{LLVM.BasicBlock}()
+            for (v, pred) in incs
+                term = pred.terminator
+                if !(isa(term, LLVM.BrInst) || isa(term, LLVM.SwitchInst))
+                    ok = false
+                    break
+                end
+                # A speculative load needs an always dereferenceable pointer, which
+                # `dereferenceable_root_ptr` checks for a pointer-sized load of the
+                # alignment of a Julia object.
+                if length(term.successors) != 1
+                    if !dereferenceable_root_ptr(v) ||
+                            mod(last(get_base_and_offset(v; inst = phi)), sizeof(Int)) != 0
+                        ok = false
+                        break
+                    end
+                    for ld in loads
+                        if LLVM.storage_size(dl, ld.value_type) > sizeof(Int) || ld.alignment > sizeof(Int)
+                            ok = false
+                            break
+                        end
+                    end
+                    ok || break
+                    push!(speculative, pred)
+                end
+            end
+            ok || continue
+
+            builder = LLVM.IRBuilder()
+            for ld in loads
+                ty = ld.value_type
+                name = ld.name
+                newphi = let
+                    position!(builder, LLVM.before(phi))
+                    phi!(builder, ty)
+                end
+                done = Dict{LLVM.BasicBlock, LLVM.LoadInst}()
+                for (v, pred) in incs
+                    nld = get!(done, pred) do
+                        position!(builder, LLVM.before(pred.terminator))
+                        nld = load!(builder, ty, v)
+                        nld.alignment = ld.alignment
+                        copy_metadata!(nld, ld)
+                        if pred in speculative && haskey(nld.metadata, LLVM.MD_noundef)
+                            # what it reads where the program did not is anything
+                            delete!(nld.metadata, LLVM.MD_noundef)
+                        end
+                        nld
+                    end
+                    push!(newphi.incoming, (nld, pred))
+                end
+                # Memory metadata such as `!tbaa` is not allowed on a phi.
+                for k in ("enzyme_type", "enzyme_inactive", "enzyme_active")
+                    if haskey(ld.metadata, k)
+                        newphi.metadata[k] = ld.metadata[k]
+                    end
+                end
+                replace_uses!(ld, newphi)
+                LLVM.erase!(ld)
+                newphi.name = name
+            end
+            @assert isempty(collect(phi.uses))
+            LLVM.erase!(phi)
+            dispose(builder)
+            changed = true
+        end
+    end
+    return changed
+end
+
+"""
+    decayed_unfoldable_type(ty) -> Bool
+
+Whether a phi of loaded values of type `ty` needs no rooting of its own: a scalar
+that is not a derived (`addrspace(11)`) or loaded (`addrspace(13)`) pointer.
+"""
+function decayed_unfoldable_type(ty::LLVM.LLVMType)::Bool
+    if isa(ty, LLVM.PointerType)
+        return ty.addrspace == 0 || ty.addrspace == Tracked
+    end
+    return isa(ty, LLVM.IntegerType) || isa(ty, LLVM.FloatingPointType)
+end
+
+"""
+    decayed_unfold_may_precede(inst) -> Bool
+
+Whether a load can be moved from after `inst` to the end of the predecessors of
+its block: `inst` neither writes memory nor can throw or fail to return.
+"""
+function decayed_unfold_may_precede(@nospecialize(inst::LLVM.Instruction))::Bool
+    if isa(inst, LLVM.CallInst)
+        callee = inst.called_operand
+        return isa(callee, LLVM.Function) && startswith(callee.name, "llvm.dbg.")
+    end
+    if isa(inst, LLVM.LoadInst)
+        return !inst.volatile && !LLVM.isatomic(inst)
+    end
+    return isa(inst, LLVM.PHIInst) || isa(inst, LLVM.GetElementPtrInst) ||
+        isa(inst, LLVM.BitCastInst) || isa(inst, LLVM.AddrSpaceCastInst) ||
+        isa(inst, LLVM.ICmpInst) || isa(inst, LLVM.SelectInst)
+end
+
+"""
     root_block_after(inst, bb)
 
 Whether `inst` is in `bb`, or in a successor of `bb` that has no other
@@ -1658,6 +1842,11 @@ function nodecayed_phis!(mod::LLVM.Module)
                 continue
             end
         end
+
+        # A load through a phi of fields of differently typed objects cannot be rooted
+        # without losing which field belongs to which object; give each object its
+        # own load again instead.
+        unfold_decayed_phi_loads!(f)
 
         offty = LLVM.IntType(8 * sizeof(Int))
         i8 = LLVM.IntType(8)
