@@ -508,22 +508,72 @@ test/ext/jlarrays.jl for why, and for the rest of the coverage).
         end
     end
 
-    # #3807: `fill!` on a Float32 CuArray used to be ambiguous between Enzyme's
-    # GPUArrays rule and CUDA's own. CUDA 6.5 dropped its rule, so this only checks
-    # that `fill!` differentiates; the sum keeps it off broadcasts too. Before 6.5,
-    # `fill!` reaches `cuMemsetD32Async`, which Enzyme has no derivative for.
-    if pkgversion(CUDA) >= v"6.5"
-        @testset "fill! is not ambiguous" begin
-            function fill_sum(x)
-                y = similar(x)
-                fill!(y, 0.0f0)
-                return sum(x) + sum(y)
-            end
-            x = CUDA.rand(Float32, 4)
-            dx = CUDA.zeros(Float32, 4)
-            Enzyme.autodiff(Reverse, fill_sum, Active, Duplicated(x, dx))
-            @test Array(dx) == ones(Float32, 4)
+    # #3807: `fill!` on a memset-compatible CuArray used to be ambiguous between
+    # Enzyme's GPUArrays rule and CUDA <= 6.4.2's own rule, causing Enzyme to
+    # fall through to `cuMemsetD32Async`. EnzymeCUDAExt disambiguates them.
+    @testset "fill! is not ambiguous" begin
+        for T in (Float32, Float16, Int32, UInt8, Float64)
+            AT = typeof(CUDA.zeros(T, 0))
+            @test Enzyme.EnzymeRules.has_rrule_from_sig(Tuple{typeof(fill!), AT, T})
+            @test Enzyme.EnzymeRules.has_frule_from_sig(Tuple{typeof(fill!), AT, T})
+            @test Enzyme.EnzymeRules.has_rrule_from_sig(Tuple{typeof(fill!), AT, Int})
+            @test Enzyme.EnzymeRules.has_frule_from_sig(Tuple{typeof(fill!), AT, Int})
         end
+
+        function fill_sum(x)
+            y = similar(x)
+            fill!(y, 0.0f0)
+            return sum(x) + sum(y)
+        end
+        function fill_int_sum(x)
+            y = similar(x)
+            fill!(y, 0)
+            return sum(x) + sum(y)
+        end
+        function fill_only(y, s)
+            fill!(y, s)
+            return nothing
+        end
+
+        x = CUDA.rand(Float32, 4)
+        dx = CUDA.zeros(Float32, 4)
+        Enzyme.autodiff(Reverse, fill_sum, Active, Duplicated(x, dx))
+        @test Array(dx) == ones(Float32, 4)
+
+        dx_rta = CUDA.zeros(Float32, 4)
+        Enzyme.autodiff(set_runtime_activity(Reverse), Const(fill_int_sum), Active, Duplicated(x, dx_rta))
+        @test Array(dx_rta) == ones(Float32, 4)
+
+        for mode in (Reverse, set_runtime_activity(Reverse))
+            y = CUDA.zeros(Float32, 4)
+            dy = CUDA.ones(Float32, 4)
+            res = Enzyme.autodiff(mode, Const(fill_only), Const, Duplicated(y, dy), Active(2.0f0))
+            @test Array(y) == fill(2.0f0, 4)
+            @test Array(dy) == zeros(Float32, 4)
+            @test res[1][2] ≈ 4.0f0
+        end
+
+        y_const = CUDA.zeros(Float32, 4)
+        res_const = Enzyme.autodiff(set_runtime_activity(Reverse), Const(fill_only), Const, Const(y_const), Active(2.0f0))
+        @test Array(y_const) == fill(2.0f0, 4)
+        @test res_const[1][2] == 0.0f0
+
+        for mode in (Forward, set_runtime_activity(Forward))
+            y = CUDA.zeros(Float32, 4)
+            dy = CUDA.zeros(Float32, 4)
+            Enzyme.autodiff(mode, Const(fill_only), Const, Duplicated(y, dy), Duplicated(2.0f0, 1.0f0))
+            @test Array(y) == fill(2.0f0, 4)
+            @test Array(dy) == ones(Float32, 4)
+
+            dy_const = CUDA.ones(Float32, 4)
+            Enzyme.autodiff(mode, Const(fill_only), Const, Duplicated(y, dy_const), Const(0))
+            @test Array(y) == zeros(Float32, 4)
+            @test Array(dy_const) == zeros(Float32, 4)
+        end
+
+        y_const_fwd = CUDA.zeros(Float32, 4)
+        Enzyme.autodiff(set_runtime_activity(Forward), Const(fill_only), Const, Const(y_const_fwd), Duplicated(2.0f0, 1.0f0))
+        @test Array(y_const_fwd) == fill(2.0f0, 4)
     end
 
     # Symmetric/Hermitian operands aren't supported yet; the rule rejects them
