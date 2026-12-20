@@ -453,6 +453,37 @@ end
     end
 end
 
+@static if VERSION >= v"1.12.0-DEV.1823"
+    struct WrappedIndex <: Integer
+        f::Function
+        i::Int
+    end
+
+    # Keep the conversion expensive enough that inference can discard the
+    # tree for memoryref, even though Enzyme requests inlining (#4341).
+    @inline function Base.Int(index::WrappedIndex)
+        f = index.f
+        a = f(index.i)
+        b = f(a)
+        c = f(b)
+        d = f(c)
+        e = f(d)
+        return f(e)::Int
+    end
+
+    function read_wrapped_index(x, i)
+        return Core.memoryrefget(Core.memoryref(x.ref, i), :not_atomic, true)
+    end
+
+    @testset "Forced inlining with a discarded inference tree" begin
+        i = WrappedIndex(identity, 2)
+        x = [2.0, 3.0]
+        @test read_wrapped_index(x, i) == 3.0
+        dx = first(Enzyme.gradient(Reverse, read_wrapped_index, x, Const(i)))
+        @test dx == [0.0, 1.0]
+    end
+end
+
 function nested_foldl_log(alpha, X)::Float64
     return sum(col -> sum(p -> (p[1] - 1.0) * log(p[2]), zip(alpha, col)), eachcol(X))
 end
