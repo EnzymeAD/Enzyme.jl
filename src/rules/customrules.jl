@@ -1873,9 +1873,12 @@ function rule_methodinstance(
         @nospecialize(mode::Union{EnzymeCore.ForwardMode, EnzymeCore.ReverseMode}),
         @nospecialize(functy::Type), @nospecialize(TT::Type), world::UInt
     )
+    # The compilation depends on which rule method this is.
+    record_rule_lookup!(functy, TT, world, nothing)
     @static if isdefined(Core, :TypeEgal)
         relaxed = EnzymeRules._relax_rule_signature(TT)
         if relaxed !== nothing
+            record_rule_lookup!(functy, relaxed, world, nothing)
             method, legacy = select_rule_method(mode, functy, TT, relaxed, world)
             if method !== nothing && legacy > 0
                 throw(TypeArgumentRuleError(method, Tuple{functy, TT.parameters...}))

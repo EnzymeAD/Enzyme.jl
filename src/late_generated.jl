@@ -31,6 +31,14 @@
     $(Expr(:meta, :generated, Compiler.primal_return_type_generator))
 end
 
+# `rule_edge` comes before `thunk`: the generator of `thunk` uses `RuleEdgeMethod`.
+@eval Base.@assume_effects :removable :foldable :nothrow @inline function Compiler.rule_edge(::Type{S}) where {S}
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, Compiler.rule_edge_generator))
+end
+# A generator cannot use `methods`.
+@eval Compiler const RuleEdgeMethod = only(methods(rule_edge))
+
 @eval @inline function Compiler.thunk(
         fakeworld::Val{0},
         fa::Type{FA},
