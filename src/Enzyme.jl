@@ -174,9 +174,13 @@ mutable struct EnzymeContext
     # The `deps` of the activity results the compilation used, one vector per result; see
     # `Compiler.active_reg` and `Compiler.activity_deps`.
     activity_deps::Base.IdSet{Any}
-    # The rule answers the compilation used (`Compiler.RuleAnswer`); see
-    # `Compiler.rule_sig_answer`.
+    # The rule answers the compilation used (`Compiler.RuleAnswer`), the `CodeInstance`s
+    # whose answers it has taken up already, and whether it could not tell all the answers
+    # its code depends on; see `Compiler.rule_sig_answer` and
+    # `Compiler.collect_inference_rule_deps!`.
     rule_deps::Base.IdSet{Any}
+    rule_cis::Base.IdSet{Any}
+    rule_coarse::Bool
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -190,7 +194,9 @@ mutable struct EnzymeContext
         Any[],
         true,
         Base.IdSet{Any}(),
-        Base.IdSet{Any}()
+        Base.IdSet{Any}(),
+        Base.IdSet{Any}(),
+        false
     )
 end
 
