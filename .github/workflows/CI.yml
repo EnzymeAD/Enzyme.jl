@@ -67,11 +67,15 @@ jobs:
             libEnzyme: packaged
             version: '1.10'
             assertions: false
+          # Use juliaup's prebuilt release-branch assertion channels where available
+          # (1.10+assert/1.13+assert wait on JuliaLang/VersionsJSONUtil.jl#126; 1.11
+          # and 1.12 have no published assertion builds and still compile from source).
           - os: ubuntu-24.04
             arch: default
             libEnzyme: packaged
             version: '1.10'
             assertions: true
+            juliaup_channel: '1.10-nightly+assert'
           - os: ubuntu-24.04
             arch: default
             libEnzyme: packaged
@@ -87,6 +91,7 @@ jobs:
             libEnzyme: packaged
             version: '1.13'
             assertions: true
+            juliaup_channel: '1.13-nightly+assert'
           # Enzyme does not support Julia 1.14 yet. This job shows the progress and does not
           # block PRs. juliaup supplies the assertions build, thus CI does not compile Julia.
           - os: ubuntu-24.04
@@ -101,6 +106,7 @@ jobs:
             libEnzyme: packaged
             version: '1.10'
             assertions: true
+            juliaup_channel: '1.10-nightly+assert'
             llvm_args: '--opaque-pointers'
           - os: ubuntu-24.04
             arch: default
