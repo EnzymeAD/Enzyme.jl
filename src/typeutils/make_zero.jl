@@ -279,6 +279,14 @@ end
     return res
 end
 
+# Generator helper: set field `i` of mutable `obj::T`, including `const` fields.
+function setfield_expr(T::DataType, obj::Symbol, i::Int, val::Symbol)
+    if Base.isconst(T, i)
+        return :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), $obj, $(i - 1), $val))
+    end
+    return :(setfield!($obj, $i, $val))
+end
+
 @inline function EnzymeCore.make_zero(
         ::Type{RT},
         seen::IdDict,
@@ -658,81 +666,82 @@ end
 @register_make_zero_inplace(Enzyme.make_zero!)
 @register_make_zero_inplace(Enzyme.remake_zero!)
 
-@inline function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
+# Generator helper shared by the generic `make_zero!` and `remake_zero!` methods.
+function make_zero_inplace_expr(T, remake::Bool)
+    pre = quote
+        Base.@_inline_meta
+        guaranteed_const(T) && return nothing
+        prev in seen && return nothing
     end
-    if prev in seen
-        return nothing
+    if Base.isabstracttype(T) || !Base.isconcretetype(T)
+        return quote
+            $pre
+            @assert !Base.isabstracttype(T)
+            @assert Base.isconcretetype(T)
+        end
     end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
     nf = fieldcount(T)
     if nf == 0
-        return nothing
+        return quote
+            $pre
+            return nothing
+        end
     end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                if Base.isconst(T, i)
-                    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), prev, i - 1, yi)
-                else
-                    setfield!(prev, i, yi)
-                end
-            elseif activitystate == DupState
+    mixed = if remake
+        :(activitystate == MixedState && EnzymeCore.remake_zero!(xi, seen))
+    else
+        quote
+            msg = string(
+                "cannot set ", xi, " to zero in-place, as it contains differentiable values in immutable positions\n",
+                "If the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
+            )
+            throw(ArgumentError(msg))
+        end
+    end
+    exprs = Any[]
+    for i in 1:nf
+        branches = :(
+            if activitystate == DupState
                 EnzymeCore.make_zero!(xi, seen)
             else
-                msg = "cannot set $xi to zero in-place, as it contains differentiable values in immutable positions\nIf the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
-                throw(ArgumentError(msg))
+                $mixed
             end
+        )
+        if ismutabletype(T)
+            branches = :(
+                if !ismutabletype(SBT)
+                    yi = make_zero_immutable!(xi, seen)
+                    $(setfield_expr(T, :prev, i, :yi))
+                else
+                    $branches
+                end
+            )
         end
+        push!(
+            exprs, quote
+                if isdefined(prev, $i)
+                    let xi = getfield(prev, $i), SBT = Core.Typeof(xi)
+                        activitystate = active_reg_nothrow(SBT)
+                        if activitystate != AnyState  # !guaranteed_const
+                            $branches
+                        end
+                    end
+                end
+            end
+        )
+    end
+    return quote
+        $pre
+        push!(seen, prev)
+        $(exprs...)
         return nothing
     end
-    return nothing
 end
 
-@inline function EnzymeCore.remake_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
-    end
-    if prev in seen
-        return nothing
-    end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    if nf == 0
-        return nothing
-    end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                if Base.isconst(T, i)
-                    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), prev, i - 1, yi)
-                else
-                    setfield!(prev, i, yi)
-                end
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            elseif activitystate == MixedState
-                EnzymeCore.remake_zero!(xi, seen)
-            end
-        end
-        return nothing
-    end
-    return nothing
+@generated function EnzymeCore.make_zero!(prev::T, seen::S) where {T, S}
+    return make_zero_inplace_expr(T, false)
+end
+
+@generated function EnzymeCore.remake_zero!(prev::T, seen::S) where {T, S}
+    return make_zero_inplace_expr(T, true)
 end
