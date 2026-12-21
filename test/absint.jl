@@ -1154,3 +1154,43 @@ end
         LLVM.dispose(mod)
     end
 end
+
+function apply_type_vec_param(x, v::Vector{Any})
+    T = Core.apply_type(v...)
+    return T isa DataType ? x : 2x
+end
+
+function dyn_islocked_param(x, lk::ReentrantLock)
+    f = Base.inferencebarrier(islocked)
+    return f(lk) ? 2x : x
+end
+
+@testset "Parameter types available during check_ir!" begin
+    v = Any[Tuple, Int, Integer]
+    dv = make_zero(v)
+    @test autodiff(Reverse, apply_type_vec_param, Active, Active(3.0), Duplicated(v, dv)) == ((1.0, nothing),)
+    @test autodiff(Forward, apply_type_vec_param, Duplicated(3.0, 1.0), Duplicated(v, dv)) == (1.0,)
+
+    lk = ReentrantLock()
+    dlk = ReentrantLock()
+    @test autodiff(Reverse, dyn_islocked_param, Active, Active(3.0), Duplicated(lk, dlk)) == ((1.0, nothing),)
+    @test autodiff(Forward, dyn_islocked_param, Duplicated(3.0, 1.0), Duplicated(lk, dlk)) == (1.0,)
+
+    ir_apply = sprint(
+        io -> Enzyme.Compiler.enzyme_code_llvm(
+            io, apply_type_vec_param, Active,
+            Tuple{Active{Float64}, Duplicated{Vector{Any}}};
+            mode = Enzyme.API.DEM_ReverseModeCombined,
+        ),
+    )
+    @test !occursin("runtime_iterate", ir_apply)
+
+    ir_lock = sprint(
+        io -> Enzyme.Compiler.enzyme_code_llvm(
+            io, dyn_islocked_param, Active,
+            Tuple{Active{Float64}, Duplicated{ReentrantLock}};
+            mode = Enzyme.API.DEM_ReverseModeCombined,
+        ),
+    )
+    @test !occursin("runtime_generic", ir_lock)
+end
