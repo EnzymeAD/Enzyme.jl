@@ -84,8 +84,8 @@ export Annotation,
     runtime_activity,
     strong_zero
 
-import EnzymeCore: BatchDuplicatedFunc
-export BatchDuplicatedFunc
+import EnzymeCore: BatchDuplicatedFunc, BatchActiveFunc
+export BatchDuplicatedFunc, BatchActiveFunc
 
 import EnzymeCore: MixedDuplicated, BatchMixedDuplicated
 export MixedDuplicated, BatchMixedDuplicated
@@ -332,6 +332,10 @@ end
     same_or_one_rec(same_or_one_helper(current, N), args...)
 @inline same_or_one_rec(current, arg::Type{BatchDuplicatedFunc{T, N}}, args...) where {T, N} =
     same_or_one_rec(same_or_one_helper(current, N), args...)
+@inline same_or_one_rec(current, arg::BatchActiveFunc{T, N}, args...) where {T, N} =
+    same_or_one_rec(same_or_one_helper(current, N), args...)
+@inline same_or_one_rec(current, arg::Type{<:BatchActiveFunc{<:Any, N}}, args...) where {N} =
+    same_or_one_rec(same_or_one_helper(current, N), args...)
 @inline same_or_one_rec(current, arg::BatchDuplicated{T, N}, args...) where {T, N} =
     same_or_one_rec(same_or_one_helper(current, N), args...)
 @inline same_or_one_rec(current, arg::Type{BatchDuplicated{T, N}}, args...) where {T, N} =
@@ -489,7 +493,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         ErrIfFuncWritten,
     }
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, A0, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -737,7 +741,7 @@ f(x) = x*x
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
-    if A <: Active
+    if A <: Active || A <: BatchActiveFunc
         throw(ErrorException("Active Returns not allowed in forward mode"))
     end
     if A <: DuplicatedNoNeed || A <: BatchDuplicatedNoNeed
@@ -814,7 +818,7 @@ code, as well as high-order differentiation.
         StrongZero,
     }
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, A, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -998,7 +1002,7 @@ code, as well as high-order differentiation.
         error("Return type inferred to be Union{}. Giving up.")
     end
 
-    if RT <: Active
+    if RT <: Active || RT <: BatchActiveFunc
         throw(ErrorException("Active Returns not allowed in forward mode"))
     end
 
@@ -1096,7 +1100,7 @@ result, ∂v, ∂A
         StrongZero,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, A0, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1239,7 +1243,7 @@ forward = autodiff_thunk(Forward, Const{typeof(f)}, Duplicated, Duplicated{Float
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
-    if A <: Active
+    if A <: Active || A <: BatchActiveFunc
         throw(ErrorException("Active Returns not allowed in forward mode"))
     end
     if A <: DuplicatedNoNeed || A <: BatchDuplicatedNoNeed
@@ -1308,7 +1312,7 @@ end
         ShadowInit,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, A, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1390,7 +1394,7 @@ import .Compiler: remove_innerty, UnknownTapeType
         StrongZero,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, A, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1553,7 +1557,7 @@ result, ∂v, ∂A
     }
     @assert RABI == FFIABI
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, A2, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end

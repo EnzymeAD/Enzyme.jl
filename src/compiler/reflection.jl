@@ -31,7 +31,7 @@ function get_job(
     rt = Compiler.primal_return_type_world(mode == API.DEM_ForwardMode ? Forward : Reverse, world, Core.Typeof(func), tt)
 
     @assert primal !== nothing
-    rt = A{rt}
+    rt = A isa UnionAll ? instantiate_annotation(A, rt, width) : A
     target = Compiler.EnzymeTarget()
     if modifiedBetween === nothing
         defaultMod = mode != API.DEM_ReverseModeCombined && mode != API.DEM_ForwardMode
