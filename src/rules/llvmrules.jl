@@ -1240,54 +1240,44 @@ end
     return nothing
 end
 
-@register_fwd function eqtableget_fwd(B, orig, gutils, normalR, shadowR)
-    if is_constant_value(gutils, orig)
-        return true
+function eqtable_shadow_const_arg(B, orig, arg, gutils, msg, enzyme_ctx)
+    if !is_constant_value(gutils, arg)
+        return invert_pointer(gutils, arg, B)
     end
-
-    err = emit_error(B, orig, "Enzyme: Not yet implemented forward for jl_eqtable_get")
-
-    newo = new_from_original(gutils, orig)
-    API.moveBefore(newo, err, B)
-    normal =
-        (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
-    if shadowR != C_NULL && normal !== nothing
-        width = get_width(gutils)
-        shadowres = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
-        for idx in 1:width
-            if width == 1
-                shadowres = normal
-            else
-                shadowres = insert_value!(B, shadowres, normal, idx - 1)
-            end
-        end
-        unsafe_store!(shadowR, shadowres.ref)
+    width = get_width(gutils)
+    shadow = julia_error(
+        msg * " " * string(orig) * " " * string(arg),
+        orig.ref,
+        API.ET_MixedActivityError,
+        gutils.ref,
+        arg.ref,
+        B.ref,
+        enzyme_ctx,
+    )
+    if shadow != C_NULL
+        return LLVM.Value(shadow)
     end
-
-    return false
+    nop = new_from_original(gutils, arg)
+    if width == 1
+        return nop
+    end
+    ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, nop.value_type))
+    shadowm = LLVM.UndefValue(ST)
+    for j in 1:width
+        shadowm = insert_value!(B, shadowm, nop, j - 1)
+    end
+    return shadowm
 end
 
-function error_if_active(::Type{T}) where {T}
-    areg = active_reg_nothrow(T)
-    if areg == ActiveState || areg == MixedState
-        throw(
-            AssertionError("Found unhandled active variable in tuple splat, jl_eqtable $T"),
-        )
-    end
-    return nothing
-end
-
-@register_aug function eqtableget_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+function eqtableget_common(B, orig, gutils, shadowR, mode)
     enzyme_ctx = enzyme_context()
     if is_constant_value(gutils, orig)
         return true
     end
 
-    mode = get_mode(gutils)
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
-
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
+    API.EnzymeGradientUtilsGetReturnDiffeType(
         gutils,
         orig,
         needsPrimalP,
@@ -1295,12 +1285,8 @@ end
         mode,
     )
     if needsShadowP[] == 0
-        return false
+        return mode == API.DEM_ForwardMode
     end
-
-    mod = orig.parent.parent.parent
-
-    width = get_width(gutils)
 
     origh, origkey, origdflt = orig.arguments
 
@@ -1332,49 +1318,11 @@ end
     end
 
     shadowh = invert_pointer(gutils, origh, B)
-
-    shadowdflt = if is_constant_value(gutils, origdflt)
-        shadowdflt2 = julia_error(
-            "Mixed activity for default of jl_eqtable_get " *
-                string(orig) *
-                " " *
-                string(origdflt),
-            orig.ref,
-            API.ET_MixedActivityError,
-            gutils.ref,
-            origdflt.ref,
-            B.ref,
-            enzyme_ctx,
-        )
-        if shadowdflt2 != C_NULL
-            LLVM.Value(shadowdflt2)
-        else
-            nop = new_from_original(gutils, origdflt)
-            if width == 1
-                nop
-            else
-                ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, nop.value_type))
-                shadowm = LLVM.UndefValue(ST)
-                for j in 1:width
-                    shadowm = insert_value!(B, shadowm, nop, j - 1)
-                end
-                shadowm
-            end
-        end
-    else
-        invert_pointer(gutils, origdflt, B)
-    end
+    shadowdflt = eqtable_shadow_const_arg(
+        B, orig, origdflt, gutils, "Mixed activity for default of jl_eqtable_get", enzyme_ctx
+    )
 
     newvals = API.CValueType[API.VT_Shadow, API.VT_Primal, API.VT_Shadow]
-
-    function post_err_if_active(B, cal, args)
-        enzyme_ctx = enzyme_context()
-        emit_apply_generic!(
-            B,
-            LLVM.Value[unsafe_to_llvm(B, error_if_active), emit_jltypeof!(B, cal, enzyme_ctx)],
-        )
-    end
-
     newops = LLVM.Value[
         shadowh,
         new_from_original(gutils, origkey),
@@ -1394,34 +1342,26 @@ end
     return false
 end
 
-@register_rev function eqtableget_rev(B, orig, gutils, tape)
+@register_fwd function eqtableget_fwd(B, orig, gutils, normalR, shadowR)
+    return eqtableget_common(B, orig, gutils, shadowR, get_mode(gutils))
+end
+
+function error_if_active(::Type{T}) where {T}
+    areg = active_reg_nothrow(T)
+    if areg == ActiveState || areg == MixedState
+        throw(
+            AssertionError("Found unhandled active variable in tuple splat, jl_eqtable $T"),
+        )
+    end
     return nothing
 end
 
-@register_fwd function eqtableput_fwd(B, orig, gutils, normalR, shadowR)
-    if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
-        return true
-    end
-    err = emit_error(B, orig, "Enzyme: Not yet implemented forward for jl_eqtable_put")
-    newo = new_from_original(gutils, orig)
-    API.moveBefore(newo, err, B)
+@register_aug function eqtableget_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    return eqtableget_common(B, orig, gutils, shadowR, get_mode(gutils))
+end
 
-    normal =
-        (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) : nothing
-    if shadowR != C_NULL && normal !== nothing
-        width = get_width(gutils)
-        shadowres = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
-        for idx in 1:width
-            if width == 1
-                shadowres = normal
-            else
-                shadowres = insert_value!(B, shadowres, normal, idx - 1)
-            end
-        end
-        unsafe_store!(shadowR, shadowres.ref)
-    end
-
-    return false
+@register_rev function eqtableget_rev(B, orig, gutils, tape)
+    return nothing
 end
 
 function eqtable_shadow_active(B, args)
@@ -1434,57 +1374,22 @@ function eqtable_shadow_active(B, args)
     return nothing
 end
 
-@register_aug function eqtableput_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+function eqtableput_common(B, orig, gutils, shadowR; preprocess = nothing)
     enzyme_ctx = enzyme_context()
     if is_constant_value(gutils, orig) && is_constant_inst(gutils, orig)
         return true
     end
-
-    width = get_width(gutils)
 
     origh, origkey, origval, originserted = orig.arguments
 
     @assert !is_constant_value(gutils, origh)
 
     shadowh = invert_pointer(gutils, origh, B)
-    shadowval = invert_pointer(gutils, origval, B)
-
-    shadowval = if is_constant_value(gutils, origval)
-        shadowdflt2 = julia_error(
-            "Mixed activity for val of jl_eqtable_put " *
-                string(orig) *
-                " " *
-                string(origval),
-            orig.ref,
-            API.ET_MixedActivityError,
-            gutils.ref,
-            origval.ref,
-            B.ref,
-            enzyme_ctx,
-        )
-        if shadowdflt2 != C_NULL
-            LLVM.Value(shadowdflt2)
-        else
-            nop = new_from_original(gutils, origval)
-            if width == 1
-                nop
-            else
-                ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, nop.value_type))
-                shadowm = LLVM.UndefValue(ST)
-                for j in 1:width
-                    shadowm = insert_value!(B, shadowm, nop, j - 1)
-                end
-                shadowm
-            end
-        end
-    else
-        invert_pointer(gutils, origval, B)
-    end
-
-    mod = orig.parent.parent.parent
+    shadowval = eqtable_shadow_const_arg(
+        B, orig, origval, gutils, "Mixed activity for val of jl_eqtable_put", enzyme_ctx
+    )
 
     newvals = API.CValueType[API.VT_Shadow, API.VT_Primal, API.VT_Shadow, API.VT_None]
-
     newops = LLVM.Value[
         shadowh,
         new_from_original(gutils, origkey),
@@ -1494,11 +1399,21 @@ end
 
     shadowres = batch_call_same_with_inverted_arg_if_active!(
         B, gutils, orig, newops, newvals, false, "eqtableput";
-        preprocess = eqtable_shadow_active
-    ) #=lookup=#
+        preprocess,
+    )
 
-    unsafe_store!(shadowR, shadowres.ref)
+    if shadowR != C_NULL && unsafe_load(shadowR) != C_NULL
+        unsafe_store!(shadowR, shadowres.ref)
+    end
     return false
+end
+
+@register_fwd function eqtableput_fwd(B, orig, gutils, normalR, shadowR)
+    return eqtableput_common(B, orig, gutils, shadowR)
+end
+
+@register_aug function eqtableput_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    return eqtableput_common(B, orig, gutils, shadowR; preprocess = eqtable_shadow_active)
 end
 
 @register_rev function eqtableput_rev(B, orig, gutils, tape)
