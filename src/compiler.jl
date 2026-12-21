@@ -1,5 +1,7 @@
 module Compiler
 
+Base.Experimental.@compiler_options optimize = 0
+
 function funcwrapper_rewrite end
 
 import ..Enzyme
@@ -726,7 +728,16 @@ const JuliaEnzymeNameMap = Dict{String, Any}(
 include("absint.jl")
 include("llvm/transforms.jl")
 include("llvm/passes.jl")
-include("typeutils/make_zero.jl")
+# Keep runtime-hot `make_zero` / `make_zero!` at default optimization level
+# rather than inheriting `Compiler`'s `optimize = 0`.
+module _MakeZero
+    Base.Experimental.@compiler_options optimize = 2
+    using EnzymeCore
+    import ..Enzyme
+    import ..active_reg_nothrow, ..guaranteed_const
+    include("typeutils/make_zero.jl")
+end
+using ._MakeZero: make_zero_immutable!
 
 function nested_codegen!(mode::API.CDerivativeMode, mod::LLVM.Module, @nospecialize(f), @nospecialize(tt::Type))
     funcspec = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, typeof(f), tt, enzyme_world())
@@ -7736,7 +7747,21 @@ end
     args...,
 )
 
-include("typeutils/recursive_add.jl")
+# Keep runtime-hot `recursive_add` / `recursive_accumulate` at default
+# optimization level rather than inheriting `Compiler`'s `optimize = 0`.
+module _RecursiveAdd
+    Base.Experimental.@compiler_options optimize = 2
+    using LLVM
+    import LLVM: atomic_rmw!, inttoptr!
+    import ..@llvmgenerated, ..guaranteed_const
+    include("typeutils/recursive_add.jl")
+end
+using ._RecursiveAdd:
+    atomic_accumulate!,
+    atomicrmw_add!,
+    mutable_register,
+    recursive_accumulate,
+    recursive_add
 
 @inline function default_adjoint(T)
     if T == Union{}
