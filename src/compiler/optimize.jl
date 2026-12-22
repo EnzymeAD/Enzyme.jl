@@ -512,6 +512,70 @@ end
 
 MarkReturnRootsPass() = FunctionPass("mark_return_roots", mark_return_roots!)
 
+function add_safepoint_memory_effects!(obj::Union{LLVM.Function, LLVM.CallBase})::Bool
+    old = LLVM.MemoryEffects(obj.memory_effects)
+    old[:inaccessiblemem] == :readwrite && return false
+    eff = if LLVM.version() >= v"16"
+        old | LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+    elseif old[:other] != :none
+        LLVM.MemoryEffects(:readwrite)
+    elseif old[:argmem] != :none
+        LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
+    else
+        LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+    end
+    obj.memory_effects = eff
+    return true
+end
+
+"""
+    preserve_safepoint_effects!(mod::LLVM.Module) -> Bool
+
+Ensure every defined function in `mod` that can reach `julia.safepoint` (and every
+direct call to one) has memory effects that allow reading and writing `inaccessiblemem`.
+
+During AD and optimization, Enzyme marks pure Julia callees (including math routines
+and functions whose only side effect is `julia.safepoint`) `readonly` / `readnone` so
+LICM, DCE, and caching analyses can optimize across them. Julia's `LateLowerGCFrame`,
+however, treats any `onlyReadsMemory()` or `onlyAccessesArgPointees()` (`readonly` /
+`readnone` / `argmemonly`) callee or call site as a non-safepoint and omits GC roots
+across it. Running this pass immediately before `LateLowerGCFrame` restores
+`inaccessiblemem: readwrite` on functions that can reach `julia.safepoint` (preserving
+read-only / argmem-only effects on user memory on LLVM 16+).
+"""
+function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
+    haskey(mod.functions, "julia.safepoint") || return false
+    todo = LLVM.Function[mod.functions["julia.safepoint"]]
+    done = Set{LLVM.Function}()
+    changed = false
+    while !isempty(todo)
+        cur = pop!(todo)
+        cur in done && continue
+        push!(done, cur)
+
+        changed |= add_safepoint_memory_effects!(cur)
+
+        work = LLVM.Value[cur]
+        while !isempty(work)
+            v = pop!(work)
+            for u in v.uses
+                usr = u.user
+                if usr isa LLVM.CallBase && LLVM.called_operand(usr) == v
+                    changed |= add_safepoint_memory_effects!(usr)
+                    caller = usr.parent.parent
+                    caller in done || push!(todo, caller)
+                elseif usr isa LLVM.ConstantExpr &&
+                        (usr.opcode == LLVM.Opcode.BitCast || usr.opcode == LLVM.Opcode.AddrSpaceCast)
+                    push!(work, usr)
+                end
+            end
+        end
+    end
+    return changed
+end
+
+PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
+
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
         add!(mpm, FunctionPassManager()) do fpm
@@ -524,6 +588,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         end
         add!(mpm, VerifierPass())
         add!(mpm, RemoveNIPass())
+        add!(mpm, PreserveSafepointEffectsPass())
         add!(mpm, FunctionPassManager()) do fpm
             if RETURN_ROOTS_ATTRIBUTE
                 add!(fpm, MarkReturnRootsPass())
@@ -696,6 +761,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, RestoreAllocaType())
         register!(pb, MarkReturnRootsPass())
+        register!(pb, PreserveSafepointEffectsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
