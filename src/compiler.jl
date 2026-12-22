@@ -995,7 +995,7 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     bytes = constant_bytes(fields[payload_idx + 1])
     bytes === nothing && return nothing
     length(bytes) == sizeof(T) || return nothing
-    return Some{Any}(reinterpret(T, bytes)[1])
+    return Some{Any}(GC.@preserve bytes ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, pointer(bytes)))
 end
 
 """
