@@ -26,7 +26,7 @@ concurrency:
 jobs:
   test:
     timeout-minutes: 120
-    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ matrix.libEnzyme }} libEnzyme - assertions=${{ matrix.assertions }} llvm_args=${{ matrix.llvm_args }} - GPUCompiler=${{ matrix.gpucompiler || 'default' }} - ${{ github.event_name }}
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ matrix.libEnzyme }} libEnzyme - assertions=${{ matrix.assertions }} llvm_args=${{ matrix.llvm_args }} - GPUCompiler=${{ matrix.gpucompiler || 'default' }} - LLVM=${{ matrix.llvm || 'default' }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
     # Enzyme does not support Julia 1.14 yet, so its jobs show progress without blocking PRs.
     # They use the 1.14 nightly, which has fixes that 1.14.0-beta2 lacks (JuliaLang/julia#65588).
@@ -50,10 +50,12 @@ jobs:
           - default
         assertions:
           - false
-        # A one-value dimension so that the `include:` entries below which only differ in
-        # `gpucompiler` overwrite a base value, and therefore add jobs instead of being
-        # merged into (and silently repurposing) the matching default combination.
+        # One-value dimensions so that the `include:` entries below which only differ in
+        # `gpucompiler` or `llvm` overwrite a base value, and therefore add jobs instead
+        # of being merged into (and silently repurposing) the matching default combination.
         gpucompiler:
+          - default
+        llvm:
           - default
         libEnzyme: [local, packaged]
         exclude:
@@ -121,6 +123,25 @@ jobs:
             version: '1.12'
             assertions: false
             gpucompiler: '1'
+          # LLVM.jl 9.x compatibility path (the default resolves to 10.x).
+          - os: ubuntu-24.04
+            arch: default
+            libEnzyme: packaged
+            version: '1.10'
+            assertions: false
+            llvm: '9'
+          - os: ubuntu-24.04
+            arch: default
+            libEnzyme: packaged
+            version: '1.12'
+            assertions: false
+            llvm: '9'
+          - os: ubuntu-24.04
+            arch: default
+            libEnzyme: packaged
+            version: '1.13'
+            assertions: false
+            llvm: '9'
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -177,6 +198,17 @@ jobs:
         env:
           JULIA_PKG_SERVER_REGISTRY_PREFERENCE: eager
           JULIA_PKG_PRECOMPILE_AUTO: "false"
+      - name: Pin LLVM to v9
+        if: ${{ matrix.llvm == '9' }}
+        shell: julia --color=yes --project=. {0}
+        run: |
+          using Pkg
+          Pkg.add(PackageSpec(; name = "LLVM", version = "9"))
+          Pkg.pin("LLVM")
+          Pkg.status()
+        env:
+          JULIA_PKG_SERVER_REGISTRY_PREFERENCE: eager
+          JULIA_PKG_PRECOMPILE_AUTO: "false"
       - name: Build libEnzyme
         if: ${{ matrix.libEnzyme == 'local' && matrix.os != 'macOS-latest'}}
         id: build_libenzyme
@@ -205,6 +237,14 @@ jobs:
           v = pkgversion(GPUCompiler)
           @info "Resolved GPUCompiler" v
           v < v"2" || error("GPUCompiler pin did not hold: resolved $v")
+      - name: Check LLVM pin held
+        if: ${{ matrix.llvm == '9' }}
+        shell: julia --color=yes --project=. {0}
+        run: |
+          using LLVM
+          v = pkgversion(LLVM)
+          @info "Resolved LLVM" v
+          v < v"10" || error("LLVM pin did not hold: resolved $v")
       - name: "Set test arguments"
         shell: bash
         run: |

@@ -268,7 +268,7 @@ end
 end
 
 @testset "set_readonly keeps every location" begin
-    MemoryEffects = Enzyme.Compiler.LLVM.MemoryEffects
+    MemoryEffects = Enzyme.Compiler.MemoryEffects
     RO = Enzyme.Compiler.set_readonly(MemoryEffects(:readwrite))
     @test RO == MemoryEffects(:read)
 end

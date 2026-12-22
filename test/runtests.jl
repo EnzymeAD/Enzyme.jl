@@ -57,6 +57,22 @@ function test_worker(name)
     end
 end
 
+# On LLVM.jl 9, route test files referencing `LLVM` through `LLVMCompat.include_compat`
+# so tests written in LLVM.jl 10's API run unmodified on both LLVM majors.
+if !Enzyme.HAS_LLVM_10
+    for (k, ex) in testsuite
+        if Meta.isexpr(ex, :call, 2) && ex.args[1] === :include
+            path = ex.args[2]
+            if occursin("LLVM", read(path, String))
+                testsuite[k] = quote
+                    import Enzyme
+                    Enzyme.LLVMCompat.include_compat(@__MODULE__, $path)
+                end
+            end
+        end
+    end
+end
+
 const init_code = quote end
 
 @info "Testing against" Enzyme_jll.libEnzyme

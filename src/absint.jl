@@ -1290,7 +1290,7 @@ function abs_cstring(@nospecialize(arg::LLVM.Value))::Tuple{Bool, String}
     if larg !== nothing
         # drop the last character, the terminating NUL of a C string
         if isstring(larg)
-            str = String(larg)
+            str = Enzyme.HAS_LLVM_10 ? String(larg) : Enzyme.LLVMCompat.constant_string(larg)
             return (true, String(codeunits(str)[1:(end - 1)]))
         elseif isa(larg, LLVM.ConstantArray) && larg.value_type.element_type == LLVM.IntType(8)
             return (true, String(map(Base.Fix1(convert, UInt8), collect(larg.elements)[1:(end - 1)])))

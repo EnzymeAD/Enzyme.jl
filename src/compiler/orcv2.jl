@@ -1,6 +1,11 @@
 module JIT
 
-using LLVM, LLVM.IR, LLVM.ORC
+import ...Enzyme
+@static if Enzyme.HAS_LLVM_10
+    using LLVM, LLVM.IR, LLVM.ORC
+else
+    using LLVM, ...LLVMCompat.IR, ...LLVMCompat.ORC
+end
 using Libdl
 import LLVM: TargetMachine
 
@@ -291,7 +296,7 @@ function get_trampoline(job)
 
             prepare!(mod)
             tsm = move_to_threadsafe(mod)
-            dispose(mod)
+            Enzyme.HAS_LLVM_10 && dispose(mod)
 
             emit!(lljit.ir_compile_layer, mr, tsm)
         end

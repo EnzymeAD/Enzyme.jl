@@ -8,29 +8,62 @@
 function unsafe_to_pointer end
 export unsafe_to_pointer
 
-# the IR of `unsafe_to_pointer`, for `generate_llvmcall`
-function unsafe_to_pointer_ir(builder, obj)
-    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
-    T_derived = LLVM.PointerType(T_jlvalue, 11)
-    T_ptr = LLVM.PointerType(T_jlvalue)
-    ft = LLVM.FunctionType(T_ptr, [T_derived])
-    mod = LLVM.Interop.current_module(builder)
-    pointer_from_objref = LLVM.Function(mod, "julia.pointer_from_objref", ft)
-    push!(pointer_from_objref.return_attributes, LLVM.EnumAttribute(:nonnull))
+@static if HAS_LLVM_10
+    # the IR of `unsafe_to_pointer`, for `generate_llvmcall`
+    function unsafe_to_pointer_ir(builder, obj)
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_derived = LLVM.PointerType(T_jlvalue, 11)
+        T_ptr = LLVM.PointerType(T_jlvalue)
+        ft = LLVM.FunctionType(T_ptr, [T_derived])
+        mod = LLVM.Interop.current_module(builder)
+        pointer_from_objref = LLVM.Function(mod, "julia.pointer_from_objref", ft)
+        push!(pointer_from_objref.return_attributes, LLVM.EnumAttribute(:nonnull))
 
-    f = LLVM.Interop.current_function(builder)
-    f.memory_effects = LLVM.MemoryEffects(:none)
+        f = LLVM.Interop.current_function(builder)
+        f.memory_effects = LLVM.MemoryEffects(:none)
 
-    c = LLVM.addrspacecast!(builder, obj, T_derived)
-    r = LLVM.call!(builder, ft, pointer_from_objref, [c])
-    # before Julia 1.12, `Ptr` is passed as an integer
-    T_ret = f.function_type.return_type
-    return T_ret isa LLVM.IntegerType ? LLVM.ptrtoint!(builder, r, T_ret) : r
+        c = LLVM.addrspacecast!(builder, obj, T_derived)
+        r = LLVM.call!(builder, ft, pointer_from_objref, [c])
+        # before Julia 1.12, `Ptr` is passed as an integer
+        T_ret = f.function_type.return_type
+        return T_ret isa LLVM.IntegerType ? LLVM.ptrtoint!(builder, r, T_ret) : r
+    end
+
+    # `val` is passed boxed (`Tuple{Any}`), so that the pointer is taken at run time
+    @eval @inline unsafe_to_pointer(@nospecialize(val::Type)) =
+        $(LLVM.Interop.generate_llvmcall(unsafe_to_pointer_ir, Ptr{Cvoid}, Tuple{Any}, :val))
+elseif VERSION >= v"1.12-"
+    @inline function unsafe_to_pointer(@nospecialize(val::Type))
+        return Core.Intrinsics.llvmcall(
+            (
+                """
+                declare nonnull ptr @julia.pointer_from_objref(ptr addrspace(11))
+
+                define ptr @f(ptr addrspace(10) %obj) readnone alwaysinline {
+                    %c = addrspacecast ptr addrspace(10) %obj to ptr addrspace(11)
+                    %r = call ptr @julia.pointer_from_objref(ptr addrspace(11) %c)
+                    ret ptr %r
+                }
+                """, "f",
+            ), Ptr{Cvoid}, Tuple{Any}, val,
+        )
+    end
+else
+    let ity = "i$(8 * sizeof(Int))"
+        ir = """
+        declare nonnull {}* @julia.pointer_from_objref({} addrspace(11)*)
+
+        define $ity @f({} addrspace(10)* %obj) readnone alwaysinline {
+            %c = addrspacecast {} addrspace(10)* %obj to {} addrspace(11)*
+            %r = call {}* @julia.pointer_from_objref({} addrspace(11)* %c)
+            %e = ptrtoint {}* %r to $ity
+            ret $ity %e
+        }
+        """
+        @eval @inline unsafe_to_pointer(@nospecialize(val::Type)) =
+            Base.llvmcall(($ir, "f"), Ptr{Cvoid}, Tuple{Any}, val)
+    end
 end
-
-# `val` is passed boxed (`Tuple{Any}`), so that the pointer is taken at run time
-@eval @inline unsafe_to_pointer(@nospecialize(val::Type)) =
-    $(LLVM.Interop.generate_llvmcall(unsafe_to_pointer_ir, Ptr{Cvoid}, Tuple{Any}, :val))
 
 
 @inline is_concrete_tuple(x::Type{T2}) where {T2} =

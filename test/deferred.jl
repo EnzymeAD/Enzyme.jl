@@ -45,7 +45,7 @@ function deferred_kernel_ir(f, tt)
         mod, meta = GPUCompiler.compile(:llvm, job)
         LLVM.verify(mod)
         ir = string(mod)
-        LLVM.dispose(mod)
+        Enzyme.HAS_LLVM_10 && LLVM.dispose(mod)
         ir
     end
 end

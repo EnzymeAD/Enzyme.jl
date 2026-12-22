@@ -52,7 +52,12 @@ using ScopedValues: @with
 import EnzymeCore
 import EnzymeCore: EnzymeRules, ABI, FFIABI, DefaultABI
 
-using LLVM, LLVM.IR, LLVM.Build, LLVM.Passes, GPUCompiler, Libdl
+@static if Enzyme.HAS_LLVM_10
+    using LLVM, LLVM.IR, LLVM.Build, LLVM.Passes
+else
+    using LLVM, ..LLVMCompat.IR, ..LLVMCompat.Build, ..LLVMCompat.Passes
+end
+using GPUCompiler, Libdl
 import Enzyme_jll
 
 import GPUCompiler: CompilerJob, compile, safe_name
@@ -8525,7 +8530,7 @@ const cache_lock = ReentrantLock()
             mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
             obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
             # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
-            LLVM.dispose(mod)
+            Enzyme.HAS_LLVM_10 && LLVM.dispose(mod)
             if obj.adjoint isa Ptr{Nothing}
                 autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
             end
