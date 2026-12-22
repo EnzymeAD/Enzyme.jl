@@ -845,14 +845,14 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
         data = open(flib, "r") do io
             lib = only(readmeta(io))
             sections = Sections(lib)
-            llvmbc = nothing
+            llvmbc::Union{Nothing, Vector{UInt8}} = nothing
             for s in sections
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), s)
                 end
                 sn = section_name(s)
                 if sn == ".llvmbc" || sn == "__LLVM,__bundle"
-                    llvmbc = read(s)
+                    llvmbc = read(s)::Vector{UInt8}
                     break
                 end
             end
@@ -1441,19 +1441,19 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-                offset, start = generic_method_offsets[dest.name]
+                gmo_offset, gmo_start = generic_method_offsets[dest.name]
                 # Add 1 to account for function being first arg
-                legal, flibty, byref = abs_typeof(inst.operands[offset + 1], enzyme_ctx)
+                legal, flibty, byref = abs_typeof(inst.operands[gmo_offset + 1], enzyme_ctx)
                 if legal
                     tys = Union{Type, Core.TypeofVararg}[flibty]
-                    for op in @view inst.arguments[(start + 1):end]
+                    for op in @view inst.arguments[(gmo_start + 1):end]
                         legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                         if !legal
                             typ = Any
                         end
                         push!(tys, typ)
                     end
-                    legal, flib = absint(inst.operands[offset + 1], enzyme_ctx)
+                    legal, flib = absint(inst.operands[gmo_offset + 1], enzyme_ctx)
                     flib = unbind(flib)
                     if legal && isa(flib, Core.MethodInstance)
                         if !Base.isvarargtype(flib.specTypes.parameters[end])
@@ -1566,19 +1566,19 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
         end
         dest = dest.operands[1]
         if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-            offset, start = generic_method_offsets[dest.name]
+            gmo_offset, gmo_start = generic_method_offsets[dest.name]
 
-            legal, flibty, byref = abs_typeof(inst.operands[offset], enzyme_ctx)
+            legal, flibty, byref = abs_typeof(inst.operands[gmo_offset], enzyme_ctx)
             if legal
                 tys = Union{Type, Core.TypeofVararg}[flibty]
-                for op in @view inst.arguments[start:end]
+                for op in @view inst.arguments[gmo_start:end]
                     legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                     if !legal
                         typ = Any
                     end
                     push!(tys, typ)
                 end
-                legal, flib = absint(inst.operands[offset + 1], enzyme_ctx)
+                legal, flib = absint(inst.operands[gmo_offset + 1], enzyme_ctx)
                 flib = unbind(flib)
                 if legal && isa(flib, Core.MethodInstance)
                     if !Base.isvarargtype(flib.specTypes.parameters[end])

@@ -2903,7 +2903,7 @@ function propagate_returned!(mod::LLVM.Module)
                     end
                     if hasUse
                         changed = true
-                        push!(next, un.parent.parent.name)
+                        push!(next, (un::LLVM.Instruction).parent.parent.name::String)
                         LLVM.replace_uses!(un, un.operands[argn])
                     end
                 else
@@ -2936,7 +2936,7 @@ function propagate_returned!(mod::LLVM.Module)
             todo = LLVM.CallInst[]
             for u in fn.uses
                 un = u.user
-                push!(next, un.parent.parent.name)
+                push!(next, (un::LLVM.Instruction).parent.parent.name::String)
             end
             delete_writes_into_removed_args(fn, toremove, keepret)
             nm = fn.name
@@ -3683,7 +3683,7 @@ function remove_alwaysinline_roots!(mod::LLVM.Module)
         end
 
         B = IRBuilder()
-        to_rewrite = []
+        to_rewrite = Tuple{LLVM.CallInst, Vector{LLVM.Value}, Vector{LLVM.OperandBundle}}[]
 
         for bb in f.blocks, inst in bb.instructions
             if isa(inst, LLVM.CallInst)

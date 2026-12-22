@@ -1292,7 +1292,12 @@ end
 @inline function bc_or_array_or_number_ty(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return all(Base.Fix2(bc_or_array_or_number_ty, midnothing), Ty.parameters[4].parameters)
+        argsT = Ty.parameters[4]
+        argsT isa DataType || return false
+        for p in argsT.parameters
+            bc_or_array_or_number_ty(p, midnothing) || return false
+        end
+        return true
     else
         return Ty <: AbstractArray || Ty <: Number || Ty <: Base.RefValue
     end
@@ -1301,7 +1306,12 @@ end
 @inline function has_array(@nospecialize(Ty::Type), midnothing::Bool = true)::Bool
     if (midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing}) ||
             (!midnothing && Ty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
-        return any(Base.Fix2(has_array, midnothing), Ty.parameters[4].parameters)
+        argsT = Ty.parameters[4]
+        argsT isa DataType || return false
+        for p in argsT.parameters
+            has_array(p, midnothing) && return true
+        end
+        return false
     else
         return Ty <: AbstractArray
     end
@@ -1437,8 +1447,8 @@ else
     struct broadcast_rewriter
         ret::Core.Compiler.Future{CallMeta}
         ElType::Core.Compiler.Future{Type}
-        fargs::Vector{Any}
-        argtypes
+        fargs::Union{Nothing, Vector{Any}}
+        argtypes::Vector{Any}
         si::StmtInfo
         vtypes::Any
         max_methods::Int
