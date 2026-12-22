@@ -622,10 +622,10 @@ export typed_fieldtype
 export typed_fieldcount
 export typed_fieldoffset
 
-# Format cold diagnostic strings in the active compilation world (`enzyme_world_if_active()`,
-# falling back to the caller's TLS world) so cold error/debug paths neither record static
-# backedges on `Base.show(::IO, ::Type)` / `Base.show_backtrace` nor escape the compilation
-# world. Uses `Core._call_in_world_total` inside `@generated` pure contexts where
+# Format cold diagnostic strings in an explicit `world` (or the caller's TLS world when
+# `world === nothing`) so cold error/debug paths neither record static backedges on
+# `Base.show(::IO, ::Type)` / `Base.show_backtrace` nor escape the compilation world.
+# Uses `Core._call_in_world_total` inside `@generated` pure contexts where
 # `Base.invoke_in_world` does not switch worlds.
 @inline function _call_in_world(world::UInt, f, args...)
     return if ccall(:jl_is_in_pure_context, Bool, ())
@@ -634,14 +634,12 @@ export typed_fieldoffset
         Base.invoke_in_world(world, f, args...)
     end
 end
-@inline function _diagnostic_world()::UInt
-    w = enzyme_world_if_active()
-    return w === nothing ? ccall(:jl_get_tls_world_age, UInt, ()) : w
-end
-@noinline _safe_string(@nospecialize(x))::String =
-    _call_in_world(_diagnostic_world(), string, x)::String
-@noinline _safe_show_backtrace(@nospecialize(bt))::String =
-    _call_in_world(_diagnostic_world(), sprint, Base.Fix2(Base.show_backtrace, bt))::String
+@inline _resolve_world(world::UInt)::UInt = world
+@inline _resolve_world(::Nothing)::UInt = ccall(:jl_get_tls_world_age, UInt, ())
+@noinline _safe_string(world::Union{UInt, Nothing}, @nospecialize(x))::String =
+    _call_in_world(_resolve_world(world), string, x)::String
+@noinline _safe_show_backtrace(world::Union{UInt, Nothing}, @nospecialize(bt))::String =
+    _call_in_world(_resolve_world(world), sprint, Base.Fix2(Base.show_backtrace, bt))::String
 
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
@@ -730,7 +728,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     ) #=error=#
     world = enzyme_world_if_active()
 
-    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$(_safe_string(enzymejl_parmtype)) enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
+    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$(_safe_string(world, enzymejl_parmtype)) enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
     ir = string(fn)
     bt = nothing
     if btval !== nothing

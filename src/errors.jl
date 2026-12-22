@@ -1073,6 +1073,7 @@ function julia_error(
     )::LLVM.API.LLVMValueRef
     bt = nothing
     ir = nothing
+    err_world = enzyme_ctx === nothing ? nothing : enzyme_ctx.world
     if val != C_NULL
         val = LLVM.Value(val)
         if isa(val, LLVM.Instruction)
@@ -1124,7 +1125,7 @@ function julia_error(
                 end
                 print(io, '\n', msg, '\n')
                 if bt !== nothing
-                    print(io, _safe_show_backtrace(bt))
+                    print(io, _safe_show_backtrace(err_world, bt))
                     println(io)
                 end
             end
@@ -1178,10 +1179,10 @@ function julia_error(
             if legal
                 obj0 = obj
                 obj = unbind(obj)
-                println(io, "\nValue of type: ", _safe_string(Core.Typeof(obj)))
-                println(io, " of value    : ", _safe_string(obj))
+                println(io, "\nValue of type: ", _safe_string(err_world, Core.Typeof(obj)))
+                println(io, " of value    : ", _safe_string(err_world, obj))
                 if obj0 isa Core.Binding
-                    println(io, " binding     : ", _safe_string(obj0))
+                    println(io, " binding     : ", _safe_string(err_world, obj0))
                 end
                 println(io)
             end
@@ -1195,7 +1196,7 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                print(io, _safe_show_backtrace(bt))
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
         end
@@ -1248,13 +1249,13 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                print(io, _safe_show_backtrace(bt))
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
             pscope = parent_scope(val)::LLVM.Function
             mi, rt = enzyme_custom_extract_mi(pscope, false) #=error=#
             if mi !== nothing
-                println(io, "within ", _safe_string(mi))
+                println(io, "within ", _safe_string(err_world, mi))
             end
         end
 
@@ -1558,13 +1559,13 @@ function julia_error(
                 end
 
                 badval = if legal2
-                    sv = _safe_string(obj) * " of type" * " " * _safe_string(TT)
+                    sv = _safe_string(err_world, obj) * " of type" * " " * _safe_string(err_world, TT)
                     if obj0 isa Core.Binding
-                        sv = sv * " binded at " * _safe_string(obj0)
+                        sv = sv * " binded at " * _safe_string(err_world, obj0)
                     end
                     sv
                 else
-                    "Unknown object of type" * " " * _safe_string(TT)
+                    "Unknown object of type" * " " * _safe_string(err_world, TT)
                 end
                 @assert !illegal
                 illegalVal = cur
