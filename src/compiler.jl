@@ -929,11 +929,13 @@ end
 # The bytes of the constant `c`, an array of `i8`.
 function constant_bytes(c::LLVM.Constant)::Union{Vector{UInt8}, Nothing}
     T = c.value_type
-    isa(T, LLVM.ArrayType) && T.element_type == LLVM.Int8Type() || return nothing
-    isa(c, LLVM.ConstantAggregateZero) && return zeros(UInt8, T.length)
+    isa(T, LLVM.ArrayType) || return nothing
+    T.element_type == LLVM.Int8Type() || return nothing
+    len = T.length
+    isa(c, LLVM.ConstantAggregateZero) && return zeros(UInt8, len)
     isa(c, LLVM.ConstantDataArray) || return nothing
-    bytes = Vector{UInt8}(undef, T.length)
-    for i in 1:T.length
+    bytes = Vector{UInt8}(undef, len)
+    for i in 1:len
         b = LLVM.Value(LLVM.API.LLVMGetElementAsConstant(c, i - 1))
         isa(b, LLVM.ConstantInt) || return nothing
         bytes[i] = convert(UInt8, convert(UInt, b))
@@ -958,15 +960,18 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
             init.opcode in (LLVM.API.LLVMAddrSpaceCast, LLVM.API.LLVMBitCast)
         init = init.operands[1]
     end
-    isa(init, LLVM.ConstantExpr) && init.opcode == LLVM.API.LLVMGetElementPtr || return nothing
+    isa(init, LLVM.ConstantExpr) || return nothing
+    init.opcode == LLVM.API.LLVMGetElementPtr || return nothing
     ops = init.operands
     length(ops) == 3 || return nothing
     box = ops[1]
-    isa(box, LLVM.GlobalVariable) && isa(ops[3], LLVM.ConstantInt) || return nothing
+    isa(box, LLVM.GlobalVariable) || return nothing
+    idx_val = ops[3]
+    isa(idx_val, LLVM.ConstantInt) || return nothing
     boxinit = box.initializer
     isa(boxinit, LLVM.ConstantStruct) || return nothing
     fields = boxinit.operands
-    payload_idx = convert(Int, ops[3])
+    payload_idx = convert(Int, idx_val)
     payload_idx >= 1 && payload_idx < length(fields) || return nothing
     header = fields[payload_idx]
     isa(header, LLVM.ConstantInt) || return nothing
@@ -991,11 +996,14 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     end
     T === nothing && return nothing
     T = something(T)
-    isa(T, DataType) && isbitstype(T) || return nothing
-    bytes = constant_bytes(fields[payload_idx + 1])
+    isa(T, DataType) || return nothing
+    isbitstype(T) || return nothing
+    payload = fields[payload_idx + 1]
+    isa(payload, LLVM.Constant) || return nothing
+    bytes = constant_bytes(payload)
     bytes === nothing && return nothing
     length(bytes) == sizeof(T) || return nothing
-    return Some{Any}(GC.@preserve bytes ccall(:jl_new_bits, Any, (Any, Ptr{Cvoid}), T, pointer(bytes)))
+    return Some{Any}(Base.inferencebarrier(reinterpret)(T, bytes)[1])
 end
 
 """
