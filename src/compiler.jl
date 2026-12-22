@@ -2440,6 +2440,61 @@ function julia_undef_value_for_type(
     throw(AssertionError("Unknown type to val: $(Ty)"))
 end
 
+@static if VERSION >= v"1.11"
+    function emit_genericmemory_header_init!(
+            B::LLVM.IRBuilder,
+            @nospecialize(mem::LLVM.CallInst);
+            init_len::Bool = true,
+            init_ptr::Bool = true,
+        )::Nothing
+        # Pooled `GenericMemory` allocations via `julia.gc_alloc_obj` have header
+        # `{ size_t length; void *ptr; }` with inline data at offset 16
+        # (`JL_SMALL_BYTE_ALIGNMENT`). If GC runs during a subsequent allocation
+        # before Julia writes the header:
+        # 1. `jl_genericmemory_how(m)` checks `m->ptr == (char*)m + 16`; stale
+        #    pool bytes fall through to `jl_genericmemory_data_owner_field(m)` and
+        #    can be marked as `JL_GENERICMEMORY_STRINGOWNED`, segfaulting in
+        #    `gc_try_claim_and_push` / `gc_mark_outrefs`.
+        # 2. `gc_mark_outrefs` reads `m->length` to scan pointer/boxed elements
+        #    and account bytes.
+        # Emit single-thread atomic release stores so LLVM DSE cannot eliminate
+        # them before the intervening allocation safepoint.
+        sz_ty = mem.operands[2].value_type
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        derived = if mem.value_type.addrspace == Derived
+            mem
+        else
+            addrspacecast!(B, mem, LLVM.PointerType(T_jlvalue, Derived))
+        end
+
+        if init_len
+            len_ptr = bitcast!(B, derived, LLVM.PointerType(sz_ty, Derived))
+            st_len = store!(B, LLVM.ConstantInt(sz_ty, 0), len_ptr)
+            st_len.alignment = sizeof(Ptr{Cvoid})
+            st_len.ordering = LLVM.AtomicOrdering.Release
+            st_len.syncscope = LLVM.SyncScope("singlethread")
+            st_len.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
+        end
+
+        if init_ptr
+            T_int8 = LLVM.Int8Type()
+            T_ptr = LLVM.PointerType(T_int8)
+            objref = emit_pointerfromobjref!(B, derived)
+            objref_i8 = bitcast!(B, objref, T_ptr)
+            inline_data = inbounds_gep!(B, T_int8, objref_i8, LLVM.Value[LLVM.ConstantInt(sz_ty, 16)])
+            derived_i8 = bitcast!(B, derived, LLVM.PointerType(T_int8, Derived))
+            ptr_field_i8 = inbounds_gep!(B, T_int8, derived_i8, LLVM.Value[LLVM.ConstantInt(sz_ty, sizeof(Ptr{Cvoid}))])
+            ptr_field = bitcast!(B, ptr_field_i8, LLVM.PointerType(T_ptr, Derived))
+            st_ptr = store!(B, inline_data, ptr_field)
+            st_ptr.alignment = sizeof(Ptr{Cvoid})
+            st_ptr.ordering = LLVM.AtomicOrdering.Release
+            st_ptr.syncscope = LLVM.SyncScope("singlethread")
+            st_ptr.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
+        end
+        return nothing
+    end
+end
+
 # If count is nothing, it represents that we have an allocation of one of `Ty`. If it is a tuple LLVM values, it represents {the total size in bytes, the aligned size of each element}
 function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType), @nospecialize(prev::LLVM.Value), @nospecialize(count::Union{Nothing, Tuple{LLVM.Value, LLVM.ConstantInt}}))::Nothing
     if Base.datatype_pointerfree(Ty)
@@ -2487,6 +2542,17 @@ function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType),
             st_len.syncscope = LLVM.SyncScope("singlethread")
             st_len.metadata["enzymejl_atomicgc"] = LLVM.MDNode(LLVM.Metadata[])
             return
+        end
+
+        @static if VERSION >= v"1.11"
+            if Ty <: GenericMemory
+                @assert count === nothing
+                @assert isa(prev, LLVM.CallInst)
+                nm = (prev.called_operand::LLVM.Function).name
+                @assert nm == "julia.gc_alloc_obj" || nm == "jl_gc_alloc_typed" || nm == "ijl_gc_alloc_typed"
+                emit_genericmemory_header_init!(B, prev; init_len = true, init_ptr = true)
+                return
+            end
         end
 
         if fieldcount(Ty) == 0
@@ -2670,12 +2736,13 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
     if Base.datatype_pointerfree(Ty)
         return
     end
-    @static if VERSION >= v"1.11"
-        if Ty <: GenericMemory
-            # TODO throw(AssertionError("What the heck is happening, why are we gc.alloca'ing memory, $(string(V)) $Ty"))
-            return
-        end
-    end
+
+    # On Julia 1.13.4+/1.14 (julia#60924), `Core.svec` and pooled `GenericMemory`
+    # attach `"julia.gc_alloc_zeroinit"(header_size, ...)` (or no bundle at all
+    # for pointerfree-element `GenericMemory`), which only zeroes the inline data
+    # array and leaves the header fields (`svec->length`, or `mem->length` and
+    # `mem->ptr`) uninitialized across subsequent allocations.
+    needs_header_init = Ty == Core.SimpleVector || (@static VERSION >= v"1.11" ? (Ty <: GenericMemory) : false)
 
     if mode == API.DEM_ForwardMode && (used || idx != 0)
         # Zero any jlvalue_t inner elements of preceding allocation.
@@ -2693,15 +2760,12 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
 
         # Reverse mode will do similarly, except doing the shadow first
         prev = LLVM.Instruction(prev)
-        # On Julia 1.13.4+/1.14 (julia#60924), `Core.svec` attaches
-        # `"julia.gc_alloc_zeroinit"(sizeof(jl_svec_t), ...)` which only zeroes
-        # the data array starting at offset `sizeof(Ptr{Cvoid})`, leaving
-        # `svec->length` at offset 0 uninitialized across the shadow allocation.
-        if Ty == Core.SimpleVector || !has_gc_zeroing_bundle(prev)
-            B = LLVM.IRBuilder()
-            position!(B, LLVM.after(prev))
+        if needs_header_init || !has_gc_zeroing_bundle(prev)
+            @dispose B = LLVM.IRBuilder() begin
+                position!(B, LLVM.after(prev))
 
-            create_recursive_stores(B, Ty, prev, count)
+                create_recursive_stores(B, Ty, prev, count)
+            end
         end
     end
     if (mode == API.DEM_ReverseModePrimal || mode == API.DEM_ReverseModeCombined) && used
@@ -2724,14 +2788,211 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
         #   store orig[0] = jlvaluet
         #
         # Julia could decide to dead store eliminate the memset (not being read before the store of jlvaluet'), resulting in an error
-        if Ty == Core.SimpleVector || !has_gc_zeroing_bundle(V)
-            B = LLVM.IRBuilder()
-            position!(B, LLVM.after(V))
+        if needs_header_init || !has_gc_zeroing_bundle(V)
+            @dispose B = LLVM.IRBuilder() begin
+                position!(B, LLVM.after(V))
 
-            create_recursive_stores(B, Ty, V, count)
+                create_recursive_stores(B, Ty, V, count)
+            end
+        end
+    elseif (
+            mode == API.DEM_ReverseModePrimal ||
+                mode == API.DEM_ReverseModeCombined ||
+                mode == API.DEM_ReverseModeGradient
+        ) && idx != 0 && prev != C_NULL
+        # Even when the primal allocation is unused (or in gradient/split mode),
+        # batched shadow allocations (width > 1) are emitted back-to-back, so the
+        # preceding shadow allocation is live across `V`.
+        prev = LLVM.Instruction(prev)
+        if needs_header_init || !has_gc_zeroing_bundle(prev)
+            @dispose B = LLVM.IRBuilder() begin
+                position!(B, LLVM.before(V))
+
+                create_recursive_stores(B, Ty, prev, count)
+            end
         end
     end
 
+    return nothing
+end
+
+function is_non_safepoint_inst(@nospecialize(inst::LLVM.Instruction), @nospecialize(term::LLVM.Instruction))::Bool
+    inst == term && return false
+    if isa(inst, LLVM.CallInst)
+        fn = inst.called_operand
+        isa(fn, LLVM.Function) || return false
+        nm = fn.name
+        return startswith(nm, "llvm.") ||
+            nm == "julia.pointer_from_objref" ||
+            nm == "julia.gc_loaded" ||
+            nm == "julia.gc_preserve_begin" ||
+            nm == "julia.gc_preserve_end" ||
+            nm == "julia.typeof" ||
+            nm == "julia.write_barrier" ||
+            nm == "julia.object_write_barrier" ||
+            startswith(nm, "julia.field_write_barrier")
+    end
+    return !isa(inst, LLVM.InvokeInst) && !isa(inst, LLVM.CallBrInst)
+end
+
+function fixup_gc_alloc_init!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothing
+    for fn in mod.functions
+        isempty(fn.blocks) && continue
+        for bb in fn.blocks
+            term = bb.terminator
+            term === nothing && continue
+            # Pass 1: In reverse mode, Enzyme emits `zeroKnownAllocation`'s `llvm.memset`
+            # right after `shadow_alloc_rewrite` returns, which places the zeroing memset
+            # AFTER our `!enzymejl_atomicgc` header stores (clobbering e.g. `GenericMemory`'s
+            # `m->ptr = m + 16` back to NULL). Move any such immediate zero-memset BEFORE
+            # the atomic header stores so that `memset` runs first and the atomic header
+            # initialization always wins (and DSE can trim the redundant header bytes of
+            # the memset).
+            insts = collect(bb.instructions)
+            changed = false
+            for i in 1:length(insts)
+                ci = insts[i]
+                isa(ci, LLVM.CallInst) || continue
+                cf = ci.called_operand
+                isa(cf, LLVM.Function) || continue
+                nm = cf.name
+                if nm != "julia.gc_alloc_obj" && nm != "jl_gc_alloc_typed" && nm != "ijl_gc_alloc_typed"
+                    continue
+                end
+                i < length(insts) || continue
+                first_after = insts[i + 1]
+                has_atomic_init = false
+                skipped = Set{LLVM.Value}()
+                j = i + 1
+                while j <= length(insts)
+                    cur = insts[j]
+                    if isa(cur, LLVM.StoreInst) && haskey(cur.metadata, "enzymejl_atomicgc")
+                        has_atomic_init = true
+                        push!(skipped, cur)
+                        j += 1
+                    elseif isa(cur, LLVM.AddrSpaceCastInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.GetElementPtrInst)
+                        push!(skipped, cur)
+                        j += 1
+                    elseif isa(cur, LLVM.CallInst)
+                        callee = cur.called_operand
+                        if isa(callee, LLVM.Function)
+                            cnm = callee.name
+                            if cnm == "julia.pointer_from_objref"
+                                push!(skipped, cur)
+                                j += 1
+                                continue
+                            elseif (at = get(callee.function_attributes, "enzyme_math", nothing)) !== nothing &&
+                                    at.value == "enzyme_zerotype"
+                                has_atomic_init = true
+                                push!(skipped, cur)
+                                j += 1
+                                continue
+                            elseif has_atomic_init && startswith(cnm, "llvm.memset.")
+                                # Check destination is `ci` (possibly through a skipped bitcast/addrspacecast),
+                                # fill value is 0, and length does not depend on any skipped instruction.
+                                dst = cur.operands[1]
+                                dst_casts = LLVM.Instruction[]
+                                while (isa(dst, LLVM.BitCastInst) || isa(dst, LLVM.AddrSpaceCastInst)) && dst in skipped
+                                    push!(dst_casts, dst)
+                                    dst = dst.operands[1]
+                                end
+                                val = cur.operands[2]
+                                len = cur.operands[3]
+                                if dst == ci && isa(val, LLVM.ConstantInt) && convert(Int, val) == 0 && !(len in skipped)
+                                    for cast_inst in reverse(dst_casts)
+                                        API.moveBefore(cast_inst, first_after, C_NULL)
+                                    end
+                                    API.moveBefore(cur, first_after, C_NULL)
+                                    changed = true
+                                end
+                                break
+                            end
+                        end
+                        break
+                    else
+                        break
+                    end
+                end
+            end
+
+            @static if VERSION >= v"1.11"
+                if changed
+                    insts = collect(bb.instructions)
+                end
+                # Pass 2: Ensure every `GenericMemory` allocation whose header is not
+                # initialized before the next GC safepoint (or block terminator, e.g.
+                # `jl_alloc_genericmemory_unchecked` cloned in forward mode, or
+                # `julia.gc_alloc_obj` from `loopShadowReallocations`) gets atomic
+                # header initialization before that safepoint.
+                for i in 1:length(insts)
+                    ci = insts[i]
+                    isa(ci, LLVM.CallInst) || continue
+                    cf = ci.called_operand
+                    isa(cf, LLVM.Function) || continue
+                    nm = cf.name
+                    is_gc_alloc_obj = nm == "julia.gc_alloc_obj" || nm == "jl_gc_alloc_typed" || nm == "ijl_gc_alloc_typed"
+                    is_unchecked_mem = nm == "jl_alloc_genericmemory_unchecked" || nm == "ijl_alloc_genericmemory_unchecked"
+                    (is_gc_alloc_obj || is_unchecked_mem) || continue
+
+                    if is_gc_alloc_obj
+                        has, Ty, _ = abs_typeof(ci, enzyme_ctx)
+                        (has && Ty isa DataType && Ty <: GenericMemory) || continue
+                    end
+
+                    seen_len = false
+                    seen_ptr = is_unchecked_mem # jl_alloc_genericmemory_unchecked initializes m->ptr itself
+                    last_memset = nothing
+                    hit_non_return_barrier = false
+                    for j in (i + 1):length(insts)
+                        cur = insts[j]
+                        if !is_non_safepoint_inst(cur, term)
+                            if !(isa(cur, LLVM.RetInst) || isa(cur, LLVM.UnreachableInst))
+                                hit_non_return_barrier = true
+                            end
+                            break
+                        end
+                        if isa(cur, LLVM.CallInst)
+                            callee = cur.called_operand
+                            if isa(callee, LLVM.Function) && startswith(callee.name, "llvm.memset.")
+                                base, off = get_base_and_offset(cur.operands[1]; offsetAllowed = true, inttoptr = false)
+                                if base == ci
+                                    last_memset = cur
+                                    if off == 0
+                                        seen_len = false
+                                        if is_gc_alloc_obj
+                                            seen_ptr = false
+                                        end
+                                    elseif off <= sizeof(Ptr{Cvoid}) && is_gc_alloc_obj
+                                        seen_ptr = false
+                                    end
+                                end
+                            end
+                        elseif isa(cur, LLVM.StoreInst)
+                            base, off = get_base_and_offset(cur.operands[2]; offsetAllowed = true, inttoptr = false)
+                            if base == ci
+                                if off == 0
+                                    seen_len = true
+                                elseif off == sizeof(Ptr{Cvoid})
+                                    seen_ptr = true
+                                end
+                                if seen_len && seen_ptr
+                                    break
+                                end
+                            end
+                        end
+                    end
+
+                    if hit_non_return_barrier && !(seen_len && seen_ptr)
+                        insert_after = last_memset === nothing ? ci : last_memset
+                        @dispose B = LLVM.IRBuilder() begin
+                            position!(B, LLVM.after(insert_after))
+                            emit_genericmemory_header_init!(B, ci; init_len = !seen_len, init_ptr = !seen_ptr)
+                        end
+                    end
+                end
+            end
+        end
+    end
     return nothing
 end
 
@@ -7444,6 +7705,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 push!(toremove, f.name)
             end
         end
+        fixup_gc_alloc_init!(mod, enzyme_ctx)
         run_alwaysinliner!(mod)
         for fname in toremove
             if haskey(mod.functions, fname)
