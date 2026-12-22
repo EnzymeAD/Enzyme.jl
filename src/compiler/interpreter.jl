@@ -59,13 +59,13 @@ end
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end
 
-struct EnzymeInterpreter{T} <: AbstractInterpreter
+struct EnzymeInterpreter{T, MT <: Core.Compiler.MethodTableView} <: AbstractInterpreter
     @static if HAS_INTEGRATED_CACHE
         token::Any
     else
         code_cache::CodeCache
     end
-    method_table::Core.Compiler.MethodTableView
+    method_table::MT
 
     # Cache of inference results for this particular interpreter
     local_cache::@static if isdefined(Core.Compiler, :InferenceCache)
