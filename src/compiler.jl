@@ -734,7 +734,7 @@ module _MakeZero
     Base.Experimental.@compiler_options optimize = 2
     using EnzymeCore
     import ..Enzyme
-    import ..active_reg_nothrow, ..guaranteed_const
+    import ..active_reg_nothrow, ..guaranteed_const, ..AnyState, ..DupState, ..MixedState
     include("typeutils/make_zero.jl")
 end
 using ._MakeZero: make_zero_immutable!
