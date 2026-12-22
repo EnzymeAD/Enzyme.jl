@@ -310,17 +310,12 @@ function restore_lookups(mod::LLVM.Module; native_invokes::Bool = true)::Nothing
     return
 end
 
-@noinline function _throw_invalid_ir(@nospecialize(job::CompilerJob), errors::Vector{IRError})
-    unique!(errors)
-    throw(InvalidIRError(job, errors))
-end
-
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
-    if !isempty(errors)
-        Enzyme._invoke_in_world(_throw_invalid_ir, job, errors)
+    unique!(errors)
+    return if !isempty(errors)
+        throw(InvalidIRError(job, errors))
     end
-    return nothing
 end
 
 """
