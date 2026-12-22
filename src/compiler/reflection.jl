@@ -160,7 +160,7 @@ function enzyme_code_native(
     return JuliaContext() do ctx
         _, mod = reflect(func, A, types; mode)
         str = String(LLVM.emit(JIT.get_tm(), mod, LLVM.CodeGenFileType.Assembly))
-        LLVM.dispose(mod)
+        Enzyme.HAS_LLVM_10 && LLVM.dispose(mod)
         print(io, str)
     end
 end

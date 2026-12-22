@@ -55,13 +55,40 @@ end
 @inline mutable_register(::Type{T}) where {T <: Array} = true
 @inline mutable_register(::Type{T}) where {T} = ismutabletype(T)
 
-@llvmgenerated builder function atomicrmw_add!(ptr::Ptr{T}, val::T)::Nothing where {T <: Union{Float32, Float64}}
-    if !(ptr.value_type isa LLVM.PointerType)
-        # before Julia 1.12, `llvmcall` passes pointers as integers
-        ptr = inttoptr!(builder, ptr, LLVM.PointerType(val.value_type))
+@static if Enzyme.HAS_LLVM_10
+    @llvmgenerated builder function atomicrmw_add!(ptr::Ptr{T}, val::T)::Nothing where {T <: Union{Float32, Float64}}
+        if !(ptr.value_type isa LLVM.PointerType)
+            # before Julia 1.12, `llvmcall` passes pointers as integers
+            ptr = inttoptr!(builder, ptr, LLVM.PointerType(val.value_type))
+        end
+        atomic_rmw!(builder, LLVM.AtomicRMWBinOp.FAdd, ptr, val, LLVM.AtomicOrdering.Monotonic, false)
+        return nothing
     end
-    atomic_rmw!(builder, LLVM.AtomicRMWBinOp.FAdd, ptr, val, LLVM.AtomicOrdering.Monotonic, false)
-    return nothing
+else
+    @generated function atomicrmw_add!(ptr::Ptr{T}, val::T) where {T <: Union{Float32, Float64}}
+        llty = T === Float64 ? "double" : "float"
+        ir = if VERSION >= v"1.12"
+            """
+            define void @f(ptr %ptr, $llty %val) alwaysinline {
+                atomicrmw fadd ptr %ptr, $llty %val monotonic
+                ret void
+            }
+            """
+        else
+            ptr_type = (Int == Int64) ? "i64" : "i32"
+            """
+            define void @f($ptr_type %ptr_int, $llty %val) alwaysinline {
+                %ptr = inttoptr $ptr_type %ptr_int to $llty*
+                atomicrmw fadd $llty* %ptr, $llty %val monotonic
+                ret void
+            }
+            """
+        end
+        return quote
+            Base.@_inline_meta
+            Base.llvmcall(($ir, "f"), Cvoid, Tuple{Ptr{$T}, $T}, ptr, val)
+        end
+    end
 end
 
 

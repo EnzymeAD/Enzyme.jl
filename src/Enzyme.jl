@@ -124,6 +124,12 @@ export EnzymeRules
 include("pmap.jl")
 
 import LLVM
+const HAS_LLVM_10 = isdefined(LLVM, :IR)
+@static if !HAS_LLVM_10
+    include("llvm/compat9.jl")
+end
+include_llvm(path::AbstractString) =
+    HAS_LLVM_10 ? include(path) : LLVMCompat.include_compat(@__MODULE__, path)
 using ScopedValues: ScopedValue, @with
 include("api.jl")
 
@@ -236,8 +242,8 @@ end
 include("logic.jl")
 include("analyses/type.jl")
 include("typetree.jl")
-include("gradientutils.jl")
-include("utils.jl")
+include_llvm("gradientutils.jl")
+include_llvm("utils.jl")
 # Called from the body of a generated function in compiler.jl, which runs in the
 # world of its definition (Julia 1.12+), so this must be defined before it.
 @inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
@@ -251,7 +257,7 @@ include("utils.jl")
     }
 end
 
-include("compiler.jl")
+include_llvm("compiler.jl")
 include("internal_rules/core.jl")
 include("internal_rules/inactive.jl")
 include("internal_rules/linalg.jl")
@@ -1459,7 +1465,7 @@ import .Compiler: remove_innerty, UnknownTapeType
             try
                 # only the tape type is needed, so dispose of the module we own
                 mod, meta = GPUCompiler.compile(:llvm, job)
-                LLVM.dispose(mod)
+                HAS_LLVM_10 && LLVM.dispose(mod)
                 obj = meta.TapeType
                 tape_cache[key] = obj
                 obj
@@ -1637,7 +1643,7 @@ result, ∂v, ∂A
     return aug_thunk, adj_thunk
 end
 
-include("sugar.jl")
+include_llvm("sugar.jl")
 
 function _import_frule end # defined in EnzymeChainRulesCoreExt extension
 

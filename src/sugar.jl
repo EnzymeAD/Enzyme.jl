@@ -23,8 +23,8 @@ end
 
         GPUCompiler.prepare_job!(job)
         mod, meta = GPUCompiler.emit_llvm(job)
-        # the module is ours: only its IR is used
-        LLVM.@dispose mod = mod begin
+        # the module is ours on LLVM 10 / GPUCompiler 2.11+: only its IR is used
+        try
             copysetfn = meta.entry
             blk = first(copysetfn.blocks)
             # iteration looks up the next instruction first, so `inst` can be erased
@@ -114,6 +114,8 @@ end
 
                 string(mod)
             end
+        finally
+            HAS_LLVM_10 && LLVM.dispose(mod)
         end
     end
     return quote

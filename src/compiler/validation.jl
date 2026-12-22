@@ -860,6 +860,9 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
         end
 
         if data !== nothing
+            if !Enzyme.HAS_LLVM_10 && LLVM.API.LLVMContextGetDiagnosticHandler(LLVM.context()) == C_NULL
+                LLVM._install_handlers(LLVM.context())
+            end
             try
                 inmod = parse(LLVM.Module, data)
                 found = haskey(inmod.functions, fname)
