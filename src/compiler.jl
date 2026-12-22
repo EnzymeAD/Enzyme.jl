@@ -1408,6 +1408,14 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
     return nothing
 end
 
+@noinline function _emit_unresolved_llvm_inner(@nospecialize(job::CompilerJob))
+    @static if HAS_GPUCOMPILER_2
+        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
+    else
+        return GPUCompiler.emit_llvm(job)
+    end
+end
+
 """
     emit_unresolved_llvm(job)
 
@@ -1418,11 +1426,7 @@ what each slot holds; [`link_julia_values!`](@ref) resolves them once the module
 GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
-    @static if HAS_GPUCOMPILER_2
-        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
-    else
-        return GPUCompiler.emit_llvm(job)
-    end
+    return Enzyme._invoke_in_world(_emit_unresolved_llvm_inner, job)
 end
 
 """

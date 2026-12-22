@@ -124,6 +124,11 @@ function record_inserted_value!(ctx::EnzymeContext, k::String, @nospecialize(val
     return nothing
 end
 
+# Backedge-firewall helper: invokes `f` in the current TLS world without recording static
+# method-table backedges from the caller to `f`, preserving frozen/generator worlds.
+@inline _invoke_in_world(f, args...) =
+    Base.invoke_in_world(ccall(:jl_get_tls_world_age, UInt, ()), f, args...)
+
 # Create (or fetch) the `ejl_<k>` global that stands for the Julia object `val` in the module
 # `B` is positioned in. Top-level and `@nospecialize`d on purpose: as a closure inside
 # `unsafe_to_llvm` this captured `val`, so the closure type embedded `typeof(val)` and a fresh

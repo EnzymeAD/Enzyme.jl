@@ -310,12 +310,17 @@ function restore_lookups(mod::LLVM.Module; native_invokes::Bool = true)::Nothing
     return
 end
 
+@noinline function _throw_invalid_ir(@nospecialize(job::CompilerJob), errors::Vector{IRError})
+    unique!(errors)
+    throw(InvalidIRError(job, errors))
+end
+
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
-    unique!(errors)
-    return if !isempty(errors)
-        throw(InvalidIRError(job, errors))
+    if !isempty(errors)
+        Enzyme._invoke_in_world(_throw_invalid_ir, job, errors)
     end
+    return nothing
 end
 
 """
@@ -837,7 +842,7 @@ function lazy_lookup_callee_type(inst::LLVM.Instruction)
     return nothing
 end
 
-function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})
+@noinline function _try_import_llvmbc_inner(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})
     found = false
     inmod = nothing
 
@@ -926,6 +931,10 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
     end
     replaceWith = mod.functions[fname]
     return true, replaceWith
+end
+
+function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})
+    return Enzyme._invoke_in_world(_try_import_llvmbc_inner, mod, flib, fname, imported)::Tuple{Bool, Union{Nothing, LLVM.Function}}
 end
 
 """

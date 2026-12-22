@@ -16,6 +16,7 @@ end
 const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
+import ..Enzyme: _invoke_in_world
 import ..EnzymeRules
 import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive
 
@@ -463,7 +464,7 @@ const HAS_CALL_VTYPES = hasmethod(
     Tuple{AbstractInterpreter, Any, ArgInfo, StmtInfo, Nothing, AbsIntState, Int},
 )
 
-@inline function invoke_abstract_call_known(
+@noinline function _invoke_abstract_call_known_inner(
         interp::AbstractInterpreter, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo,
         @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
     )
@@ -489,15 +490,29 @@ const HAS_CALL_VTYPES = hasmethod(
     end
 end
 
-@inline function call_abstract_call(
+@inline function invoke_abstract_call_known(
+        interp::AbstractInterpreter, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo,
+        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
+    )
+    return _invoke_in_world(_invoke_abstract_call_known_inner, interp, f, arginfo, si, vtypes, sv, max_methods)
+end
+
+@noinline function _call_abstract_call_inner(
         interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
-        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int = typemin(Int)
+        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
     )
     @static if HAS_CALL_VTYPES
         return Core.Compiler.abstract_call(interp, arginfo, si, vtypes, sv, max_methods)
     else
         return Core.Compiler.abstract_call(interp, arginfo, si, sv, max_methods)
     end
+end
+
+@inline function call_abstract_call(
+        interp::AbstractInterpreter, arginfo::ArgInfo, si::StmtInfo,
+        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int = typemin(Int)
+    )
+    return _invoke_in_world(_call_abstract_call_inner, interp, arginfo, si, vtypes, sv, max_methods)
 end
 
 struct FutureCallinfoByType
@@ -522,6 +537,28 @@ end
 end
 
 @static if HAS_CALL_VTYPES
+    @noinline function _invoke_abstract_call_gf_by_type(
+            @nospecialize(interp::AbstractInterpreter),
+            @nospecialize(f),
+            arginfo::ArgInfo,
+            si::StmtInfo,
+            @nospecialize(atype),
+            @nospecialize(vtypes::Union{Core.Compiler.VarTable, Nothing}),
+            sv::AbsIntState,
+            max_methods::Int,
+        )
+        return @invoke Core.Compiler.abstract_call_gf_by_type(
+            interp::AbstractInterpreter,
+            f::Any,
+            arginfo::ArgInfo,
+            si::StmtInfo,
+            atype::Any,
+            vtypes::Union{Core.Compiler.VarTable, Nothing},
+            sv::AbsIntState,
+            max_methods::Int,
+        )
+    end
+
     function Core.Compiler.abstract_call_gf_by_type(
             @nospecialize(interp::EnzymeInterpreter),
             @nospecialize(f),
@@ -532,18 +569,39 @@ end
             sv::AbsIntState,
             max_methods::Int,
         )
-        ret = @invoke Core.Compiler.abstract_call_gf_by_type(
-            interp::AbstractInterpreter,
-            f::Any,
-            arginfo::ArgInfo,
-            si::StmtInfo,
-            atype::Any,
-            vtypes::Union{Core.Compiler.VarTable, Nothing},
-            sv::AbsIntState,
-            max_methods::Int,
+        ret = _invoke_in_world(
+            _invoke_abstract_call_gf_by_type,
+            interp,
+            f,
+            arginfo,
+            si,
+            atype,
+            vtypes,
+            sv,
+            max_methods,
         )
         return Core.Compiler.Future{Core.Compiler.CallMeta}(FutureCallinfoByType(atype), ret, interp, sv)
     end
+end
+
+@noinline function _invoke_abstract_call_gf_by_type(
+        @nospecialize(interp::AbstractInterpreter),
+        @nospecialize(f),
+        arginfo::ArgInfo,
+        si::StmtInfo,
+        @nospecialize(atype),
+        sv::AbsIntState,
+        max_methods::Int,
+    )
+    return @invoke Core.Compiler.abstract_call_gf_by_type(
+        interp::AbstractInterpreter,
+        f::Any,
+        arginfo::ArgInfo,
+        si::StmtInfo,
+        atype::Any,
+        sv::AbsIntState,
+        max_methods::Int,
+    )
 end
 
 function Core.Compiler.abstract_call_gf_by_type(
@@ -555,15 +613,15 @@ function Core.Compiler.abstract_call_gf_by_type(
         sv::AbsIntState,
         max_methods::Int,
     )
-
-    ret = @invoke Core.Compiler.abstract_call_gf_by_type(
-        interp::AbstractInterpreter,
-        f::Any,
-        arginfo::ArgInfo,
-        si::StmtInfo,
-        atype::Any,
-        sv::AbsIntState,
-        max_methods::Int,
+    ret = _invoke_in_world(
+        _invoke_abstract_call_gf_by_type,
+        interp,
+        f,
+        arginfo,
+        si,
+        atype,
+        sv,
+        max_methods,
     )
 
     if isdefined(Core.Compiler, :Future) # if stackless inference

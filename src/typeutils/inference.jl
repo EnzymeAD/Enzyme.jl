@@ -9,7 +9,7 @@ function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodI
         Core.Compiler.is_inferred(result) || return Any
         Core.Compiler.widenconst(Core.Compiler.ignorelimited(result.result))
     else
-        something(Core.Compiler.typeinf_type(interp, mi), Any)
+        something(Enzyme._invoke_in_world(Core.Compiler.typeinf_type, interp, mi), Any)::Type
     end
 end
 
@@ -65,7 +65,7 @@ function primal_return_type_world(
         world::UInt,
         @nospecialize(TT::Type),
     )
-    return Core.Compiler._return_type(primal_interp_world(mode, world), TT)
+    return Enzyme._invoke_in_world(Core.Compiler._return_type, primal_interp_world(mode, world), TT)::Type
 end
 
 function primal_return_type_world(
