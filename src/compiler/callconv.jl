@@ -304,7 +304,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
         pattrs = fn.parameter_attributes[arg.codegen.i]
         push!(pattrs, StringAttribute("enzymejl_parmtype", string(convert(UInt, unsafe_to_pointer(arg.typ)))))
         if EmitTypeNames[]
-            push!(pattrs, StringAttribute("enzymejl_parmtype_str", string(arg.typ)))
+            push!(pattrs, StringAttribute("enzymejl_parmtype_str", _safe_string(world, arg.typ)))
         end
         push!(pattrs, StringAttribute("enzymejl_parmtype_ref", string(UInt(arg.cc))))
         if arg.rooted_typ !== nothing

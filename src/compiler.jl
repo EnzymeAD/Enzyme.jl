@@ -42,7 +42,9 @@ import Enzyme:
     add_edge!,
     add_method_set_edge!,
     lookup_world,
-    bound_worlds!
+    bound_worlds!,
+    _safe_string,
+    _safe_show_backtrace
 
 using Enzyme
 using ScopedValues: @with
@@ -2304,7 +2306,7 @@ function julia_sanitize(
         stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
         if orig !== nothing && isa(orig, LLVM.Instruction)
             bt = GPUCompiler.backtrace(orig)
-            stringv *= sprint(Base.Fix2(Base.show_backtrace, bt))
+            stringv *= _safe_show_backtrace(enzyme_world_if_active(), bt)
         end
 
         fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
@@ -3127,7 +3129,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
     mod = fn.parent
 
     bt = GPUCompiler.backtrace(orig)
-    bts = sprint(Base.Fix2(Base.show_backtrace, bt))
+    bts = _safe_show_backtrace(enzyme_world_if_active(), bt)
     fmt = globalstring_ptr!(B, "%s:\nBacktrace\n" * bts)
 
     funcT = LLVM.FunctionType(
@@ -4402,7 +4404,7 @@ function create_abi_wrapper(
                         eval = bitcast!(builder, eval, LLVM.PointerType(lvalty, Derived))
                         eval = load!(builder, lvalty, eval)
                     else
-                        emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(actualRetType)\n Inferred return type: $(literal_rt)\n rettype=$(rettype)\n Mode=$Mode\n TT=$TT")
+                        emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(_safe_string(world, actualRetType))\n Inferred return type: $(_safe_string(world, literal_rt))\n rettype=$(_safe_string(world, rettype))\n Mode=$Mode\n TT=$(_safe_string(world, TT))")
                     end
                 end
                 if i == 3
@@ -4465,7 +4467,7 @@ function create_abi_wrapper(
                             end
                             eval = ival
                         else
-                            emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(actualRetType)\n Inferred return type: $(literal_rt)\n rettype=$(rettype)\n Mode=$Mode\n TT=$TT")
+                            emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(_safe_string(world, actualRetType))\n Inferred return type: $(_safe_string(world, literal_rt))\n rettype=$(_safe_string(world, rettype))\n Mode=$Mode\n TT=$(_safe_string(world, TT))")
                         end
                     end
                 end
@@ -4718,7 +4720,7 @@ function create_abi_wrapper(
             println(
                 io,
                 "TT=",
-                TT
+                _safe_string(world, TT),
             )
             println(io, "Broken create_abi_wrapper function")
         end
@@ -5736,7 +5738,7 @@ function lower_convention(
                 if !isa(ty, LLVM.PointerType)
                     throw(
                         AssertionError(
-                            "ty is not a LLVM.PointerType: entry_f = $(entry_f), args = $(args), parm = $(parm), ty = $(ty)",
+                            "ty is not a LLVM.PointerType: entry_f = $(string(entry_f)), args = $(_safe_string(world, args)), parm = $(string(parm)), ty = $(string(ty))",
                         ),
                     )
                 end
@@ -5756,7 +5758,7 @@ function lower_convention(
                 if Base.isconcretetype(arg.typ)
                     ptr.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(arg.typ))))])
                     if EmitTypeNames[]
-                        ptr.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(arg.typ))])
+                        ptr.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(world, arg.typ))])
                     end
                 end
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
@@ -5957,7 +5959,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(actualRetType),
+                            _safe_string(world, actualRetType),
                         ),
                     )
                 end
@@ -5992,7 +5994,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(actualRetType),
+                            _safe_string(world, actualRetType),
                         ),
                     )
                 end
@@ -6036,7 +6038,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(expected_RT),
+                            _safe_string(world, expected_RT),
                         ),
                     )
                 end
@@ -6061,7 +6063,7 @@ function lower_convention(
 
                 position!(builder, LLVM.at_end(failure))
 
-                emit_error(builder, nothing, "Expected return type of primal to be " * string(expected_RT) * " but did not find a value of that type")
+                emit_error(builder, nothing, "Expected return type of primal to be " * _safe_string(world, expected_RT) * " but did not find a value of that type")
                 unreachable!(builder)
             else
                 llactualRetType = get_return_info(actualRetType)[1]
@@ -7068,7 +7070,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                         if LLVM.storage_size(DL, lRT) == LLVM.storage_size(DL, at)
                             inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(RT))))])
                             if EmitTypeNames[]
-                                inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(RT))])
+                                inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(job.world, RT))])
                             end
                         end
                     end
@@ -7089,7 +7091,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             if RT !== nothing
                 inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(RT))))])
                 if EmitTypeNames[]
-                    inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(RT))])
+                    inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(job.world, RT))])
                 end
                 push!(retype_allocas, f)
             end
@@ -7129,7 +7131,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 else
                     inst.metadata["enzyme_type"] = to_md(ec, ctx)
                     if EmitTypeNames[]
-                        inst.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+                        inst.metadata["enzymejl_source_type_$(_safe_string(job.world, source_typ))"] = MDNode(LLVM.Metadata[])
                     end
                     inst.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                     if isa(inst, LLVM.LoadInst)

@@ -93,4 +93,44 @@ between_unrelated() = 1
     @test Base.invokelatest(between_grad) == 12.0
 end
 
+@testset "diagnostic formatting respects explicit world" begin
+    @test Enzyme._safe_string(Base.get_world_counter(), Float64) == "Float64"
+    @test Enzyme._safe_string(nothing, Float64) == "Float64"
+    @test Enzyme._safe_show_backtrace(Base.get_world_counter(), StackTraces.StackFrame[]) isa String
+    @test Enzyme._safe_show_backtrace(nothing, StackTraces.StackFrame[]) isa String
+
+    code = raw"""
+        import Enzyme
+        using Test
+
+        struct WorldShowFoo end
+        w0 = Base.get_world_counter()
+
+        Base.show(io::IO, ::Type{WorldShowFoo}) = print(io, "SHOW_AT_W1")
+        w1 = Base.get_world_counter()
+
+        Base.show(io::IO, ::Type{WorldShowFoo}) = print(io, "SHOW_AT_W2")
+
+        @generated function format_in_frozen(::Val{W_frozen}, ::Val{W_target}, ::Type{T}) where {W_frozen, W_target, T}
+            s = Core._call_in_world_total(W_frozen, Enzyme._safe_string, W_target, T)
+            return :($s)
+        end
+
+        @test Base.invoke_in_world(w0, Enzyme._safe_string, w1, WorldShowFoo) == "SHOW_AT_W1"
+        @test format_in_frozen(Val(w0), Val(w1), WorldShowFoo) == "SHOW_AT_W1"
+        @test Enzyme._safe_string(nothing, WorldShowFoo) == "SHOW_AT_W2"
+    """
+    exec = String[
+        arg for arg in Base.julia_cmd().exec if !(
+                startswith(arg, "--check-bounds") ||
+                startswith(arg, "--code-coverage") ||
+                startswith(arg, "--track-allocation") ||
+                startswith(arg, "--inline") ||
+                startswith(arg, "--pkgimages")
+            )
+    ]
+    push!(exec, "--pkgimages=yes")
+    @test success(`$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`)
+end
+
 end # module
