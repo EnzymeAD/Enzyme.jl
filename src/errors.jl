@@ -1124,7 +1124,7 @@ function julia_error(
                 end
                 print(io, '\n', msg, '\n')
                 if bt !== nothing
-                    Base.show_backtrace(io, bt)
+                    print(io, _safe_show_backtrace(bt))
                     println(io)
                 end
             end
@@ -1178,10 +1178,10 @@ function julia_error(
             if legal
                 obj0 = obj
                 obj = unbind(obj)
-                println(io, "\nValue of type: ", Core.Typeof(obj))
-                println(io, " of value    : ", obj)
+                println(io, "\nValue of type: ", _safe_string(Core.Typeof(obj)))
+                println(io, " of value    : ", _safe_string(obj))
                 if obj0 isa Core.Binding
-                    println(io, " binding     : ", obj0)
+                    println(io, " binding     : ", _safe_string(obj0))
                 end
                 println(io)
             end
@@ -1195,7 +1195,7 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                print(io, _safe_show_backtrace(bt))
                 println(io)
             end
         end
@@ -1248,13 +1248,13 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                print(io, _safe_show_backtrace(bt))
                 println(io)
             end
             pscope = parent_scope(val)::LLVM.Function
             mi, rt = enzyme_custom_extract_mi(pscope, false) #=error=#
             if mi !== nothing
-                println(io, "within ", mi)
+                println(io, "within ", _safe_string(mi))
             end
         end
 
@@ -1558,13 +1558,13 @@ function julia_error(
                 end
 
                 badval = if legal2
-                    sv = string(obj) * " of type" * " " * string(TT)
+                    sv = _safe_string(obj) * " of type" * " " * _safe_string(TT)
                     if obj0 isa Core.Binding
-                        sv = sv * " binded at " * string(obj0)
+                        sv = sv * " binded at " * _safe_string(obj0)
                     end
                     sv
                 else
-                    "Unknown object of type" * " " * string(TT)
+                    "Unknown object of type" * " " * _safe_string(TT)
                 end
                 @assert !illegal
                 illegalVal = cur
