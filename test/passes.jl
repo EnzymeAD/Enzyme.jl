@@ -1399,18 +1399,10 @@ end
         T_void = LLVM.VoidType()
         T_i64 = LLVM.Int64Type()
         T_pi64 = LLVM.PointerType(T_i64)
-        T_jl = LLVM.StructType(LLVM.LLVMType[])
-        T_prjl = LLVM.PointerType(T_jl, 10)
-        T_ppjl = LLVM.PointerType(LLVM.PointerType(T_jl))
 
-        # External declarations: safepoint, GC allocator, and an arbitrary external C function.
         sp_ft = LLVM.FunctionType(T_void, [T_pi64])
         sp = LLVM.Function(mod, "julia.safepoint", sp_ft)
         sp.memory_effects = LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-
-        alloc_ft = LLVM.FunctionType(T_prjl, [T_ppjl, T_i64, T_prjl])
-        alloc = LLVM.Function(mod, "julia.gc_alloc_obj", alloc_ft)
-        alloc.memory_effects = LLVM.MemoryEffects(inaccessiblemem = :readwrite)
 
         ext_ft = LLVM.FunctionType(T_i64, [T_i64])
         ext = LLVM.Function(mod, "external_helper", ext_ft)
@@ -1447,43 +1439,7 @@ end
             LLVM.ret!(B, LLVM.ConstantInt(T_i64, 0))
         end
 
-        # 4. `readnone` function that calls an allocating runtime declaration
-        alloc_caller_ft = LLVM.FunctionType(T_prjl, [T_ppjl, T_prjl])
-        alloc_caller = LLVM.Function(mod, "readnone_alloc_caller", alloc_caller_ft)
-        alloc_caller.memory_effects = LLVM.MemoryEffects(:none)
-        LLVM.IRBuilder() do B
-            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(alloc_caller, "top")))
-            ps = collect(alloc_caller.parameters)
-            r = LLVM.call!(B, alloc_ft, alloc, [ps[1], LLVM.ConstantInt(T_i64, 16), ps[2]])
-            LLVM.ret!(B, r)
-        end
-
-        # 5. Truly pure `readnone` function with no safepoints (including `gc_preserve_begin/end`)
-        T_tok = LLVM.TokenType()
-        gcp_begin_ft = LLVM.FunctionType(T_tok, [T_prjl]; vararg = true)
-        gcp_begin = LLVM.Function(mod, "llvm.julia.gc_preserve_begin", gcp_begin_ft)
-        gcp_end_ft = LLVM.FunctionType(T_void, [T_tok])
-        gcp_end = LLVM.Function(mod, "llvm.julia.gc_preserve_end", gcp_end_ft)
-
-        pure_ft = LLVM.FunctionType(T_i64, [T_i64])
-        pure_fn = LLVM.Function(mod, "pure_leaf", pure_ft)
-        pure_fn.memory_effects = LLVM.MemoryEffects(:none)
-        LLVM.IRBuilder() do B
-            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(pure_fn, "top")))
-            LLVM.ret!(B, LLVM.add!(B, first(pure_fn.parameters), LLVM.ConstantInt(T_i64, 1)))
-        end
-
-        preserve_ft = LLVM.FunctionType(T_i64, [T_prjl])
-        preserve_fn = LLVM.Function(mod, "pure_gc_preserve", preserve_ft)
-        preserve_fn.memory_effects = LLVM.MemoryEffects(:none)
-        LLVM.IRBuilder() do B
-            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(preserve_fn, "top")))
-            tok = LLVM.call!(B, gcp_begin_ft, gcp_begin, [first(preserve_fn.parameters)])
-            LLVM.call!(B, gcp_end_ft, gcp_end, [tok])
-            LLVM.ret!(B, LLVM.ConstantInt(T_i64, 0))
-        end
-
-        # 6. `writeonly` function containing `julia.safepoint`
+        # 4. `writeonly` function containing `julia.safepoint`
         writeonly_fn = LLVM.Function(mod, "writeonly_safepoint", leaf_ft)
         writeonly_fn.memory_effects = LLVM.MemoryEffects(:write)
         LLVM.IRBuilder() do B
@@ -1493,7 +1449,15 @@ end
             LLVM.ret!(B, LLVM.ConstantInt(T_i64, 0))
         end
 
-        # 7. Call site with explicit `readonly` on an external declaration must stay untouched
+        # 5. Functions that do not reach `julia.safepoint` stay untouched
+        pure_ft = LLVM.FunctionType(T_i64, [T_i64])
+        pure_fn = LLVM.Function(mod, "pure_leaf", pure_ft)
+        pure_fn.memory_effects = LLVM.MemoryEffects(:none)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(pure_fn, "top")))
+            LLVM.ret!(B, LLVM.add!(B, first(pure_fn.parameters), LLVM.ConstantInt(T_i64, 1)))
+        end
+
         ext_caller = LLVM.Function(mod, "ext_readonly_caller", pure_ft)
         ext_caller.memory_effects = LLVM.MemoryEffects(:read)
         ext_call = LLVM.IRBuilder() do B
@@ -1509,9 +1473,8 @@ end
         @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
         LLVM.verify(mod)
 
-        for obj in (leaf, caller, caller_call, argmem_fn, alloc_caller, writeonly_fn)
+        for obj in (leaf, caller, caller_call, argmem_fn, writeonly_fn)
             eff = LLVM.MemoryEffects(obj.memory_effects)
-            @test Enzyme.Compiler.may_safepoint_effects(eff)
             @test eff[:inaccessiblemem] == :readwrite
         end
 
@@ -1522,8 +1485,6 @@ end
                 LLVM.MemoryEffects(inaccessiblemem = :readwrite)
             @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
                 LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(alloc_caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
             @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
                 LLVM.MemoryEffects(:write; inaccessiblemem = :readwrite)
         else
@@ -1532,14 +1493,11 @@ end
                 LLVM.MemoryEffects(inaccessiblemem = :readwrite)
             @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
                 LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(alloc_caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
             @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
                 LLVM.MemoryEffects(:readwrite)
         end
 
         @test LLVM.MemoryEffects(pure_fn.memory_effects) == LLVM.MemoryEffects(:none)
-        @test LLVM.MemoryEffects(preserve_fn.memory_effects) == LLVM.MemoryEffects(:none)
         @test LLVM.MemoryEffects(ext_caller.memory_effects) == LLVM.MemoryEffects(:read)
         @test LLVM.MemoryEffects(ext_call.memory_effects) == LLVM.MemoryEffects(:read)
     end

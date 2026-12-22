@@ -944,7 +944,7 @@ end
         running = Threads.Atomic{Bool}(true)
         collector = Threads.@spawn begin
             while running[]
-                ccall(:usleep, Cint, (UInt32,), 500)
+                sleep(0.001)
                 GC.gc(true)
             end
         end
