@@ -58,4 +58,21 @@ else
     @test_broken autodiff(Forward, call_issue696, Duplicated(1.0, 1.0))[1] ≈ 2.0
 end
 
+@testset "interpreter helper stability" begin
+    @test Enzyme.Compiler.bitcode_replacement() isa Bool
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(Float64)
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(Vector{Float64})
+    @test !Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(String)
+    @test Enzyme.Compiler.Interpreter.has_array(Vector{Float64})
+    @test !Enzyme.Compiler.Interpreter.has_array(Float64)
+    bc_ty = Base.Broadcast.Broadcasted{
+        Base.Broadcast.DefaultArrayStyle{1},
+        Nothing,
+        typeof(+),
+        Tuple{Vector{Float64}, Float64},
+    }
+    @test Enzyme.Compiler.Interpreter.bc_or_array_or_number_ty(bc_ty)
+    @test Enzyme.Compiler.Interpreter.has_array(bc_ty)
+end
+
 end # module

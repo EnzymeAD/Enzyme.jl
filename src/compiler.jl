@@ -64,7 +64,7 @@ import Logging
 
 using Preferences
 
-bitcode_replacement() = parse(Bool, @load_preference("bitcode_replacement", "true"))
+bitcode_replacement() = @load_preference("bitcode_replacement", "true") == "true"
 bitcode_replacement!(val) = @set_preferences!("bitcode_replacement" => string(val))
 
 function llvm_compatible_cpu_name(name::String)
@@ -1577,7 +1577,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
     end
 
 
-    sparam_vals = mi.specTypes.parameters[2:end] # mi.sparam_vals
+    sparam_vals = (mi.specTypes.parameters::Core.SimpleVector)[2:end] # mi.sparam_vals
     if func == typeof(Base.eps) ||
             func == typeof(Base.nextfloat) ||
             func == typeof(Base.prevfloat)
@@ -2150,14 +2150,15 @@ function nested_codegen!(
     job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
 
     GPUCompiler.prepare_job!(job)
-    otherMod, meta = emit_unresolved_llvm(job)
+    otherMod_any, meta = emit_unresolved_llvm(job)
+    otherMod = otherMod_any::LLVM.Module
     record_julia_values!(enzyme_ctx, job, meta)
     make_slots_symbolic!(otherMod, enzyme_ctx)
 
     interp = GPUCompiler.get_interpreter(job)
     prepare_llvm(interp, otherMod, job, meta, enzyme_ctx)
 
-    entry = meta.entry.name
+    entry = (meta.entry::LLVM.Function).name::String
 
     for f in otherMod.functions
         permit_inlining!(f)
@@ -2195,7 +2196,7 @@ function nested_codegen!(
     if DumpPostNestedOpt[]
         API.EnzymeDumpModuleRef(otherMod.ref)
     end
-    lfn = otherMod.functions[entry]
+    lfn = otherMod.functions[entry]::LLVM.Function
 
     # The declaration below is bound to this definition by name when the modules are linked.
     # Since julia#60031, Julia's counters are local to the module, so Julia's name can also be
@@ -3423,7 +3424,7 @@ function enzyme!(
     ctx = mod.context
     dl = string(mod.datalayout)
 
-    tt = [TT.parameters[2:end]...]
+    tt = [(TT.parameters::Core.SimpleVector)[2:end]...]
 
     args_activity = API.CDIFFE_TYPE[]
     uncacheable_args = Bool[]
@@ -4670,7 +4671,7 @@ function create_abi_wrapper(
                 end
             end
         end
-        for (i, T) in enumerate(TT.parameters[2:end])
+        for (i, T) in enumerate((TT.parameters::Core.SimpleVector)[2:end])
             if T <: Active
                 T′ = eltype(T)
                 isboxed = GPUCompiler.deserves_argbox(T′)
@@ -5536,7 +5537,7 @@ function lower_convention(
         return entry_f, returnRoots, boxedArgs, loweredArgs, removedRoots, actualRetType
     end
 
-    wrapper_fn = entry_f.name
+    wrapper_fn = String(entry_f.name)
     entry_f.name = safe_name(wrapper_fn * ".inner")
     wrapper_ft = LLVM.FunctionType(RT, wrapper_types)
     wrapper_f = LLVM.Function(mod, entry_f.name, wrapper_ft)
@@ -5706,7 +5707,7 @@ function lower_convention(
             if arg.arg_i in removedRoots
                 wrapparm = wrapper_f.parameters[wrapper_idx - 1]
                 root_ty = convert(LLVMType, arg.typ)
-                ptr = create_rooted_array(builder, root_ty, parm.name * ".innerparm")
+                ptr = create_rooted_array(builder, root_ty, String(parm.name) * ".innerparm")
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
                     ptr.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
                 end
@@ -8427,7 +8428,8 @@ const DumpPostOpt = Ref(false)
 function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
-    mod, meta = compile(:llvm, job)
+    mod_any, meta = compile(:llvm, job)
+    mod = mod_any::LLVM.Module
     adjointf, augmented_primalf = meta.adjointf, meta.augmented_primalf
     modern_write_barriers!(mod)
     value_table = meta.value_table
@@ -8744,11 +8746,12 @@ end
         end
     elseif Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
         TapeType = compile_result.TapeType
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         AugT = AugmentedForwardThunk{
             typeof(compile_result.primal),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
             TapeType,
@@ -8757,27 +8760,29 @@ end
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             TapeType,
         }
         return (AugT(compile_result.primal), AdjT(compile_result.adjoint))
     elseif Mode == API.DEM_ReverseModeCombined
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         CAdjT = CombinedAdjointThunk{
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
         }
         return CAdjT(compile_result.adjoint)
     elseif Mode == API.DEM_ForwardMode
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         FMT = ForwardModeThunk{
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
         }
