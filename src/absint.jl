@@ -408,7 +408,7 @@ function should_recurse(@nospecialize(typ2), @nospecialize(arg_t::LLVM.LLVMType)
     end
     if byref != GPUCompiler.BITS_VALUE
         if sz != sizeof(Int)
-            throw(AssertionError("non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $arg_t"))
+            throw(AssertionError(lazy"non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $(string(arg_t))"))
         end
         return false
     else

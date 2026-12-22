@@ -142,7 +142,7 @@ function setup_global(
 
     if k === nothing
         # The value goes in the table of the compilation the module belongs to.
-        enzyme_ctx === nothing && throw(AssertionError("Inserting the Julia value $val needs the context of the compilation"))
+        enzyme_ctx === nothing && throw(AssertionError(lazy"Inserting the Julia value $val needs the context of the compilation"))
         k = insert_julia_value!(enzyme_ctx, val)
     end
 
@@ -225,7 +225,7 @@ export unsafe_to_llvm, unsafe_nothing_to_llvm
 
 function makeInstanceOf(B::LLVM.IRBuilder, @nospecialize(T::Type))
     if !Core.Compiler.isconstType(T)
-        throw(AssertionError("Tried to make instance of non constant type $T"))
+        throw(AssertionError(lazy"Tried to make instance of non constant type $T"))
     end
     @assert T <: Type
     return unsafe_to_llvm(B, T.parameters[1])

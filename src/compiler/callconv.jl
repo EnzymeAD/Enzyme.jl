@@ -356,17 +356,15 @@ function check_specsig(llvmf::LLVM.Function, mi::Core.MethodInstance, @nospecial
         end
     end
     if !ok
-        msg = sprint() do io
-            println(io, "Enzyme: the emitted function does not match the derived signature")
-            println(io, "mi = ", mi)
-            println(io, "specTypes = ", mi.specTypes)
-            println(io, "RT = ", RT)
-            println(io, "function = ", llvmf.name)
-            println(io, "emitted = ", string(ft))
-            println(io, "derived retty = ", string(retty))
-            println(io, "derived params = ", string.(params))
-        end
-        throw(AssertionError(msg))
+        fn_name = llvmf.name
+        ft_str = string(ft)
+        retty_str = string(retty)
+        params_str = string.(params)
+        throw(
+            AssertionError(
+                lazy"Enzyme: the emitted function does not match the derived signature\nmi = $mi\nspecTypes = $(mi.specTypes)\nRT = $RT\nfunction = $fn_name\nemitted = $ft_str\nderived retty = $retty_str\nderived params = $params_str\n",
+            ),
+        )
     end
     return nothing
 end

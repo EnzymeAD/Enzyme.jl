@@ -34,7 +34,7 @@ function array_shadow_handler(
         # what triggers it.
         throw(
             AssertionError(
-                "THERE IS A TYPE WHICH IS ZERO INIT ($typ)",
+                lazy"THERE IS A TYPE WHICH IS ZERO INIT ($typ)",
             ),
         )
         # Only the regular, checked version does the zero.

@@ -1,0 +1,137 @@
+module InvalidationTests
+
+using Enzyme
+using Test
+
+const LLVM = Enzyme.LLVM
+const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+function ignores_pkgimages(arg::AbstractString)
+    return startswith(arg, "--check-bounds") ||
+        startswith(arg, "--code-coverage") ||
+        startswith(arg, "--track-allocation") ||
+        startswith(arg, "--inline") ||
+        startswith(arg, "--pkgimages")
+end
+
+function child_julia_cmd()
+    exec = String[arg for arg in Base.julia_cmd().exec if !ignores_pkgimages(arg)]
+    push!(exec, "--pkgimages=yes")
+    return Cmd(exec)
+end
+
+@testset "show(::IO, ::Type) invalidations" begin
+    @testset "lazy error formatting" begin
+        err = try
+            Enzyme.Compiler.default_adjoint(Int)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("Int", sprint(showerror, err))
+    end
+
+    # Packages like AbstractPPL extend `Base.show(::IO, ::Type{...})`. Defining such a
+    # method should not invalidate Enzyme's compiler just because cold error paths or
+    # internal LLVM names format types.
+    @testset "compiled functions stay valid after Base.show(::IO, ::Type)" begin
+        code = raw"""
+            import Enzyme
+            const LLVM = Enzyme.LLVM
+            const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+            function isvalid_code(f, types)
+                m = which(f, types)
+                sig = Tuple{Core.Typeof(f), types...}
+                mi = nothing
+                for s in Base.specializations(m)
+                    s === nothing && continue
+                    if s.specTypes == sig
+                        mi = s
+                        break
+                    end
+                end
+                mi === nothing && return false
+                isdefined(mi, :cache) || return false
+                code = mi.cache
+                while code.max_world != typemax(UInt)
+                    isdefined(code, :next) || return false
+                    code = code.next
+                end
+                return true
+            end
+
+            core_functions = [
+                "active_reg_inner" => (
+                    Enzyme.Compiler.active_reg_inner,
+                    (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+                ),
+                "default_adjoint" => (Enzyme.Compiler.default_adjoint, (Type,)),
+            ]
+
+            llvm_functions = [
+                "should_recurse" => (
+                    Enzyme.Compiler.should_recurse,
+                    (Type, LLVM.LLVMType, GPUCompiler.ArgumentCC, LLVM.DataLayout),
+                ),
+                "create_recursive_stores" => (
+                    Enzyme.Compiler.create_recursive_stores,
+                    (LLVM.IRBuilder, DataType, LLVM.Value, Nothing),
+                ),
+                "zero_allocation" => (
+                    Enzyme.Compiler.zero_allocation,
+                    (
+                        LLVM.IRBuilder,
+                        DataType,
+                        LLVM.LLVMType,
+                        LLVM.Value,
+                        LLVM.Value,
+                        LLVM.Value,
+                        Bool,
+                        Bool,
+                    ),
+                ),
+                "equivalent_rooted_type" => (
+                    Enzyme.Compiler.equivalent_rooted_type,
+                    (DataType,),
+                ),
+                "emit_conditional_throw!" => (
+                    Enzyme.Compiler.emit_conditional_throw!,
+                    (LLVM.IRBuilder, LLVM.Value, Type, LLVM.Value),
+                ),
+            ]
+
+            llvm_probe = (LLVM.triple, (LLVM.Module,))
+            precompile(llvm_probe...)
+            for (name, (f, types)) in core_functions
+                precompile(f, types) && isvalid_code(f, types) ||
+                    error("$name failed to compile")
+            end
+            for (name, (f, types)) in llvm_functions
+                precompile(f, types) && isvalid_code(f, types) ||
+                    error("$name failed to compile")
+            end
+
+            struct Foo end
+            Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
+
+            invalidated = String[]
+            for (name, (f, types)) in core_functions
+                isvalid_code(f, types) || push!(invalidated, name)
+            end
+            # LLVM-calling functions can only stay valid when LLVM.jl itself is not
+            # invalidated by `show(::IO, ::Type)` (JuliaLLVM/LLVM.jl#751).
+            if isvalid_code(llvm_probe...)
+                for (name, (f, types)) in llvm_functions
+                    isvalid_code(f, types) || push!(invalidated, name)
+                end
+            end
+            isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+        """
+        cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+        @test success(cmd)
+    end
+end
+
+end # module InvalidationTests
