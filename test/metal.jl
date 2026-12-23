@@ -93,8 +93,8 @@ end
     @test ext !== nothing
     GPUCompiler = Enzyme.Compiler.GPUCompiler
     @static if isdefined(GPUCompiler, :FrozenWorld)
-        w_ext = @atomic :acquire ext.initialization_world.world
-        w_cpu = @atomic :acquire Enzyme.Compiler.initialization_world.world
+        w_ext = Base.@atomic :acquire ext.initialization_world.world
+        w_cpu = Base.@atomic :acquire Enzyme.Compiler.initialization_world.world
         @test w_ext != 0
         @test w_ext >= w_cpu
         f = () -> return
