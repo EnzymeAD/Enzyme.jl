@@ -185,6 +185,39 @@ function EnzymeTarget()
     return EnzymeTarget(DefaultCompilerTarget())
 end
 
+# Run Enzyme's own CPU compiler jobs in the world captured at the end of `__init__`, so
+# packages loaded later do not invalidate and recompile the precompiled compiler (following
+# GPUCompiler#1177 / CUDA.jl#3703). Only freeze Enzyme's own CPU target+params; jobs
+# wrapping a foreign backend target/params (e.g. CUDA's `PTXCompilerTarget`) stay unfrozen
+# here because that backend may load after Enzyme.
+@static if isdefined(GPUCompiler, :FrozenWorld)
+    const initialization_world = GPUCompiler.FrozenWorld()
+    freeze_compiler!() = (GPUCompiler.freeze!(initialization_world); nothing)
+
+    GPUCompiler.compiler_world(
+        @nospecialize(
+            job::CompilerJob{
+                EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+                EnzymeCompilerParams{PrimalCompilerParams},
+            }
+        )
+    ) = initialization_world
+    GPUCompiler.compiler_world(
+        @nospecialize(
+            job::CompilerJob{
+                EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+                PrimalCompilerParams,
+            }
+        )
+    ) = initialization_world
+
+    @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) =
+        GPUCompiler.invoke_compiler(f, job, args...)
+else
+    freeze_compiler!() = nothing
+    @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) = f(job, args...)
+end
+
 # TODO: We shouldn't blanket opt-out
 GPUCompiler.check_invocation(job::CompilerJob{EnzymeTarget}, entry::LLVM.Function) = nothing
 
@@ -8514,6 +8547,20 @@ end
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
 
+function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
+    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
+    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
+    # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
+    LLVM.dispose(mod)
+    if obj.adjoint isa Ptr{Nothing}
+        autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
+    end
+    if obj.primal isa Ptr{Nothing} && primal_name isa String
+        autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+    end
+    return obj
+end
+
 const cache_lock = ReentrantLock()
 @inline function cached_compilation(@nospecialize(job::CompilerJob))::CompileResult
     key = hash(job)
@@ -8523,16 +8570,7 @@ const cache_lock = ReentrantLock()
     return try
         obj = get(cache, key, nothing)
         if obj === nothing
-            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
-            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
-            # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
-            LLVM.dispose(mod)
-            if obj.adjoint isa Ptr{Nothing}
-                autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
-            end
-            if obj.primal isa Ptr{Nothing} && primal_name isa String
-                autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
-            end
+            obj = invoke_compiler_world(_compile_and_link, job)::CompileResult
             cache[key] = obj
         end
         obj
