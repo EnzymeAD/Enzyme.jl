@@ -1707,4 +1707,9 @@ end
 include("late_generated.jl")
 include("precompile.jl")
 
+function __init__()
+    Compiler.freeze_compiler!()
+    return nothing
+end
+
 end # module
