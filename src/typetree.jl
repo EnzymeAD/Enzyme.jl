@@ -420,7 +420,8 @@ function typetree_inner(
         dl,
         seen::TypeTreeTable,
     ) where {T}
-    tt = copy(typetree(T == UInt8 ? Nothing : T, ctx, dl, seen))
+    # No claim about the pointee of a byte pointer or of a tape pointer.
+    tt = copy(typetree(T == UInt8 || T == TapePointee ? Nothing : T, ctx, dl, seen))
     @static if Base.USE_GPL_LIBS
         cholmod_exception = T != SparseArrays.LibSuiteSparse.cholmod_dense_struct && T != SparseArrays.LibSuiteSparse.cholmod_sparse_struct && T != SparseArrays.LibSuiteSparse.cholmod_factor_struct
     else
