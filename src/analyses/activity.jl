@@ -412,15 +412,16 @@ Base.@nospecializeinfer @inline function active_reg_inner(
 
     @assert !Base.isabstracttype(T)
     if !(Base.isconcretetype(T) || T <: Tuple || T isa UnionAll)
-        throw(AssertionError("Type $T is not concrete type or concrete tuple"))
+        throw(AssertionError(lazy"Type $T is not concrete type or concrete tuple"))
     end
 
     nT = if T <: Tuple && !(T isa UnionAll)
+        params = T.parameters::Core.SimpleVector
         Tuple{
             (
-                ntuple(length(T.parameters)) do i
+                ntuple(length(params)) do i
                     Base.@_inline_meta
-                    sT = T.parameters[i]
+                    sT = params[i]
                     if sT isa TypeVar
                         Any
                     elseif sT isa Core.TypeofVararg

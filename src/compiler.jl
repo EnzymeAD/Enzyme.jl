@@ -2440,7 +2440,7 @@ function julia_undef_value_for_type(
         end
         return ConstantStruct(ty, vals).ref
     end
-    throw(AssertionError("Unknown type to val: $(Ty)"))
+    throw(AssertionError("Unknown type to val: " * string(ty)))
 end
 
 # If count is nothing, it represents that we have an allocation of one of `Ty`. If it is a tuple LLVM values, it represents {the total size in bytes, the aligned size of each element}
@@ -2493,7 +2493,7 @@ function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType),
         end
 
         if fieldcount(Ty) == 0
-            error("Error handling recursive stores for $Ty which has a fieldcount of 0")
+            error(lazy"Error handling recursive stores for $Ty which has a fieldcount of 0")
         end
 
         T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
@@ -2848,7 +2848,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
                     if ty.element_type isa LLVM.PointerType && ty.element_type.addrspace == 10
                         Any
                     else
-                        throw(AssertionError("jlty=$jlty ty=$ty"))
+                        throw(AssertionError(lazy"jlty=$jlty ty=$(string(ty))"))
                     end
                 end
                 npath = copy(path)
@@ -2869,7 +2869,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
         if isa(ty, LLVM.StructType)
             i = 1
             if !(jlty isa DataType)
-                throw(AssertionError("Could not handle non datatype $jlty in zero_single_allocation $ty"))
+                throw(AssertionError(lazy"Could not handle non datatype $jlty in zero_single_allocation $(string(ty))"))
             end
             desc = Base.DataTypeFieldDesc(jlty)
             for ii in 1:fieldcount(jlty)
@@ -2890,7 +2890,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
                 end
             end
             if i != Int(length(ty.elements)) + 1
-                throw(AssertionError("Number of non-ghost elements of julia type $jlty ($i) did not match number number of elements of llvmtype $(string(ty)) ($(length(ty.elements))) "))
+                throw(AssertionError(lazy"Number of non-ghost elements of julia type $jlty ($i) did not match number number of elements of llvmtype $(string(ty)) ($(length(ty.elements))) "))
             end
             continue
         end
@@ -2922,7 +2922,7 @@ function zero_allocation(
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     T_prjlvalue_UT = LLVM.PointerType(T_jlvalue)
 
-    name = "zeroType." * string(jlType)
+    name = "zeroType." * String(nameof(jlType)) * "." * string(objectid(jlType))
     if atomic
         name = name * ".atomic"
     end
@@ -3450,11 +3450,7 @@ function enzyme!(
         source_typ = eltype(T)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             if !(T <: Const)
-                error(
-                    "Type of ghost or constant type " *
-                        string(T) *
-                        " is marked as differentiable.",
-                )
+                error(lazy"Type of ghost or constant type $T is marked as differentiable.")
             end
             continue
         end
@@ -3523,14 +3519,12 @@ function enzyme!(
         end
     end
     if length(uncacheable_args) != length(collect(primalf.parameters))
-        msg = sprint() do io
-            println(io, "length(uncacheable_args) != length(collect(parameters(primalf))) ")
-            println(io, "TT=", TT)
-            println(io, "modifiedBetween=", modifiedBetween)
-            println(io, "uncacheable_args=", uncacheable_args)
-            println(io, "primal", string(primalf))
-        end
-        throw(AssertionError(msg))
+        primal_str = string(primalf)
+        throw(
+            AssertionError(
+                lazy"length(uncacheable_args) != length(collect(parameters(primalf))) \nTT=$TT\nmodifiedBetween=$modifiedBetween\nuncacheable_args=$uncacheable_args\nprimal$primal_str\n",
+            ),
+        )
     end
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
@@ -3917,7 +3911,7 @@ function create_abi_wrapper(
                 push!(ActiveRetTypes, Nothing)
             end
         else
-            error("calling convention should be annotated, got $T")
+            error(lazy"calling convention should be annotated, got $T")
         end
     end
 
@@ -3945,7 +3939,7 @@ function create_abi_wrapper(
                 if !allocatedinline(actualRetType)
                     throw(
                         AssertionError(
-                            "Base.allocatedinline(actualRetType) returns false: actualRetType = $(actualRetType), rettype = $(rettype)",
+                            lazy"Base.allocatedinline(actualRetType) returns false: actualRetType = $actualRetType, rettype = $rettype",
                         ),
                     )
                 end
@@ -4194,15 +4188,11 @@ function create_abi_wrapper(
             if isboxed
                 @assert arg_roots == 0
                 if is_split
-                    msg = sprint() do io
-                        println(
-                            io,
-                            "Unimplemented: Had active input arg needing a box in split mode",
-                        )
-                        println(io, T, " at index ", i)
-                        println(io, TT)
-                    end
-                    throw(AssertionError(msg))
+                    throw(
+                        AssertionError(
+                            lazy"Unimplemented: Had active input arg needing a box in split mode\n$T at index $i\n$TT\n",
+                        ),
+                    )
                 end
                 @assert !is_split
                 # TODO replace with better enzyme_zero
@@ -4677,6 +4667,7 @@ function create_abi_wrapper(
                 isboxed = GPUCompiler.deserves_argbox(T′)
                 if !isboxed
                     eval = extract_value!(builder, val, returnNum)
+                    tname = T′ isa DataType ? String(nameof(T′)) : ""
                     ptr = inbounds_gep!(
                         builder,
                         jltype,
@@ -4686,13 +4677,13 @@ function create_abi_wrapper(
                             LLVM.ConstantInt(LLVM.IntType(32), 0),
                             LLVM.ConstantInt(LLVM.IntType(32), activeNum),
                         ],
-                        "revcombined_wrap_sret_gep_active_$(i)_$(T′)"
+                        "revcombined_wrap_sret_gep_active_$(i)_$(tname)"
                     )
                     extract_struct_into!(
                         builder,
                         ptr,
                         eval,
-                        "revcombined_wrap_sret_extract_active_$(i)_$(T′)"
+                        "revcombined_wrap_sret_extract_active_$(i)_$(tname)"
                     )
                     returnNum += 1
                 end
@@ -6631,7 +6622,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     if length(modifiedBetween) != length(TT.parameters)
         throw(
             AssertionError(
-                "length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(TT.parameters))] at TT=$TT",
+                lazy"length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(TT.parameters))] at TT=$TT",
             ),
         )
     end
@@ -7111,7 +7102,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
                 else
                     if byref != GPUCompiler.BITS_VALUE
-                        throw(AssertionError("Expected cc to be bits_value, found $byref, ty=$source_typ, cg_typ=$codegen_typ, inst=$(string(inst))\n\n$(string(fn))\n\n$fn\n\n$(string(inst.parent.parent))"))
+                        throw(AssertionError(lazy"Expected cc to be bits_value, found $byref, ty=$source_typ, cg_typ=$(string(codegen_typ)), inst=$(string(inst))\n\n$(string(fn))\n\n$(string(fn))\n\n$(string(inst.parent.parent))"))
                     end
                     source_typ
                 end
@@ -7752,7 +7743,7 @@ include("typeutils/recursive_add.jl")
         )
     else
         error(
-            "Active return values with automatic pullback (differential return value) deduction only supported for floating-like values and not type $T. If mutable memory, please use Duplicated. Otherwise, you can explicitly specify a pullback by using split mode, e.g. autodiff_thunk(ReverseSplitWithPrimal, ...)",
+            lazy"Active return values with automatic pullback (differential return value) deduction only supported for floating-like values and not type $T. If mutable memory, please use Duplicated. Otherwise, you can explicitly specify a pullback by using split mode, e.g. autodiff_thunk(ReverseSplitWithPrimal, ...)",
         )
     end
 end
@@ -7784,7 +7775,7 @@ const DumpLLVMCall = Ref(false)
     argtt = tt.parameters[1]
     rettype = rt.parameters[1]
     argtypes = DataType[argtt.parameters...]
-    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:N]
+    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:(N::Int)]
 
     if false && CC <: PrimalErrorThunk
         primargs = [
@@ -7864,7 +7855,7 @@ const DumpLLVMCall = Ref(false)
                 end
             end
             narrowed = Expr[]
-            for i in 1:length(args)
+            for i in 1:length(args::Tuple)
                 push!(narrowed, :(args[$i]::$(argtys[i + 1])))
             end
             return quote
@@ -7885,7 +7876,7 @@ const DumpLLVMCall = Ref(false)
                 eltype(rettype) === DataType
         )
         rrt = eltype(rettype)
-        error("Return type `$rrt` not marked Const, but is ghost or const type.")
+        error(lazy"Return type `$rrt` not marked Const, but is ghost or const type.")
     end
 
     needs_rooting = false
@@ -8047,7 +8038,7 @@ const DumpLLVMCall = Ref(false)
             end
             push!(ccexprs, argexpr)
         else
-            error("calling convention should be annotated, got $T")
+            error(lazy"calling convention should be annotated, got $T")
         end
     end
 
@@ -8147,11 +8138,7 @@ const DumpLLVMCall = Ref(false)
                 push!(sret_types, Nothing)
             elseif rettype <: Const
             else
-                msg = sprint() do io
-                    println(io, "rettype=", rettype)
-                    println(io, "CC=", CC)
-                end
-                throw(AssertionError(msg))
+                throw(AssertionError(lazy"rettype=$rettype\nCC=$CC\n"))
             end
         end
 
@@ -8270,7 +8257,13 @@ const DumpLLVMCall = Ref(false)
                         tape = callparams[end - 1]
                     end
                     if tape.value_type != llty
-                        throw(AssertionError("Mismatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
+                        vt_str = string(tape.value_type)
+                        llty_str = string(llty)
+                        throw(
+                            AssertionError(
+                                lazy"Mismatched Tape type, expected $vt_str found $llty_str from $TapeType arg_roots=$arg_roots",
+                            ),
+                        )
                     end
                 end
             end
@@ -8687,8 +8680,7 @@ end
         rrt_activity.state == AnyState
     end
     if rrt_const
-        estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
-        return error(estr)
+        return error(lazy"Return type `$rrt` not marked Const, but type is guaranteed to be constant")
     end
 
     rt2 = if !run_enzyme

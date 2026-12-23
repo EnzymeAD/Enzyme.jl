@@ -528,12 +528,12 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         return TypeTree()
     end
 
-    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in T.parameters)
+    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in (T.parameters::Core.SimpleVector))
         return TypeTree()
     end
 
     if T <: AbstractFloat
-        throw(AssertionError("Unknown floating point type $T"))
+        throw(AssertionError(lazy"Unknown floating point type $T"))
     end
 
     try

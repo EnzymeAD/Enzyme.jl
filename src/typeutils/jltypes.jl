@@ -131,7 +131,7 @@ function non_rooted_types(@nospecialize(typ::DataType))
                 continue
             end
             if !(styp isa DataType)
-                throw(AssertionError("Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
+                throw(AssertionError(lazy"Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
             end
 
             if fieldcount(styp) == 0
@@ -181,7 +181,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
                 continue
             end
             if !(styp isa DataType)
-                throw(AssertionError("Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
+                throw(AssertionError(lazy"Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
             end
             push!(next, (styp, false))
         end
@@ -245,7 +245,7 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
     end
 
     if codegen_i > length(codegen_types)
-        throw(AssertionError("codegen_i=$codegen_i > length(codegen_types)=$(length(codegen_types)) orig_i=$orig_i, last_cc=$last_cc source_typ=$source_typ rooted_typ=$rooted_typ arg_jl_i=$arg_jl_i parmsRemoved=$parmsRemoved"))
+        throw(AssertionError(lazy"codegen_i=$codegen_i > length(codegen_types)=$(length(codegen_types)) orig_i=$orig_i, last_cc=$last_cc source_typ=$source_typ rooted_typ=$rooted_typ arg_jl_i=$arg_jl_i parmsRemoved=$parmsRemoved"))
     end
 
     codegen_typ = codegen_types[codegen_i]
@@ -274,7 +274,7 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
             last_cc = GPUCompiler.BITS_VALUE
         elseif llvm_source_typ isa LLVM.PointerType
             if llvm_source_typ != codegen_typ
-                throw(AssertionError("Mismatch codegen type llvm_source_typ=$(string(llvm_source_typ)) codegen_typ=$(string(codegen_typ)) source_i=$source_i source_sig=$source_sig, source_typ=$source_typ, codegen_i=$codegen_i, codegen_types=$(string(codegen_types))"))
+                throw(AssertionError(lazy"Mismatch codegen type llvm_source_typ=$(string(llvm_source_typ)) codegen_typ=$(string(codegen_typ)) source_i=$source_i source_sig=$source_sig, source_typ=$source_typ, codegen_i=$codegen_i, codegen_types=$(string(codegen_types))"))
             end
             push!(
                 args,
