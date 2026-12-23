@@ -213,9 +213,12 @@ end
 
     @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) =
         GPUCompiler.invoke_compiler(f, job, args...)
+    @inline invoke_frozen_world(f, args...) =
+        GPUCompiler.invoke_frozen(f, initialization_world, args...)
 else
     freeze_compiler!() = nothing
     @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) = f(job, args...)
+    @inline invoke_frozen_world(f, args...) = f(args...)
 end
 
 # TODO: We shouldn't blanket opt-out

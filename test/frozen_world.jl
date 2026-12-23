@@ -5,8 +5,32 @@ using Test
 
 const GPUCompiler = Enzyme.Compiler.GPUCompiler
 
+# Custom IO type defined after Enzyme has loaded (so it does not exist in
+# `initialization_world`). Reflection must print in the caller's world.
+struct LateIO <: IO
+    buf::IOBuffer
+end
+Base.write(io::LateIO, x::UInt8) = write(io.buf, x)
+
 @testset "frozen compiler world" begin
     f(x) = x^2 + 3.0 * x
+
+    @testset "reflection prints to late IO" begin
+        io = LateIO(IOBuffer())
+        Enzyme.Compiler.enzyme_code_llvm(io, f, Active, Tuple{Active{Float64}})
+        ir = String(take!(io.buf))
+        @test occursin("fadd", ir)
+
+        io2 = LateIO(IOBuffer())
+        Enzyme.Compiler.enzyme_code_native(io2, f, Active, Tuple{Active{Float64}})
+        asm = String(take!(io2.buf))
+        @test !isempty(asm)
+    end
+
+    @testset "enzyme_code_typed works in frozen world" begin
+        ci = Enzyme.Compiler.enzyme_code_typed(f, Active, Tuple{Active{Float64}})
+        @test !isempty(ci)
+    end
 
     @static if isdefined(GPUCompiler, :FrozenWorld)
         @testset "compiler_world is frozen for CPU jobs" begin
@@ -30,6 +54,18 @@ const GPUCompiler = Enzyme.Compiler.GPUCompiler
                     CALLS[] += 1
                     return @invoke Enzyme.Compiler._thunk(job::GPUCompiler.CompilerJob)
                 end
+                function Enzyme.Compiler.post_optimize!(
+                        mod::Enzyme.LLVM.Module,
+                        tm::Enzyme.LLVM.TargetMachine;
+                        callconv::Bool = true,
+                    )
+                    CALLS[] += 1
+                    return @invoke Enzyme.Compiler.post_optimize!(
+                        mod::Enzyme.LLVM.Module,
+                        tm::Union{Nothing, Enzyme.LLVM.TargetMachine};
+                        callconv,
+                    )
+                end
                 if ARGS[1] == "unfreeze"
                     GPUCompiler.unfreeze_compiler!()
                 end
@@ -39,10 +75,12 @@ const GPUCompiler = Enzyme.Compiler.GPUCompiler
                     Enzyme.Compiler.cached_compilation(job)
                 end
                 @test res isa Enzyme.Compiler.CompileResult
+                ir = sprint(Enzyme.Compiler.enzyme_code_llvm, g, Active, Tuple{Active{Float64}})
+                @test !isempty(ir)
                 if ARGS[1] == "frozen"
                     @test CALLS[] == 0
                 else
-                    @test CALLS[] > 0
+                    @test CALLS[] >= 2
                 end
             """
             cmd_base = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
