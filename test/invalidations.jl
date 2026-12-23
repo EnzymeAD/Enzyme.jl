@@ -100,6 +100,10 @@ end
                     Enzyme.Compiler.emit_conditional_throw!,
                     (LLVM.IRBuilder, LLVM.Value, Type, LLVM.Value),
                 ),
+                "typetree_inner" => (
+                    Enzyme.typetree_inner,
+                    (Type, LLVM.Context, String, Enzyme.TypeTreeTable),
+                ),
             ]
 
             llvm_probes = [

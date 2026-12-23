@@ -7772,7 +7772,7 @@ const DumpLLVMCall = Ref(false)
     argtt = tt.parameters[1]
     rettype = rt.parameters[1]
     argtypes = DataType[argtt.parameters...]
-    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:N]
+    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:(N::Int)]
 
     if false && CC <: PrimalErrorThunk
         primargs = [
@@ -7852,7 +7852,7 @@ const DumpLLVMCall = Ref(false)
                 end
             end
             narrowed = Expr[]
-            for i in 1:length(args)
+            for i in 1:length(args::Tuple)
                 push!(narrowed, :(args[$i]::$(argtys[i + 1])))
             end
             return quote
@@ -7873,7 +7873,7 @@ const DumpLLVMCall = Ref(false)
                 eltype(rettype) === DataType
         )
         rrt = eltype(rettype)
-        error("Return type `$rrt` not marked Const, but is ghost or const type.")
+        error(lazy"Return type `$rrt` not marked Const, but is ghost or const type.")
     end
 
     needs_rooting = false
@@ -8135,11 +8135,7 @@ const DumpLLVMCall = Ref(false)
                 push!(sret_types, Nothing)
             elseif rettype <: Const
             else
-                msg = sprint() do io
-                    println(io, "rettype=", rettype)
-                    println(io, "CC=", CC)
-                end
-                throw(AssertionError(msg))
+                throw(AssertionError(lazy"rettype=$rettype\nCC=$CC\n"))
             end
         end
 
@@ -8258,7 +8254,13 @@ const DumpLLVMCall = Ref(false)
                         tape = callparams[end - 1]
                     end
                     if tape.value_type != llty
-                        throw(AssertionError("Mismatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
+                        vt_str = string(tape.value_type)
+                        llty_str = string(llty)
+                        throw(
+                            AssertionError(
+                                lazy"Mismatched Tape type, expected $vt_str found $llty_str from $TapeType arg_roots=$arg_roots",
+                            ),
+                        )
                     end
                 end
             end

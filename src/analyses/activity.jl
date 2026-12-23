@@ -416,11 +416,12 @@ Base.@nospecializeinfer @inline function active_reg_inner(
     end
 
     nT = if T <: Tuple && !(T isa UnionAll)
+        params = T.parameters::Core.SimpleVector
         Tuple{
             (
-                ntuple(length(T.parameters)) do i
+                ntuple(length(params)) do i
                     Base.@_inline_meta
-                    sT = T.parameters[i]
+                    sT = params[i]
                     if sT isa TypeVar
                         Any
                     elseif sT isa Core.TypeofVararg
