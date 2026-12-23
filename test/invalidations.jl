@@ -102,8 +102,14 @@ end
                 ),
             ]
 
-            llvm_probe = (LLVM.triple, (LLVM.Module,))
-            precompile(llvm_probe...)
+            llvm_probes = [
+                (LLVM.triple, (LLVM.Module,)),
+                (LLVM.LLVMType, (LLVM.API.LLVMTypeRef,)),
+                (LLVM.Instruction, (LLVM.API.LLVMValueRef,)),
+            ]
+            for probe in llvm_probes
+                precompile(probe...)
+            end
             for (name, (f, types)) in core_functions
                 precompile(f, types) && isvalid_code(f, types) ||
                     error("$name failed to compile")
@@ -121,8 +127,11 @@ end
                 isvalid_code(f, types) || push!(invalidated, name)
             end
             # LLVM-calling functions can only stay valid when LLVM.jl itself is not
-            # invalidated by `show(::IO, ::Type)` (JuliaLLVM/LLVM.jl#751).
-            if isvalid_code(llvm_probe...)
+            # invalidated by `show(::IO, ::Type)` (JuliaLLVM/LLVM.jl#751) and on Julia 1.12+
+            # (on Julia < 1.12, `Base.throw_checksize_error` for `AbstractArray[UnitRange]`
+            # slices such as `LLVM.UserOperandSet[2:end]` still formats `Base.OneTo` via
+            # `show(::IO, ::Type)`).
+            if VERSION >= v"1.12" && all(probe -> isvalid_code(probe...), llvm_probes)
                 for (name, (f, types)) in llvm_functions
                     isvalid_code(f, types) || push!(invalidated, name)
                 end
@@ -130,7 +139,11 @@ end
             isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
         """
         cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
-        @test success(cmd)
+        out = IOBuffer()
+        err = IOBuffer()
+        ok = success(pipeline(cmd; stdout = out, stderr = err))
+        ok || println(stderr, "Child process failed:\n", String(take!(err)))
+        @test ok
     end
 end
 
