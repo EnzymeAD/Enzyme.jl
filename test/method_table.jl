@@ -81,7 +81,8 @@ mt_test_stacked_caller(x::Float64) = (mt_test_fn(x), mt_shared_fn(x))
 
     # Inference under the Enzyme job sees both the backend's and the shared overlay.
     interp = GPUCompiler.get_interpreter(job)
-    @test Core.Compiler.method_table(interp) isa GPUCompiler.StackedMethodTable
+    @test Core.Compiler.method_table(interp) isa Enzyme.Compiler.Interpreter.EnzymeMethodTableView
+    @test Core.Compiler.method_table(interp).table isa GPUCompiler.StackedMethodTable
     @test Enzyme.Compiler.return_type(interp, mi) === Tuple{String, String}
 
     # Method lookups (e.g. for the primal of a kernel) go through every table in the stack.

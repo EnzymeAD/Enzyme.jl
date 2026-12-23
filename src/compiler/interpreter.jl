@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive
+import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..method_tables
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -59,13 +59,94 @@ end
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end
 
+# Concrete wrapper around an arbitrary `Core.Compiler.MethodTableView` so
+# `EnzymeInterpreter{T}` stays a single non-MT-parameterized type (avoiding
+# duplicate `Core.Compiler` / `Enzyme.Compiler` specializations per backend
+# method-table view) while giving `Core.Compiler.findall` and `findsup` concrete
+# return types. Without this, having >4 `MethodTableView` subtypes loaded (e.g.
+# `GPUCompiler.MethodTableStack`, `CompilerCaching.StackedMethodTable`) causes
+# `findall(sig, method_table(interp))` inside `Core.Compiler.find_union_split_method_matches`
+# to infer as `Any`, turning `1:length(thismatches)` into `(:)(::Int, ::Real)` ->
+# `promote` -> `Base.sametype_error` -> `Base.show(::IO, ::Type)` and invalidating
+# `Core.Compiler` + `EnzymeInterpreter` on any `Base.show(::IO, ::Type{T})` definition.
+struct EnzymeMethodTableView <: Core.Compiler.MethodTableView
+    table::Core.Compiler.MethodTableView
+end
+EnzymeMethodTableView(view::EnzymeMethodTableView) = view
+
+Core.Compiler.isoverlayed(view::EnzymeMethodTableView)::Bool =
+    Core.Compiler.isoverlayed(view.table)::Bool
+
+@static if VERSION >= v"1.14.0-DEV.3088"
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+            include_ambiguous::Bool = false,
+        )::Union{Nothing, Core.Compiler.MethodLookupResult}
+        return Core.Compiler.findall(sig, view.table; limit, include_ambiguous)::Union{Nothing, Core.Compiler.MethodLookupResult}
+    end
+elseif HAS_INTEGRATED_CACHE
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+        )::Union{Nothing, Core.Compiler.MethodLookupResult}
+        return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodLookupResult}
+    end
+else
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+        )::Union{Nothing, Core.Compiler.MethodMatchResult}
+        return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodMatchResult}
+    end
+end
+
+@static if HAS_INTEGRATED_CACHE
+    function Core.Compiler.findsup(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView,
+        )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
+        return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
+    end
+else
+    function Core.Compiler.findsup(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView,
+        )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
+        return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
+    end
+end
+
+method_tables(view::EnzymeMethodTableView) = method_tables(view.table)
+@inline Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::EnzymeMethodTableView) =
+    Enzyme.has_method(sig, world, view.table)
+@inline Enzyme.lookup_world(
+    @nospecialize(sig::Type),
+    world::UInt,
+    view::EnzymeMethodTableView,
+    min_world::Ref{UInt},
+    max_world::Ref{UInt},
+) = Enzyme.lookup_world(sig, world, view.table, min_world, max_world)
+
+@static if isdefined(GPUCompiler, :method_table_view_world)
+    GPUCompiler.method_table_view_world(view::EnzymeMethodTableView) =
+        GPUCompiler.method_table_view_world(view.table)
+end
+@static if isdefined(GPUCompiler, :overlay_tables)
+    GPUCompiler.overlay_tables(view::EnzymeMethodTableView) =
+        GPUCompiler.overlay_tables(view.table)
+end
+
 struct EnzymeInterpreter{T} <: AbstractInterpreter
     @static if HAS_INTEGRATED_CACHE
         token::Any
     else
         code_cache::CodeCache
     end
-    method_table::Core.Compiler.MethodTableView
+    method_table::EnzymeMethodTableView
 
     # Cache of inference results for this particular interpreter
     local_cache::@static if isdefined(Core.Compiler, :InferenceCache)
@@ -208,6 +289,7 @@ function EnzymeInterpreter(
     elseif mt isa Core.MethodTable
         mt = Core.Compiler.OverlayMethodTable(world, mt)
     end
+    mt = EnzymeMethodTableView(mt)
 
     return EnzymeInterpreter(
         cache_or_token,
@@ -271,7 +353,7 @@ function EnzymeInterpreter(
     )
     return EnzymeInterpreter(
         cache_or_token,
-        mt,
+        EnzymeMethodTableView(mt),
         local_cache,
         world,
         inf_params,
