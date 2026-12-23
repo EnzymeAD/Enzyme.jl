@@ -2337,48 +2337,47 @@ function julia_sanitize(
         B::LLVM.API.LLVMBuilderRef,
         mask::LLVM.API.LLVMValueRef,
     )::LLVM.API.LLVMValueRef
+    CheckNan[] || return val
     orig = LLVM.Value(orig)
     val = LLVM.Value(val)
     B = LLVM.IRBuilder(B)
-    if CheckNan[]
-        current_bb = B.insert_block
-        fn = current_bb.parent
-        mod = fn.parent
-        ty = val.value_type
-        vt = LLVM.VoidType()
-        FT = LLVM.FunctionType(vt, [ty, LLVM.PointerType(LLVM.Int8Type())])
+    current_bb = B.insert_block
+    fn = current_bb.parent
+    mod = fn.parent
+    ty = val.value_type
+    vt = LLVM.VoidType()
+    FT = LLVM.FunctionType(vt, [ty, LLVM.PointerType(LLVM.Int8Type())])
 
-        stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
-        if orig !== nothing && isa(orig, LLVM.Instruction)
-            bt = GPUCompiler.backtrace(orig)
-            stringv *= _safe_show_backtrace(enzyme_world_if_active(), bt)
-        end
-
-        fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
-        if isempty(fn.blocks)
-            let builder = IRBuilder()
-                entry = BasicBlock(fn, "entry")
-                good = BasicBlock(fn, "good")
-                bad = BasicBlock(fn, "bad")
-                position!(builder, LLVM.at_end(entry))
-                inp, sval = collect(fn.parameters)
-                cmp = fcmp!(builder, LLVM.RealPredicate.UNO, inp, inp)
-
-                br!(builder, cmp, bad, good)
-
-                position!(builder, LLVM.at_end(good))
-                ret!(builder)
-
-                position!(builder, LLVM.at_end(bad))
-
-                emit_error(builder, nothing, sval, EnzymeNoDerivativeError{Nothing, Nothing})
-                unreachable!(builder)
-                dispose(builder)
-            end
-        end
-        # val =
-        call!(B, FT, fn, LLVM.Value[val, globalstring_ptr!(B, stringv)])
+    stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
+    if orig !== nothing && isa(orig, LLVM.Instruction)
+        bt = GPUCompiler.backtrace(orig)
+        stringv *= _safe_show_backtrace(enzyme_world_if_active(), bt)
     end
+
+    fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
+    if isempty(fn.blocks)
+        let builder = IRBuilder()
+            entry = BasicBlock(fn, "entry")
+            good = BasicBlock(fn, "good")
+            bad = BasicBlock(fn, "bad")
+            position!(builder, LLVM.at_end(entry))
+            inp, sval = collect(fn.parameters)
+            cmp = fcmp!(builder, LLVM.RealPredicate.UNO, inp, inp)
+
+            br!(builder, cmp, bad, good)
+
+            position!(builder, LLVM.at_end(good))
+            ret!(builder)
+
+            position!(builder, LLVM.at_end(bad))
+
+            emit_error(builder, nothing, sval, EnzymeNoDerivativeError{Nothing, Nothing})
+            unreachable!(builder)
+            dispose(builder)
+        end
+    end
+    # val =
+    call!(B, FT, fn, LLVM.Value[val, globalstring_ptr!(B, stringv)])
     return val.ref
 end
 
@@ -3235,7 +3234,7 @@ function __init__()
     API.typeWarning!(false)
     API.EnzymeNonPower2Cache!(false)
     API.EnzymeSetHandler(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_error,
             LLVM.API.LLVMValueRef,
             (
@@ -3249,7 +3248,7 @@ function __init__()
         )
     )
     API.EnzymeSetSanitizeDerivatives(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_sanitize,
             LLVM.API.LLVMValueRef,
             (
@@ -3261,21 +3260,21 @@ function __init__()
         )
     )
     API.EnzymeSetRuntimeInactiveError(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             emit_inacterror,
             Cvoid,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetDefaultTapeType(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_default_tape_type,
             LLVM.API.LLVMTypeRef,
             (LLVM.API.LLVMContextRef,)
         )
     )
     API.EnzymeSetCustomAllocator(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_allocator,
             LLVM.API.LLVMValueRef,
             (
@@ -3289,14 +3288,14 @@ function __init__()
         )
     )
     API.EnzymeSetCustomDeallocator(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_deallocator,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetPostCacheStore(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_post_cache_store,
             Ptr{LLVM.API.LLVMValueRef},
             (LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef, Ptr{UInt64})
@@ -3304,28 +3303,28 @@ function __init__()
     )
 
     API.EnzymeSetCustomZero(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             zero_allocation,
             Cvoid,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMTypeRef, LLVM.API.LLVMValueRef, UInt8)
         )
     )
     API.EnzymeSetFixupReturn(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             fixup_return,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetUndefinedValueForType(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_undef_value_for_type,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMModuleRef, LLVM.API.LLVMTypeRef, UInt8)
         )
     )
     API.EnzymeSetShadowAllocRewrite(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             shadow_alloc_rewrite,
             Cvoid,
             (LLVM.API.LLVMValueRef, API.EnzymeGradientUtilsRef, LLVM.API.LLVMValueRef, UInt64, LLVM.API.LLVMValueRef, UInt8)

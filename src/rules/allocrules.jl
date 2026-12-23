@@ -152,7 +152,7 @@ end
             "jl_alloc_genericmemory_unchecked", "ijl_alloc_genericmemory_unchecked",
             "julia.gc_alloc_memory",
         ),
-        @cfunction(
+        Enzyme.@callback_cfunction(
             array_shadow_handler,
             LLVM.API.LLVMValueRef,
             (
