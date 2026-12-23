@@ -75,7 +75,7 @@ end
     ext = Base.get_extension(Enzyme, :EnzymeAMDGPUExt)
     @test ext !== nothing
     GPUCompiler = Enzyme.Compiler.GPUCompiler
-    @static if isdefined(GPUCompiler, :FrozenWorld)
+    @static if isdefined(Enzyme.Compiler.GPUCompiler, :FrozenWorld)
         w_ext = Base.@atomic :acquire ext.initialization_world.world
         w_cpu = Base.@atomic :acquire Enzyme.Compiler.initialization_world.world
         @test w_ext != 0
