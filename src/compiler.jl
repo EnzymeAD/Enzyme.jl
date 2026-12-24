@@ -5493,12 +5493,13 @@ function lower_convention(
         if TT === nothing
             return false
         end
-        if idx > length(TT.parameters)
-            throw(AssertionError("TT=$TT, args=$args idx=$idx"))
+        params = (Base.unwrap_unionall(TT)::DataType).parameters::Core.SimpleVector
+        if idx > length(params)
+            throw(AssertionError(lazy"TT=$TT, args=$args idx=$idx"))
         end
         return (
-            TT.parameters[idx] <: MixedDuplicated ||
-                TT.parameters[idx] <: BatchMixedDuplicated
+            params[idx] <: MixedDuplicated ||
+                params[idx] <: BatchMixedDuplicated
         ) &&
             run_enzyme
     end

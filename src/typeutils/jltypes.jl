@@ -214,7 +214,19 @@ end
 
 struct RemovedParam end
 
-function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nospecialize(rooted_typ::Union{Nothing, Type}), source_i::Int, orig_i::Int, arg_jl_i::Int, codegen_i::Int, last_cc, parmsRemoved, @nospecialize(source_sig::Type))
+function handle_param(
+        args::Vector{Any},
+        codegen_types::LLVM.FunctionTypeParameterSet,
+        @nospecialize(source_typ::Type),
+        @nospecialize(rooted_typ::Union{Nothing, Type}),
+        source_i::Int,
+        orig_i::Int,
+        arg_jl_i::Int,
+        codegen_i::Int,
+        last_cc::Union{Nothing, GPUCompiler.ArgumentCC, Type{RemovedParam}},
+        parmsRemoved::Vector{UInt64},
+        @nospecialize(source_sig::Type),
+    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, Type{RemovedParam}}}
     if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
         push!(
             args, (
@@ -366,9 +378,11 @@ function classify_arguments(
         orig_i += 1
     end
 
-    last_cc = nothing
+    last_cc::Union{Nothing, GPUCompiler.ArgumentCC, Type{RemovedParam}} = nothing
     source_i = 0
-    for (arg_jl_i, source_typ) in enumerate(source_sig.parameters)
+    params = (Base.unwrap_unionall(source_sig)::DataType).parameters::Core.SimpleVector
+    for (arg_jl_i, raw_typ) in enumerate(params)
+        source_typ = raw_typ::Type
         source_i += 1
         rooted_typ = nothing
         orig_i, codegen_i, last_cc = handle_param(args, codegen_types, source_typ, rooted_typ, source_i, orig_i, arg_jl_i, codegen_i, last_cc, parmsRemoved, source_sig)
@@ -376,17 +390,17 @@ function classify_arguments(
         roots = inline_roots_type(source_typ)
         if roots != 0
             byref = true
-            if last_cc == RemovedParam
+            if last_cc === RemovedParam
                 # TODO(wmoses,vchuravy) if a parameter is removed, it is not possible to know if it was byref or not, we will assume it is byref for now.
                 # Note that getting this wrong can result in segfaults, invalid IR, or worse.
                 GPUCompiler.@safe_warn "TODO: Removed parameter with rooting cannot be known without calling convention. This is a bug which requires a fix in Julia (1.12+) itself"
-            elseif last_cc == GPUCompiler.BITS_VALUE
+            elseif last_cc === GPUCompiler.BITS_VALUE
                 byref = false
             end
             if byref
                 source_i += 1
                 rooted_typ = source_typ
-                source_typ = equivalent_rooted_type(source_typ)
+                source_typ = equivalent_rooted_type(source_typ)::DataType
                 orig_i, codegen_i, last_cc = handle_param(args, codegen_types, source_typ, rooted_typ, source_i, orig_i, arg_jl_i, codegen_i, last_cc, parmsRemoved, source_sig)
             end
         end
