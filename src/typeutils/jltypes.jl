@@ -407,17 +407,18 @@ function classify_arguments(
     end
 
     if codegen_i != length(codegen_types) + 1
-        msg = sprint() do io::IO
-            println(io, "expectLen != length(parameters(f))")
-            println(io, string(codegen_ft))
-            println(io, "expectLen=", string(codegen_i - 1))
-            println(io, "has_swiftself=", string(has_swiftself))
-            println(io, "has_sret=", string(has_sret))
-            println(io, "has_returnroots=", string(has_returnroots))
-            println(io, "source_sig=", string(source_sig))
-            println(io, "parmsRemoved=", string(parmsRemoved))
-        end
-        throw(CallingConventionMismatchError{String}(msg, mi, world))
+        ft_str = string(codegen_ft)
+        expect_len = codegen_i - 1
+        msg = lazy"""expectLen != length(parameters(f))
+        $ft_str
+        expectLen=$expect_len
+        has_swiftself=$has_swiftself
+        has_sret=$has_sret
+        has_returnroots=$has_returnroots
+        source_sig=$source_sig
+        parmsRemoved=$parmsRemoved
+        """
+        throw(CallingConventionMismatchError{LazyString}(msg, mi, world))
     end
 
     return args
