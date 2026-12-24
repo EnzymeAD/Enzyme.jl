@@ -7883,7 +7883,9 @@ const DumpLLVMCall = Ref(false)
         # only a genuinely mismatched call is rejected.
         mismatched = false
         narrowable = true
-        for (expected, found) in zip(argtys, (fn, args...))
+        for i in 1:length(argtys)
+            expected = argtys[i]
+            found = i == 1 ? fn : args[i - 1]
             if !(found <: expected)
                 mismatched = true
                 if !(expected <: found)
