@@ -280,14 +280,30 @@ include("analyses/type.jl")
 include("typetree.jl")
 include("gradientutils.jl")
 include("utils.jl")
+# Like `Base.ntuple(f, ::Val{N})`, but narrows `N::Int` before `>= 0` so abstract
+# `Val` calls do not pull a `>=(::Any, ::Int)` backedge invalidated by packages
+# extending `Base.:(>=)` (e.g. ReverseDiff) on Julia < 1.14.
+@inline function ntuple_val(f::F, ::Val{N}) where {F, N}
+    n = N::Int
+    (n >= 0) || throw(ArgumentError(LazyString("tuple length should be ≥ 0, got ", n)))
+    return if @generated
+        N isa Int && N >= 0 ?
+            :(Base.Cartesian.@ntuple $N i -> f(i)) :
+            :(throw(ArgumentError(LazyString("tuple length should be ≥ 0, got ", $N))))
+    else
+        ntuple(f, n)
+    end
+end
+
 # Called from the body of a generated function in compiler.jl, which runs in the
 # world of its definition (Julia 1.12+), so this must be defined before it.
 @inline function vaEltypes(args::Type{Ty}) where {Ty <: Tuple}
+    params = Ty.parameters::Core.SimpleVector
     return Tuple{
         (
-            ntuple(Val(length(Ty.parameters))) do i
+            ntuple_val(Val(length(params))) do i
                 Base.@_inline_meta
-                eltype(Ty.parameters[i])
+                eltype(params[i])
             end
         )...
     }
@@ -306,10 +322,10 @@ include("internal_rules/math.jl")
 import .Compiler: CompilationException
 
 @inline function falses_from_args(N)
-    return ntuple(Returns(false), Val(N))
+    return ntuple_val(Returns(false), Val(N))
 end
 @inline function trues_from_args(N)
-    return ntuple(Returns(true), Val(N))
+    return ntuple_val(Returns(true), Val(N))
 end
 
 @inline function any_active(args::Vararg{Annotation, N}) where {N}
