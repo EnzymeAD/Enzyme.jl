@@ -7794,17 +7794,21 @@ end
 const DumpLLVMCall = Ref(false)
 
 @generated function enzyme_call(
-        ::Val{RawCall},
+        ::Val{_RawCall},
         fptr::PT,
         ::Type{CC},
-        ::Val{width},
-        ::Val{returnPrimal},
+        ::Val{_width},
+        ::Val{_returnPrimal},
         tt::Type{T},
         rt::Type{RT},
         fn,
         ::Type{TapeType},
         args::Vararg{Any, N},
-    ) where {RawCall, PT, T, RT, TapeType, N, CC, width, returnPrimal}
+    ) where {_RawCall, PT, T, RT, TapeType, N, CC, _width, _returnPrimal}
+    RawCall = _RawCall::Bool
+    width = _width::Int
+    returnPrimal = _returnPrimal::Bool
+    args = args::Tuple
     FA = fn_type(CC)
     F = eltype(FA)
     is_forward =
@@ -7813,9 +7817,9 @@ const DumpLLVMCall = Ref(false)
     is_split = CC <: AdjointThunk || CC <: AugmentedForwardThunk
     needs_tape = CC <: AdjointThunk
 
-    argtt = tt.parameters[1]
-    rettype = rt.parameters[1]
-    argtypes = DataType[argtt.parameters...]
+    argtt = (tt.parameters::Core.SimpleVector)[1]
+    rettype = (rt.parameters::Core.SimpleVector)[1]
+    argtypes = DataType[(argtt.parameters::Core.SimpleVector)...]
     argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:(N::Int)]
 
     if false && CC <: PrimalErrorThunk
@@ -7898,7 +7902,7 @@ const DumpLLVMCall = Ref(false)
                 end
             end
             narrowed = Expr[]
-            for i in 1:length(args::Tuple)
+            for i in 1:length(args)
                 push!(narrowed, :(args[$i]::$(argtys[i + 1])))
             end
             return quote
@@ -8202,7 +8206,7 @@ const DumpLLVMCall = Ref(false)
         T_void = convert(LLVMType, Nothing)
 
         combinedReturn =
-            (CC <: PrimalErrorThunk && eltype(rettype) == Union{}) ? Union{} :
+            (CC <: PrimalErrorThunk && eltype(rettype) === Union{}) ? Union{} :
             Tuple{sret_types...}
         if any(
                 any_jltypes(convert(LLVM.LLVMType, T; allow_boxed = true)) for T in sret_types
@@ -8277,7 +8281,7 @@ const DumpLLVMCall = Ref(false)
             if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType))
                 tape = callparams[end]
                 if TapeType <: EnzymeTapeToLoad
-                    llty = Compiler.from_tape_type(eltype(TapeType))
+                    llty = Compiler.from_tape_type(eltype(TapeType))::LLVM.LLVMType
 
                     arg_roots = inline_roots_type(llty)
                     if needs_rooting && arg_roots != 0
@@ -8294,7 +8298,7 @@ const DumpLLVMCall = Ref(false)
                     callparams[end] = tape
 
                 else
-                    llty = Compiler.from_tape_type(TapeType)
+                    llty = Compiler.from_tape_type(TapeType)::LLVM.LLVMType
                     arg_roots = inline_roots_type(llty)
                     if needs_rooting && arg_roots != 0
                         tape = callparams[end - 1]
@@ -8319,10 +8323,11 @@ const DumpLLVMCall = Ref(false)
                 lfn = inttoptr!(builder, lfn, LLVM.PointerType(FT))
             else
                 val_inner(::Type{Val{V}}) where {V} = V
-                submod, subname = val_inner(PT)
+                submod_sym, subname_sym = val_inner(PT)::Tuple{Symbol, Symbol}
+                subname_str = String(subname_sym)
                 # TODO, consider optimization
                 # However, julia will optimize after this, so no need
-                submod = parse(LLVM.Module, String(submod))
+                submod = parse(LLVM.Module, String(submod_sym))
                 # Julia's llvmcall links this module as is into every caller, so any external
                 # definition in it (e.g. the `ccalllib_*` library handle cache that Julia's
                 # codegen emits for a `ccall`) would be defined once per caller, and the JIT
@@ -8330,13 +8335,13 @@ const DumpLLVMCall = Ref(false)
                 # definitions can be local to the caller.
                 for gv in Iterators.flatten((submod.globals, submod.functions))
                     LLVM.isdeclaration(gv) && continue
-                    gv.name == String(subname) && continue
+                    gv.name == subname_str && continue
                     if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
                         gv.linkage = LLVM.API.LLVMInternalLinkage
                     end
                 end
                 LLVM.link!(mod, submod)
-                lfn = mod.functions[String(subname)]
+                lfn = mod.functions[subname_str]
                 # Only this function calls the thunk, so the inliner can drop it afterwards.
                 lfn.linkage = LLVM.Linkage.Internal
                 FT = lfn.function_type
