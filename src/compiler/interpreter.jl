@@ -1494,36 +1494,62 @@ else
         return se.ret
     end
 
+    struct CombineEltypesContinuation
+        ret::Core.Compiler.Future{Type}
+        preprom::Core.Compiler.Future{CallMeta}
+    end
+    function (cec::CombineEltypesContinuation)(interp, sv)
+        isready(cec.preprom) || return false
+        retty = widenconst(cec.preprom[].rt)
+        cec.ret[] = Base.promote_typejoin_union(retty)
+        return true
+    end
+
+    struct CombineEltypes
+        f::Any
+        ret::Core.Compiler.Future{Type}
+        argT::Core.Compiler.Future{Type}
+        max_methods::Int
+    end
+    function (ce::CombineEltypes)(interp, sv)
+        isready(ce.argT) || return false
+        argT = ce.argT[]
+        if argT === Union{}
+            ce.ret[] = Union{}
+            return true
+        end
+        params = (Base.unwrap_unionall(argT)::DataType).parameters::Core.SimpleVector
+        preprom = call_abstract_call(
+            interp,
+            ArgInfo(nothing, Any[ce.f, params...]),
+            StmtInfo(true, false),
+            nothing,
+            sv,
+            ce.max_methods,
+        )::Core.Compiler.Future{CallMeta}
+        cont = CombineEltypesContinuation(ce.ret, preprom)
+        cont(interp, sv) || push!(sv.tasks, cont)
+        return true
+    end
+
     # Inferred eltype of result of broadcast(f, args...)
     function ty_combine_eltypes(state::NamedTuple, f, args::Tuple)::Core.Compiler.Future{Type}
         (; interp, sv, max_methods) = state
         argT = ty_eltypes(state, args)
         ret = Core.Compiler.Future{Type}()
-        function finish_abstract_call(interp, sv)
-            isready(argT) || return false
-            if argT[] == Union{}
-                ret[] = Union{}
-                return true
-            end
-            preprom = call_abstract_call(
-                interp,
-                ArgInfo(nothing, Any[f, argT[].parameters...]),
-                StmtInfo(true, false),
-                nothing,
-                sv,
-                max_methods,
-            )::Core.Compiler.Future{CallMeta}
-            function continuation(interp, sv)
-                isready(preprom) || return false
-                retty = widenconst(preprom[].rt)
-                ret[] = Base.promote_typejoin_union(retty)
-                return true
-            end
-            continuation(interp, sv) || push!(sv.tasks, continuation)
-            return true
-        end
-        finish_abstract_call(interp, sv) || push!(sv.tasks, finish_abstract_call)
+        finish = CombineEltypes(f, ret, argT, max_methods)
+        finish(interp, sv) || push!(sv.tasks, finish)
         return ret
+    end
+
+    struct BroadcastRewriterContinuation
+        ret::Core.Compiler.Future{CallMeta}
+        retFuture::Core.Compiler.Future{CallMeta}
+    end
+    function (brc::BroadcastRewriterContinuation)(interp, sv)
+        isready(brc.retFuture) || return false
+        brc.ret[] = brc.retFuture[]
+        return true
     end
 
     struct broadcast_rewriter
@@ -1555,12 +1581,8 @@ else
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
         end::Core.Compiler.Future{CallMeta}
 
-        function continuation(interp, sv)
-            isready(retFuture) || return false
-            ret[] = retFuture[]
-            return true
-        end
-        continuation(interp, sv) || push!(sv.tasks, continuation)
+        cont = BroadcastRewriterContinuation(ret, retFuture)
+        cont(interp, sv) || push!(sv.tasks, cont)
         return true
     end
 end
