@@ -461,7 +461,7 @@ function unique_gcmarker!(func::LLVM.Function)
 end
 
 @inline AnonymousStruct(::Type{U}) where {U <: Tuple} =
-    NamedTuple{ntuple(Symbol, length(U.parameters::Core.SimpleVector)), U}
+    NamedTuple{Enzyme.ntuple_val(Symbol, Val(length(U.parameters::Core.SimpleVector))), U}
 
 # recursively compute the eltype type indexed by idx[0], idx[1], ...
 Base.@assume_effects :removable :foldable :nothrow function recursive_eltype(@nospecialize(val::LLVM.Value), idxs::Vector{Cuint})::LLVM.LLVMType

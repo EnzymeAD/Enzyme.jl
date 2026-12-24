@@ -733,7 +733,7 @@ include("jlrt.jl")
 include("errors.jl")
 
 
-AnyArray(Length::Int) = NamedTuple{ntuple(Symbol, Length), NTuple{Length, Any}}
+AnyArray(Length::Int) = NamedTuple{Enzyme.ntuple_val(Symbol, Val(Length)), NTuple{Length, Any}}
 
 const JuliaEnzymeNameMap = Dict{String, Any}(
     "enz_val_true" => Val(true),

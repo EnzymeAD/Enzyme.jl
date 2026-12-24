@@ -193,7 +193,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
 
     @assert length(inners) == tracked.count
 
-    res = NamedTuple{ntuple(Symbol, Int(tracked.count)), Tuple{inners...}}
+    res = NamedTuple{Enzyme.ntuple_val(Symbol, Val(Int(tracked.count))), Tuple{inners...}}
     res2 = AnyArray(Int(tracked.count))
 
     @assert convert(LLVMType, res2) == convert(LLVMType, res)
