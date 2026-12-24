@@ -1042,10 +1042,11 @@ end
 
 # Walk `v` back to its addrspace-10 parent, returning (parent, byte offset, hasload).
 function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(offset::LLVM.Value), hasload::Bool)::Tuple{LLVM.Value, LLVM.Value, Bool}
-    if st.addr == 11 && v.value_type.addrspace == 10
+    v_pt = LLVM.value_type(v)::LLVM.PointerType
+    if st.addr == 11 && v_pt.addrspace == 10
         return v, offset, hasload
     end
-    if st.addr == 13 && hasload && v.value_type.addrspace == 10
+    if st.addr == 13 && hasload && v_pt.addrspace == 10
         return v, offset, hasload
     end
 
@@ -1115,12 +1116,12 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     if st.addr == 13 && isa(v, LLVM.ConstantExpr)
         if v.opcode == LLVM.Opcode.AddrSpaceCast
             v2 = v.operands[1]
-            if v2.value_type.addrspace == 0
+            if (LLVM.value_type(v2)::LLVM.PointerType).addrspace == 0
                 if st.addr == 13 && isa(v, LLVM.ConstantExpr)
-                    PT = if LLVM.isopaque(v.value_type)
+                    PT = if LLVM.isopaque(v_pt)
                         LLVM.PointerType(10)
                     else
-                        LLVM.PointerType(v.value_type.element_type, 10)
+                        LLVM.PointerType(v_pt.element_type, 10)
                     end
                     v2 = const_addrspacecast(
                         v.operands[1],
@@ -1135,15 +1136,16 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     if isa(v, LLVM.ConstantExpr)
         if v.opcode == LLVM.Opcode.AddrSpaceCast
             v2 = v.operands[1]
-            if v2.value_type.addrspace == 10
+            v2_as = (LLVM.value_type(v2)::LLVM.PointerType).addrspace
+            if v2_as == 10
                 return v2, offset, hasload
             end
-            if v2.value_type.addrspace == 0
+            if v2_as == 0
                 if st.addr == 11
-                    PT = if LLVM.isopaque(v.value_type)
+                    PT = if LLVM.isopaque(v_pt)
                         LLVM.PointerType(10)
                     else
-                        LLVM.PointerType(v.value_type.element_type, 10)
+                        LLVM.PointerType(v_pt.element_type, 10)
                     end
                     v2 = const_addrspacecast(
                         v2,
@@ -1153,10 +1155,10 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 end
             end
             if LLVM.isnull(v2)
-                PT = if LLVM.isopaque(v.value_type)
+                PT = if LLVM.isopaque(v_pt)
                     LLVM.PointerType(10)
                 else
-                    LLVM.PointerType(v.value_type.element_type, 10)
+                    LLVM.PointerType(v_pt.element_type, 10)
                 end
                 v2 = const_addrspacecast(
                     v2,
@@ -1170,47 +1172,47 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             while isa(preop, LLVM.ConstantExpr) && preop.opcode == LLVM.Opcode.BitCast
                 preop = preop.operands[1]
             end
-            v2, offset, skipload =
+            v2, off, skipload =
                 nodecayed_getparent(st, b, preop, offset, hasload)
             v2 = const_bitcast(
                 v2,
                 LLVM.PointerType(
-                    v.value_type.element_type,
-                    v2.value_type.addrspace,
+                    v_pt.element_type,
+                    (LLVM.value_type(v2)::LLVM.PointerType).addrspace,
                 ),
             )
-            @assert v2.value_type.element_type == v.value_type.element_type
-            return v2, offset, skipload
+            @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
+            return v2, off, skipload
         end
 
         if v.opcode == LLVM.Opcode.GetElementPtr
-            v2, offset, skipload =
+            v2, off, skipload =
                 nodecayed_getparent(st, b, v.operands[1], offset, hasload)
-            offset = const_add(
-                offset,
+            off = const_add(
+                off,
                 API.EnzymeComputeByteOffsetOfGEP(b, v, st.offty),
             )
-            if !LLVM.isopaque(v.value_type)
+            if !LLVM.isopaque(v_pt)
                 v2 = const_bitcast(
                     v2,
                     LLVM.PointerType(
-                        v.value_type.element_type,
-                        v2.value_type.addrspace,
+                        v_pt.element_type,
+                        (LLVM.value_type(v2)::LLVM.PointerType).addrspace,
                     ),
                 )
-                @assert v2.value_type.element_type == v.value_type.element_type
+                @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
             end
-            return v2, offset, skipload
+            return v2, off, skipload
         end
 
     end
 
     if isa(v, LLVM.AddrSpaceCastInst)
-        if v.operands[1].value_type.addrspace == 0
-            PT = if LLVM.isopaque(v.value_type)
+        if (LLVM.value_type(v.operands[1])::LLVM.PointerType).addrspace == 0
+            PT = if LLVM.isopaque(v_pt)
                 LLVM.PointerType(10)
             else
-                LLVM.PointerType(v.value_type.element_type, 10)
+                LLVM.PointerType(v_pt.element_type, 10)
             end
             v2 = addrspacecast!(
                 b,
@@ -1221,13 +1223,14 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         end
         nv, noffset, nhasload =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
-        if !isopaque(nv.value_type) && nv.value_type.element_type != v.value_type.element_type
+        nv_pt = LLVM.value_type(nv)::LLVM.PointerType
+        if !isopaque(nv_pt) && nv_pt.element_type != v_pt.element_type
             nv = bitcast!(
                 b,
                 nv,
                 LLVM.PointerType(
-                    v.value_type.element_type,
-                    nv.value_type.addrspace,
+                    v_pt.element_type,
+                    nv_pt.addrspace,
                 ),
             )
         end
@@ -1239,72 +1242,73 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         while isa(preop, LLVM.BitCastInst)
             preop = preop.operands[1]
         end
-        v2, offset, skipload =
+        v2, off, skipload =
             nodecayed_getparent(st, b, preop, offset, hasload)
         v2 = bitcast!(
             b,
             v2,
             LLVM.PointerType(
-                v.value_type.element_type,
-                v2.value_type.addrspace,
+                v_pt.element_type,
+                (LLVM.value_type(v2)::LLVM.PointerType).addrspace,
             ),
         )
-        @assert v2.value_type.element_type == v.value_type.element_type
-        return v2, offset, skipload
+        @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
+        return v2, off, skipload
     end
 
     if isa(v, LLVM.GetElementPtrInst) && all(
             x -> (isa(x, LLVM.ConstantInt) && LLVM.isnull(x)),
             v.operands[2:end],
         )
-        v2, offset, skipload =
+        v2, off, skipload =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
-        if !LLVM.isopaque(v.value_type)
+        if !LLVM.isopaque(v_pt)
             v2 = bitcast!(
                 b,
                 v2,
                 LLVM.PointerType(
-                    v.value_type.element_type,
-                    v2.value_type.addrspace,
+                    v_pt.element_type,
+                    (LLVM.value_type(v2)::LLVM.PointerType).addrspace,
                 ),
             )
         end
-        @assert v2.value_type.element_type == v.value_type.element_type
-        return v2, offset, skipload
+        @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
+        return v2, off, skipload
     end
 
     if isa(v, LLVM.GetElementPtrInst)
-        v2, offset, skipload =
+        v2, off, skipload =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
         # The byte offset of a GEP can be negative. Julia 1.14 emits such GEPs for the next
         # element of an iteration (`getelementptr i8, ptr %p, i64 -8`). An `add nuw` of a
         # negative offset is poison. Thus the sum must not have the `nuw` flag.
-        offset = add!(
+        off = add!(
             b,
-            offset,
+            off,
             API.EnzymeComputeByteOffsetOfGEP(b, v, st.offty),
         )
-        if !LLVM.isopaque(v2.value_type)
+        v2_pt = LLVM.value_type(v2)::LLVM.PointerType
+        if !LLVM.isopaque(v2_pt)
             v2 = bitcast!(
                 b,
                 v2,
                 LLVM.PointerType(
-                    v.value_type.element_type,
-                    v2.value_type.addrspace,
+                    v_pt.element_type,
+                    v2_pt.addrspace,
                 ),
             )
-            @assert v2.value_type.element_type == v.value_type.element_type
+            @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
         end
-        return v2, offset, skipload
+        return v2, off, skipload
     end
 
     undeforpoison = isa(v, LLVM.UndefValue)
     undeforpoison |= isa(v, LLVM.PoisonValue)
     if undeforpoison
-        PT = if LLVM.isopaque(v.value_type)
+        PT = if LLVM.isopaque(v_pt)
             LLVM.PointerType(10)
         else
-            LLVM.PointerType(v.value_type.element_type, 10)
+            LLVM.PointerType(v_pt.element_type, 10)
         end
         return LLVM.UndefValue(PT), offset, st.addr == 13
     end
@@ -1313,10 +1317,10 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     # the code tests a pointer it loaded from a `julia.constgv` slot, which LLVM cannot fold
     # while the slot is a declaration (see `make_slots_symbolic!`).
     if isa(v, LLVM.PointerNull)
-        PT = if LLVM.isopaque(v.value_type)
+        PT = if LLVM.isopaque(v_pt)
             LLVM.PointerType(10)
         else
-            LLVM.PointerType(v.value_type.element_type, 10)
+            LLVM.PointerType(v_pt.element_type, 10)
         end
         return LLVM.null(PT), offset, st.addr == 13
     end
@@ -1331,52 +1335,54 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
     else
         if st.addr == 13 && isa(v, LLVM.PHIInst)
             if haskey(st.phicache, v)
-                return (st.phicache[v]..., hasload)
+                vphi_cached, ophi_cached = st.phicache[v]
+                return (vphi_cached, ophi_cached, hasload)
             end
-            vs = Union{LLVM.Value, Nothing}[]
-            offs = Union{LLVM.Value, Nothing}[]
-            blks = LLVM.BasicBlock[]
+            vs = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+            offs = Tuple{LLVM.Value, LLVM.BasicBlock}[]
 
-            sPT = if !LLVM.isopaque(v.value_type)
-                LLVM.PointerType(v.value_type.element_type, 10)
+            sPT = if !LLVM.isopaque(v_pt)
+                LLVM.PointerType(v_pt.element_type, 10)
             else
                 LLVM.PointerType(10)
             end
-            vphi, ophi = @dispose B = LLVM.IRBuilder() begin
-                position!(B, LLVM.before(v))
-                (
-                    phi!(B, sPT, "nondecay.vphi." * v.name),
-                    phi!(B, offset.value_type, "nondecay.ophi" * v.name),
-                )
-            end
+            vphi, ophi = (
+                @dispose B = LLVM.IRBuilder() begin
+                    position!(B, LLVM.before(v))
+                    (
+                        phi!(B, sPT, "nondecay.vphi." * v.name),
+                        phi!(B, LLVM.value_type(offset), "nondecay.ophi" * v.name),
+                    )
+                end
+            )::Tuple{LLVM.PHIInst, LLVM.PHIInst}
             st.phicache[v] = (vphi, ophi)
 
             bbcache = Dict{BasicBlock, Value}()
             for (vt, bb) in v.incoming
-                v2, o2 = @dispose b2 = IRBuilder() begin
-                    position!(b2, LLVM.before(bb.terminator))
-                    v2, o2, hl2 = nodecayed_getparent(st, b2, vt, offset, hasload)
-                    if v2.value_type != sPT
-                        if haskey(bbcache, bb)
-                            v2 = bbcache[bb]
-                        else
-                            v2 = bitcast!(b2, v2, sPT)
-                            bbcache[bb] = v2
+                v2, o2 = (
+                    @dispose b2 = IRBuilder() begin
+                        position!(b2, LLVM.before(bb.terminator))
+                        v2, o2, hl2 = nodecayed_getparent(st, b2, vt, offset, hasload)
+                        if LLVM.value_type(v2) != sPT
+                            if haskey(bbcache, bb)
+                                v2 = bbcache[bb]
+                            else
+                                v2 = bitcast!(b2, v2, sPT)
+                                bbcache[bb] = v2
+                            end
                         end
+                        (v2, o2)
                     end
-                    (v2, o2)
-                end
+                )::Tuple{LLVM.Value, LLVM.Value}
 
-                @assert sPT == v2.value_type
-                push!(vs, v2)
-                @assert offset.value_type == o2.value_type
-                push!(offs, o2)
-                push!(blks, bb)
+                @assert sPT == LLVM.value_type(v2)
+                push!(vs, (v2, bb))
+                @assert LLVM.value_type(offset) == LLVM.value_type(o2)
+                push!(offs, (o2, bb))
             end
 
-            append!(ophi.incoming, collect(zip(offs, blks)))
-
-            append!(vphi.incoming, collect(zip(vs, blks)))
+            append!(ophi.incoming, offs)
+            append!(vphi.incoming, vs)
 
             return vphi, ophi, hasload
         end
@@ -1387,8 +1393,8 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             nodecayed_getparent(st, b, v.operands[2], offset, hasload)
         rhs_v, rhs_offset, rhs_skipload =
             nodecayed_getparent(st, b, v.operands[3], offset, hasload)
-        if lhs_v.value_type != rhs_v.value_type ||
-                lhs_offset.value_type != rhs_offset.value_type ||
+        if LLVM.value_type(lhs_v) != LLVM.value_type(rhs_v) ||
+                LLVM.value_type(lhs_offset) != LLVM.value_type(rhs_offset) ||
                 lhs_skipload != rhs_skipload
             msg = sprint() do io
                 println(
@@ -1399,12 +1405,12 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 println(io, " v: ", string(v))
                 println(io, " offset: ", string(offset))
                 println(io, " hasload: ", string(hasload))
-                println(io, " lhs_v", lhs_v)
-                println(io, " rhs_v", rhs_v)
-                println(io, " lhs_offset", lhs_offset)
-                println(io, " rhs_offset", rhs_offset)
-                println(io, " lhs_skipload", lhs_skipload)
-                println(io, " rhs_skipload", rhs_skipload)
+                println(io, " lhs_v", string(lhs_v))
+                println(io, " rhs_v", string(rhs_v))
+                println(io, " lhs_offset", string(lhs_offset))
+                println(io, " rhs_offset", string(rhs_offset))
+                println(io, " lhs_skipload", string(lhs_skipload))
+                println(io, " rhs_skipload", string(rhs_skipload))
             end
             bt = GPUCompiler.backtrace(st.inst)
             mi, _ = Compiler.enzyme_custom_extract_mi(st.f, false) #=error=#
