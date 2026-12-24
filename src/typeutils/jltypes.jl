@@ -226,7 +226,7 @@ function handle_param(
         last_cc::Union{Nothing, GPUCompiler.ArgumentCC, Type{RemovedParam}},
         parmsRemoved::Vector{UInt64},
         @nospecialize(source_sig::Type),
-    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, Type{RemovedParam}}}
+    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, DataType}} # `RemovedParam` in a tuple has type `DataType`, not `Type{RemovedParam}`
     if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
         push!(
             args, (

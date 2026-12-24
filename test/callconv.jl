@@ -617,3 +617,22 @@ end
     @test only(autodiff(ForwardInline, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
     @test only(autodiff(Forward, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
 end
+
+@noinline unused_arg_callee(y, unused) = y[1] + y[2]
+unused_arg_nested(x, y) = x[1] * unused_arg_callee(y, x)
+unused_arg_rule(x, y) = unused_arg_nested(x, y)
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(unused_arg_rule)}, ::Type{<:DuplicatedNoNeed}, x, y
+    )
+    return only(autodiff(Forward, Const(unused_arg_nested), Duplicated, x, y))
+end
+
+@testset "Custom rule nesting a function with a removed parameter" begin
+    # The nested `autodiff` removes the unused parameter of the inactive callee, whose
+    # arguments are then classified again when the module of the rule is compiled.
+    x = [3.0]
+    dx = [1.0]
+    y = [1.0, 2.0]
+    @test only(autodiff(Forward, unused_arg_rule, Duplicated(x, dx), Const(y))) ≈ 3.0
+end
