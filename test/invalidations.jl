@@ -194,4 +194,54 @@ end
     @test ok
 end
 
+@testset "_thunk Base.convert invalidations" begin
+    code = raw"""
+        import Enzyme
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        jobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        specs = [
+            "_thunk(abstract)" => (Enzyme.Compiler._thunk, (GPUCompiler.CompilerJob, Bool)),
+            "_thunk(concrete)" => (Enzyme.Compiler._thunk, (jobT, Bool)),
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeConvert end
+        Base.convert(::Type{String}, ::FakeConvert) = ""
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
