@@ -94,7 +94,7 @@ Base.@nospecializeinfer function active_reg_recur(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
                 |
                 active_reg_recur(
                 ST.b,
@@ -103,7 +103,7 @@ Base.@nospecializeinfer function active_reg_recur(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
         )
     end
     return active_reg_inner(
@@ -466,7 +466,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             justActive,
             UnionSret,
             AbstractIsMixed,
-        )
+        )::ActivityState
 
         if sub == AnyState
             continue
