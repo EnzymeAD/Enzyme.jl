@@ -225,6 +225,10 @@ end
             "_thunk(abstract)" => (Enzyme.Compiler._thunk, (GPUCompiler.CompilerJob, Bool)),
             "_thunk(concrete)" => (Enzyme.Compiler._thunk, (jobT, Bool)),
         ]
+        compile_probe = (GPUCompiler.compile, (Symbol, GPUCompiler.CompilerJob))
+        precompile(compile_probe...)
+        isvalid_code(compile_probe...) ||
+            error("GPUCompiler.compile failed to compile")
         for (name, (f, types)) in specs
             precompile(f, types)
             isvalid_code(f, types) || error("$name failed to compile")
@@ -233,8 +237,16 @@ end
         struct FakeConvert end
         Base.convert(::Type{String}, ::FakeConvert) = ""
 
-        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
-        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+        # `_thunk` can only stay valid when `GPUCompiler.compile` itself is not
+        # invalidated by `Base.convert(::Type{String}, ...)`. On GPUCompiler 2.x,
+        # `compile` isolates `compile_unhooked` behind `invoke_compiler`; on
+        # GPUCompiler 1.x + Julia 1.12+, `compile` calls `compile_unhooked`
+        # directly and inherits `GPUCompiler.emit_llvm`'s `Dict{CompilerJob, String}`
+        # `convert` edge.
+        if isvalid_code(compile_probe...)
+            invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+            isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+        end
     """
     cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
     out = IOBuffer()
