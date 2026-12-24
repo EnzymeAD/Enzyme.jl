@@ -333,4 +333,44 @@ end
     @test ok
 end
 
+@testset "is_memory_instance == invalidations" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        precompile(Enzyme.Compiler.is_memory_instance, (Any,))
+        isvalid_code(Enzyme.Compiler.is_memory_instance, (Any,)) ||
+            error("is_memory_instance failed to compile")
+
+        struct FakeEq end
+        Base.:(==)(::AbstractArray, ::FakeEq) = false
+
+        isvalid_code(Enzyme.Compiler.is_memory_instance, (Any,)) ||
+            error("Invalidated is_memory_instance")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
