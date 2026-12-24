@@ -653,15 +653,16 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     enzymejl_parmtype = nothing
 
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == sretkind
+        if attr isa LLVM.TypeAttribute && attr.kind == sretkind
             res = attr.value
             if !LLVM.isopaque(vt)
                 @assert vt.element_type == res
             end
             return res::LLVM.LLVMType
         end
+
+        attr isa LLVM.StringAttribute || continue
+        ekind = attr.kind
 
         if ekind == "enzymejl_sret_union_bytes"
             nbytes = parse(Int, attr.value)
@@ -745,9 +746,8 @@ export sret_ty
 
 function get_rooted_typ(fn::LLVM.Function, idx::Int)::LLVM.LLVMType
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == "enzymejl_rooted_typ"
+        attr isa LLVM.StringAttribute || continue
+        if attr.kind == "enzymejl_rooted_typ"
             ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
             return Base.unsafe_pointer_to_objref(ptr)
         end

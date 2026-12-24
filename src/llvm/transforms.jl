@@ -927,7 +927,7 @@ function memcpy_sret_split!(mod::LLVM.Module)
         end
         sty = nothing
         for attr in collect(f.parameter_attributes[1])
-            if attr.kind == sretkind
+            if attr isa LLVM.TypeAttribute && attr.kind == sretkind
                 sty = attr.value
                 break
             end
@@ -3345,9 +3345,8 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
             for idx in (1, 2)
                 if length(collect(fn.parameters)) >= idx && any(
                         (
-
-                            (attr.kind == sretkind && any_jltypes(attr.value)) ||
-                                attr.kind == "enzymejl_returnRoots"
+                            (attr isa LLVM.TypeAttribute && attr.kind == sretkind && any_jltypes(attr.value)) ||
+                                (attr isa LLVM.StringAttribute && attr.kind == "enzymejl_returnRoots")
                         ) for attr in collect(fn.parameter_attributes[idx])
                     )
                     if !isempty(fn.blocks)

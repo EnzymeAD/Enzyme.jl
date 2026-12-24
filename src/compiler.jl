@@ -2143,11 +2143,10 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                 if fattr.kind == "enzymejl_mi"
                     ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
                     mi = Base.unsafe_pointer_to_objref(ptr)
+                elseif fattr.kind == "enzymejl_rt"
+                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+                    RT = Base.unsafe_pointer_to_objref(ptr)
                 end
-            end
-            if fattr.kind == "enzymejl_rt"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                RT = Base.unsafe_pointer_to_objref(ptr)
             end
         end
         if mi !== nothing && RT !== nothing
