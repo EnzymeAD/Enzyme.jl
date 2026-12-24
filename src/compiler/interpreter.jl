@@ -1429,28 +1429,6 @@ end
 # `TypeError: typeassert expected InferenceState, got Nothing`
 # (broadcasting `g.(h.(x), k.(x))` where `k` calls `h`, e.g. in Comrade).
 # Julia 1.12 silently mislabelled the cycle instead.
-mutable struct SequentialEltypes
-    const state::NamedTuple
-    const args::Tuple
-    const eltypes::Vector{Any}
-    const ret::Any
-    pending::Any
-end
-
-function (se::SequentialEltypes)(interp, sv)
-    while true
-        isready(se.pending) || return false
-        push!(se.eltypes, se.pending[])
-        i = length(se.eltypes) + 1
-        if i > length(se.args)
-            se.ret[] = Iterators.TupleOrBottom(se.eltypes...)
-            return true
-        end
-        se.pending = ty_broadcast_getindex_eltype(se.state, se.args[i])
-    end
-    return
-end
-
 if VERSION < v"1.12"
     ## Computation of inferred result type, for empty and concretely inferred cases only
     ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted}) = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
@@ -1476,11 +1454,33 @@ if VERSION < v"1.12"
         return Base.promote_typejoin_union(widenconst(preprom.rt))
     end
 else
+    mutable struct SequentialEltypes
+        const state::NamedTuple
+        const args::Tuple
+        const eltypes::Vector{Any}
+        const ret::Core.Compiler.Future{Type}
+        pending::Core.Compiler.Future{Type}
+    end
+
+    function (se::SequentialEltypes)(interp, sv)
+        while true
+            isready(se.pending) || return false
+            push!(se.eltypes, se.pending[])
+            i = length(se.eltypes) + 1
+            if i > length(se.args)
+                se.ret[] = Iterators.TupleOrBottom(se.eltypes...)
+                return true
+            end
+            se.pending = ty_broadcast_getindex_eltype(se.state, se.args[i])
+        end
+        return
+    end
+
     ## Computation of inferred result type, for empty and concretely inferred cases only
     ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted})::Core.Compiler.Future{Type} = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
     ty_broadcast_getindex_eltype(state::NamedTuple, A)::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(eltype(A))  # Tuple, Array, etc.
 
-    ty_eltypes(state::NamedTuple, ::Tuple{})::Core.Compiler.Future{Type} = Tuple{}
+    ty_eltypes(state::NamedTuple, ::Tuple{})::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(Tuple{})
     function ty_eltypes(state::NamedTuple, t::Tuple)::Core.Compiler.Future{Type}
         (; interp, sv) = state
         se = SequentialEltypes(
@@ -1512,7 +1512,7 @@ else
                 nothing,
                 sv,
                 max_methods,
-            )
+            )::Core.Compiler.Future{CallMeta}
             function continuation(interp, sv)
                 isready(preprom) || return false
                 retty = widenconst(preprom[].rt)
@@ -1541,20 +1541,19 @@ else
         (; ret, ElType, fargs, argtypes, si, vtypes, max_methods, f, arginfo) = bcr
         isready(ElType) || return false
         ElType = ElType[]
-        local retFuture
-        if ElType !== Union{} && Base.isconcretetype(ElType)
+        retFuture = if ElType !== Union{} && Base.isconcretetype(ElType)
             fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
             arginfo2 = ArgInfo(
                 fargs isa Nothing ? nothing : [:(fn2), fargs[2:end]...],
                 [Core.Const(fn2), argtypes[2:end]...],
             )
-            retFuture = invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
+            invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
         else
             if interp.handler != nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
             end
-            retFuture = invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
-        end
+            invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
+        end::Core.Compiler.Future{CallMeta}
 
         function continuation(interp, sv)
             isready(retFuture) || return false
