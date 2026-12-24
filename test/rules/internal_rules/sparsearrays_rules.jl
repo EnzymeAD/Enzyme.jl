@@ -155,7 +155,7 @@ end
     # Overwritten dense input `x`
     function f_overwritten_vec(v, K0)
         K = SparseMatrixCSC(2, 2, K0.colptr, K0.rowval, v)
-        x = [1.0, 1.0]
+        local x = [1.0, 1.0]
         y = zeros(eltype(v), 2)
         mul!(y, K, x)
         s = sum(y)
