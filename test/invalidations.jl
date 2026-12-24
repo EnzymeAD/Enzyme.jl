@@ -295,4 +295,42 @@ end
     @test ok
 end
 
+@testset "enzyme_call generator invalidations" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_mi(mi::Core.MethodInstance)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        gen = only(methods(Enzyme.Compiler.enzyme_call)).generator.gen
+        gm = only(methods(gen))
+        gen_mis = [s for s in Base.specializations(gm) if s !== nothing && isvalid_mi(s)]
+        if isempty(gen_mis)
+            precompile(gen, ntuple(_ -> Any, gm.nargs - 1))
+            gen_mis = [s for s in Base.specializations(gm) if s !== nothing && isvalid_mi(s)]
+        end
+        isempty(gen_mis) && error("enzyme_call generator failed to compile")
+
+        struct FakeScalar end
+        Base.:(!=)(::Integer, ::FakeScalar) = false
+        Base.:(==)(::Integer, ::FakeScalar) = false
+        Base.string(::FakeScalar) = "FakeScalar"
+
+        all(isvalid_mi, gen_mis) || error("Invalidated enzyme_call generator")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
