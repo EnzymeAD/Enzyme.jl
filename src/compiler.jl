@@ -8466,9 +8466,10 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     job = CompilerJob(job.source, config, job.world)
     mod_any, meta = compile(:llvm, job)
     mod = mod_any::LLVM.Module
-    adjointf, augmented_primalf = meta.adjointf, meta.augmented_primalf
+    adjointf = meta.adjointf::LLVM.Function
+    augmented_primalf = meta.augmented_primalf::Union{LLVM.Function, Nothing}
     modern_write_barriers!(mod)
-    value_table = meta.value_table
+    value_table = meta.value_table::JuliaValueTable
 
 
     adjoint_name = adjointf.name
@@ -8527,7 +8528,16 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table, flatten_activity_deps(meta.activity_deps))
+    return (
+        mod,
+        meta.edges::Vector{Any},
+        adjoint_name,
+        primal_name,
+        meta.TapeType::Type,
+        prepost,
+        value_table,
+        flatten_activity_deps(meta.activity_deps::Base.IdSet{Any}),
+    )
 end
 
 const cache = Dict{UInt, CompileResult}()
