@@ -54,6 +54,106 @@ end
     @test Enzyme.autodiff(Reverse, cfunc_target, Active(2.0))[1][1] == 1.0
 end
 
+struct CFuncRooted
+    a::Vector{Float64}
+    b::Float64
+    c::Float64
+end
+
+function cfunc_rooted_cb(w::CFuncRooted, x::Float64)
+    w.a[1] += x * w.b + w.c
+    return nothing
+end
+
+function cfunc_rooted_call(x::Float64, y::Float64)
+    w = CFuncRooted([x], y, 3.0)
+    cf = @cfunction(cfunc_rooted_cb, Cvoid, (Ref{CFuncRooted}, Float64))
+    ccall(cf, Cvoid, (Ref{CFuncRooted}, Float64), w, 2.0)
+    return w.a[1]
+end
+
+function cfunc_rooted_vec(x::Vector{Float64})
+    w = CFuncRooted([x[1]], x[2], 3.0)
+    cf = @cfunction(cfunc_rooted_cb, Cvoid, (Ref{CFuncRooted}, Float64))
+    ccall(cf, Cvoid, (Ref{CFuncRooted}, Float64), w, 2.0)
+    return [w.a[1], w.b]
+end
+
+function cfunc_sret_cb(w::CFuncRooted, x::Float64)
+    return (w.a[1] + x, w.b * x, w.c, x)
+end
+
+function cfunc_sret_call(x::Float64, y::Float64)
+    w = CFuncRooted([x], y, 3.0)
+    cf = @cfunction(cfunc_sret_cb, NTuple{4, Float64}, (Ref{CFuncRooted}, Float64))
+    t = ccall(cf, NTuple{4, Float64}, (Ref{CFuncRooted}, Float64), w, 2.0)
+    return t[1] + t[2]
+end
+
+function cfunc_refret_cb(x::Float64)
+    return CFuncRooted([x], 2.0, 3.0)
+end
+
+function cfunc_refret_call(x::Float64)
+    cf = @cfunction(cfunc_refret_cb, Ref{CFuncRooted}, (Float64,))
+    w = ccall(cf, Any, (Float64,), x)::CFuncRooted
+    return w.a[1]
+end
+
+function cfunc_refunion_cb(x::Float64)
+    return x > 0 ? x * 2.0 : nothing
+end
+
+function cfunc_refunion_call(x::Float64)
+    cf = @cfunction(cfunc_refunion_cb, Ref{Union{Float64, Nothing}}, (Float64,))
+    r = ccall(cf, Any, (Float64,), x)
+    return r === nothing ? 0.0 : r::Float64
+end
+
+@testset "cfunction gfthunk rooted arguments and return conventions" begin
+    @test values(
+        Enzyme.autodiff(
+            Forward, cfunc_rooted_call,
+            BatchDuplicated(1.0, (1.0, 0.0)),
+            BatchDuplicated(2.0, (0.0, 1.0)),
+        )[1],
+    ) == (1.0, 2.0)
+    @test values(
+        Enzyme.autodiff(
+            set_runtime_activity(Forward), cfunc_rooted_call,
+            BatchDuplicated(1.0, (1.0, 0.0)),
+            BatchDuplicated(2.0, (0.0, 1.0)),
+        )[1],
+    ) == (1.0, 2.0)
+    @test Enzyme.autodiff(Reverse, cfunc_rooted_call, Active(1.0), Active(2.0))[1] == (1.0, 2.0)
+    @test Enzyme.jacobian(Reverse, cfunc_rooted_vec, [1.0, 2.0])[1] ≈ [1.0 2.0; 0.0 1.0]
+    @test Enzyme.jacobian(Forward, cfunc_rooted_vec, [1.0, 2.0])[1] ≈ [1.0 2.0; 0.0 1.0]
+
+    @test values(
+        Enzyme.autodiff(
+            Forward, cfunc_sret_call,
+            BatchDuplicated(1.0, (1.0, 0.0)),
+            BatchDuplicated(2.0, (0.0, 1.0)),
+        )[1],
+    ) == (1.0, 2.0)
+
+    @test values(
+        Enzyme.autodiff(
+            Forward, cfunc_refret_call,
+            BatchDuplicated(3.0, (1.0, 2.0)),
+        )[1],
+    ) == (1.0, 2.0)
+    @test Enzyme.autodiff(Reverse, cfunc_refret_call, Active(3.0))[1][1] == 1.0
+
+    @test values(
+        Enzyme.autodiff(
+            Forward, cfunc_refunion_call,
+            BatchDuplicated(3.0, (1.0, 2.0)),
+        )[1],
+    ) == (2.0, 4.0)
+    @test Enzyme.autodiff(Reverse, cfunc_refunion_call, Active(3.0))[1][1] == 2.0
+end
+
 @testset "jl_f_current_scope" begin
     function foo_logger(p)
         sol = Logging.with_logger(Logging.current_logger()) do

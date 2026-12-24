@@ -351,7 +351,7 @@ function classify_arguments(
         has_returnroots::Bool,
         has_swiftself::Bool,
         parmsRemoved::Vector{UInt64},
-        mi::Core.MethodInstance,
+        mi::Union{Core.MethodInstance, Nothing},
         world::UInt,
     )
     codegen_types = codegen_ft.parameters
@@ -418,6 +418,9 @@ function classify_arguments(
         source_sig=$source_sig
         parmsRemoved=$parmsRemoved
         """
+        if mi === nothing
+            throw(AssertionError(msg))
+        end
         throw(CallingConventionMismatchError{LazyString}(msg, mi, world))
     end
 
