@@ -3467,7 +3467,8 @@ function enzyme!(
     ctx = mod.context
     dl = string(mod.datalayout)
 
-    tt = [(TT.parameters::Core.SimpleVector)[2:end]...]
+    tt_params = TT.parameters::Core.SimpleVector
+    tt = [tt_params[2:end]...]
 
     args_activity = API.CDIFFE_TYPE[]
     uncacheable_args = Bool[]
@@ -3475,7 +3476,7 @@ function enzyme!(
     args_known_values = API.IntList[]
 
 
-    @assert length(modifiedBetween) == length(TT.parameters)
+    @assert length(modifiedBetween) == length(tt_params)
 
     swiftself = has_swiftself(primalf)
     if swiftself
@@ -3489,7 +3490,7 @@ function enzyme!(
 
     seen_roots = 0
 
-    for (i, T) in enumerate(TT.parameters)
+    for (i, T) in enumerate(tt_params)
         source_typ = eltype(T)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             if !(T <: Const)
@@ -6663,10 +6664,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     abiwrap = params.abiwrap
     primal = job.source
     modifiedBetween = params.modifiedBetween
-    if length(modifiedBetween) != length(TT.parameters)
+    tt_params = TT.parameters::Core.SimpleVector
+    if length(modifiedBetween) != length(tt_params)
         throw(
             AssertionError(
-                lazy"length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(TT.parameters))] at TT=$TT",
+                lazy"length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(tt_params))] at TT=$TT",
             ),
         )
     end

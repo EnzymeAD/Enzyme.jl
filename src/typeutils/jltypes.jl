@@ -775,7 +775,7 @@ end
         return false
     else
         if obj isa Memory
-            return obj == typeof(obj).instance
+            return obj === typeof(obj).instance
         end
         return false
     end
