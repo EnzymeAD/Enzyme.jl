@@ -549,11 +549,12 @@ function union_alloca_info(@nospecialize(UT::Type))::Tuple{Int, Int, Int, Bool}
     members, allunbox = uniontype_small_members(UT)
     for jlrettype in members
         if !(Base.issingletontype(jlrettype) && isa(jlrettype, DataType))
-            nb1 = sizeof(jlrettype)
-            n_roots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
+            dt = jlrettype::DataType
+            nb1 = sizeof(dt)::Int
+            n_roots = UNION_INLINE_ROOTS ? datatype_npointers(dt) : 0
             if nb1 != n_roots * sizeof(Ptr{Cvoid})
                 nbytes = max(nbytes, nb1)
-                align = max(align, Base.datatype_alignment(jlrettype))
+                align = max(align, Int(Base.datatype_alignment(dt)))
             end
             roots = max(roots, n_roots)
         end
