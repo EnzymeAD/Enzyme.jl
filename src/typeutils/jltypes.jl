@@ -223,10 +223,10 @@ function handle_param(
         orig_i::Int,
         arg_jl_i::Int,
         codegen_i::Int,
-        last_cc::Union{Nothing, GPUCompiler.ArgumentCC, Type{RemovedParam}},
+        last_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType},
         parmsRemoved::Vector{UInt64},
         @nospecialize(source_sig::Type),
-    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, Type{RemovedParam}}}
+    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, DataType}}
     if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
         push!(
             args, (
@@ -378,7 +378,7 @@ function classify_arguments(
         orig_i += 1
     end
 
-    last_cc::Union{Nothing, GPUCompiler.ArgumentCC, Type{RemovedParam}} = nothing
+    last_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType} = nothing
     source_i = 0
     params = (Base.unwrap_unionall(source_sig)::DataType).parameters::Core.SimpleVector
     for (arg_jl_i, raw_typ) in enumerate(params)
