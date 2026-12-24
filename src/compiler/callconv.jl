@@ -334,24 +334,18 @@ function check_specsig(llvmf::LLVM.Function, mi::Core.MethodInstance, @nospecial
     ft = llvmf.function_type
     ok = ft.return_type == retty && ft.parameters == params
     if ok
-        sretkind = :sret
         for (i, attrs) in enumerate(param_attrs)
             actual = collect(llvmf.parameter_attributes[i])
             for attr in attrs
-                is_sret = attr isa TypeAttribute && attr.kind == sretkind
-                is_swiftself = attr isa EnumAttribute && attr.kind == swiftself_kind
-                if !is_sret && !is_swiftself
-                    continue
-                end
-                found = false
-                for a in actual
-                    if is_sret && a isa TypeAttribute && a.kind == sretkind && a.value == attr.value
-                        found = true
-                    elseif is_swiftself && a isa EnumAttribute && a.kind == swiftself_kind
-                        found = true
+                val = sret_attr_type(attr)
+                if val !== nothing
+                    ok &= any(actual) do a
+                        av = sret_attr_type(a)
+                        av !== nothing && av == val
                     end
+                elseif is_swiftself_attr(attr)
+                    ok &= any(is_swiftself_attr, actual)
                 end
-                ok &= found
             end
         end
     end

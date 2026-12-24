@@ -6885,13 +6885,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 collect(wrapper_f.parameters),
             )
 
-            sretkind = :sret
             for idx in 1:length(collect(llvmfn.parameters))
                 for attr in collect(llvmfn.parameter_attributes[idx])
                     # Enzyme reads `enzymejl_sret_union_bytes` from the call site: it tells
                     # activity analysis that the callee writes the union buffer, also if
                     # the callee has a rule and is `enzyme_LocalReadOnlyOrThrow`.
-                    if attr.kind == sretkind || attr.kind == "enzymejl_sret_union_bytes"
+                    if is_sret_attr(attr) || is_string_attr(attr, "enzymejl_sret_union_bytes")
                         push!(res.argument_attributes[idx], attr)
                     end
                 end
@@ -7019,8 +7018,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     dl = string(DL)
     ctx = mod.context
 
-    sretkind = :sret
-
     for f in mod.functions
         _, RT = enzyme_custom_extract_mi(f, false)
         valid_type = RT !== nothing && Base.isconcretetype(RT) && !(
@@ -7069,11 +7066,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                         # parameters (e.g., when its type differs from the call's)
                         if llvmfn isa LLVM.Function && i <= length(llvmfn.parameters)
                             for attr in collect(llvmfn.parameter_attributes[i])
-                                if attr.kind == sretkind
+                                if is_sret_attr(attr)
                                     hassret = true
                                     break
                                 end
-                                if attr.kind == "enzymejl_returnRoots"
+                                if is_string_attr(attr, "enzymejl_returnRoots")
                                     hassret = true
                                     is_returnroots = true
                                     break
