@@ -3049,24 +3049,25 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         T_pint8 = LLVM.PointerType(T_int8)
         T_ppint8 = LLVM.PointerType(T_pint8)
 
-        esizeof(X) = X == Any ? sizeof(Int) : sizeof(X)
+        esizeof(@nospecialize(X::DataType))::Int = X === Any ? sizeof(Int) : sizeof(X)::Int
 
         TT = Compiler.tape_type(LLVMType)
-        if esizeof(TT) != convert(Int, AlignedSize)
+        aligned_size = convert(Int, AlignedSize::LLVM.ConstantInt)
+        if esizeof(TT) != aligned_size
             GPUCompiler.@safe_error "Enzyme aligned size and Julia size disagree" AlignedSize =
-                convert(Int, AlignedSize) esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
+                aligned_size esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
             emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
             return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
         end
-        @assert esizeof(TT) == convert(Int, AlignedSize)
+        @assert esizeof(TT) == aligned_size
         if Count isa LLVM.ConstantInt
             N = convert(Int, Count)
 
-            ETT = N == 1 ? TT : NTuple{N, TT}
-            if sizeof(ETT) != N * convert(Int, AlignedSize)
+            ETT = (N == 1 ? TT : NTuple{N, TT})::DataType
+            if sizeof(ETT)::Int != N * aligned_size
                 GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
                     ETT,
-                ) TargetSize = N * convert(Int, AlignedSize) LLVMType
+                ) TargetSize = N * aligned_size LLVMType
                 emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
 
                 return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
@@ -3132,7 +3133,7 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
 
     push!(obj.return_attributes, EnumAttribute(:noalias))
     push!(obj.return_attributes, EnumAttribute(:nonnull))
-    if isa(Count, LLVM.ConstantInt)
+    if isa(Count, LLVM.ConstantInt) && isa(AlignedSize, LLVM.ConstantInt)
         val = convert(UInt, AlignedSize)
         val *= convert(UInt, Count)
         push!(obj.return_attributes, EnumAttribute(:dereferenceable, val))
