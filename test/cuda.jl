@@ -150,6 +150,93 @@ using Test
             @test all(iszero, Array(ddst))
         end
     end
+
+    # Issue #4094: forward-mode differentiation through CuArray copies and inactive CUDA
+    # driver handle types.
+    @testset "CUDA driver handle types are inactive" begin
+        for T in (
+                CUDA.CuStream,
+                CUDA.CuContext,
+                CUDA.CuPrimaryContext,
+                CUDA.CuEvent,
+                CUDA.CuModule,
+                CUDA.CuFunction,
+                CUDA.CuMemoryPool,
+            )
+            @test Enzyme.Compiler.guaranteed_const(T)
+        end
+    end
+
+    @testset "forward array copies, $T" for T in (Float32, Float64, ComplexF64)
+        n = 4
+        copy_arr = (d, s) -> (copyto!(d, s); nothing)
+        dev, hst = CuArray, identity
+        directions = (
+            ("device to device", dev, dev),
+            ("host to device", dev, hst),
+            ("device to host", hst, dev),
+        )
+        @testset "$name" for (name, to_dst, to_src) in directions
+            src = to_src(T[i for i in 1:n])
+            dsrc = to_src(T[10i for i in 1:n])
+            dst = to_dst(zeros(T, n))
+            ddst = to_dst(ones(T, n))
+            Enzyme.autodiff(
+                Forward, Const(copy_arr), Const,
+                Duplicated(dst, ddst), Duplicated(src, dsrc),
+            )
+            CUDA.synchronize()
+            @test Array(dst) == Array(src)
+            @test Array(ddst) == Array(dsrc)
+
+            # constant source zeroes the destination tangent
+            fill!(ddst, one(T))
+            Enzyme.autodiff(
+                Forward, Const(copy_arr), Const,
+                Duplicated(dst, ddst), Const(src),
+            )
+            CUDA.synchronize()
+            @test all(iszero, Array(ddst))
+        end
+    end
+
+    @testset "forward host-to-device and broadcast (#4094)" begin
+        xh = [0.1, 0.2, 0.3, 0.4]
+        xd = CuArray(xh)
+        f0 = s -> (x = CuArray(xh); sum(s .* x))
+        f1 = s -> (x = CuArray(xh); sum(x) * s)
+        f2 = (s, a) -> sum(s .* a)
+        f4 = s -> (x = CuArray([s, 2s]); sum(x))
+        f5 = (s, a) -> Array(a .* s)[1]
+
+        d0, p0 = autodiff(ForwardWithPrimal, Const(f0), Duplicated(2.0, 1.0))
+        @test p0 ≈ 2.0
+        @test d0 ≈ 1.0
+        @test autodiff(Forward, Const(f1), Duplicated(2.0, 1.0))[1] ≈ 1.0
+        @test autodiff(set_runtime_activity(Forward), Const(f2), Duplicated(2.0, 1.0), Const(xd))[1] ≈ 1.0
+        @test autodiff(Forward, Const(f2), Duplicated(2.0, 1.0), Duplicated(xd, CUDA.zeros(Float64, length(xh))))[1] ≈ 1.0
+        @test autodiff(Forward, Const(f4), Duplicated(2.0, 1.0))[1] ≈ 3.0
+        @test autodiff(set_runtime_activity(Forward), Const(f5), Duplicated(2.0, 1.0), Const(xd))[1] ≈ 0.1
+        @test autodiff(Forward, Const(f5), Duplicated(2.0, 1.0), Duplicated(xd, CUDA.zeros(Float64, length(xh))))[1] ≈ 0.1
+
+        # pointer copy with explicit stream/async kwargs
+        src = copy(xh)
+        dsrc = [10.0, 20.0, 30.0, 40.0]
+        dst = CUDA.zeros(Float64, length(xh))
+        ddst = CUDA.ones(Float64, length(xh))
+        copy_ptr_kw = (d, s, n) -> (unsafe_copyto!(d, s, n; stream = CUDA.stream(), async = true); nothing)
+        GC.@preserve src dsrc dst ddst begin
+            autodiff(
+                Forward, Const(copy_ptr_kw), Const,
+                Duplicated(pointer(dst), pointer(ddst)),
+                Duplicated(pointer(src), pointer(dsrc)),
+                Const(length(xh)),
+            )
+        end
+        CUDA.synchronize()
+        @test Array(dst) == src
+        @test Array(ddst) == dsrc
+    end
     @testset "unified memory" begin
         @test grad_roundtrip(x -> cu(x; unified = true)) == Float32[2, 4, 6]
     end
