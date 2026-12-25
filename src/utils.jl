@@ -142,7 +142,7 @@ function setup_global(
 
     if k === nothing
         # The value goes in the table of the compilation the module belongs to.
-        enzyme_ctx === nothing && throw(AssertionError("Inserting the Julia value $val needs the context of the compilation"))
+        enzyme_ctx === nothing && throw(AssertionError(lazy"Inserting the Julia value $val needs the context of the compilation"))
         k = insert_julia_value!(enzyme_ctx, val)
     end
 
@@ -225,7 +225,7 @@ export unsafe_to_llvm, unsafe_nothing_to_llvm
 
 function makeInstanceOf(B::LLVM.IRBuilder, @nospecialize(T::Type))
     if !Core.Compiler.isconstType(T)
-        throw(AssertionError("Tried to make instance of non constant type $T"))
+        throw(AssertionError(lazy"Tried to make instance of non constant type $T"))
     end
     @assert T <: Type
     return unsafe_to_llvm(B, T.parameters[1])
@@ -622,6 +622,31 @@ export typed_fieldtype
 export typed_fieldcount
 export typed_fieldoffset
 
+# Format cold diagnostic strings in an explicit `world` (or the caller's TLS world when
+# `world === nothing`) so cold error/debug paths neither record static backedges on
+# `Base.show(::IO, ::Type)` / `Base.show_backtrace` nor escape the compilation world.
+# Uses `Core._call_in_world_total` inside `@generated` pure contexts where
+# `Base.invoke_in_world` does not switch worlds.
+@inline function _call_in_world(world::UInt, f, args...)
+    return if ccall(:jl_is_in_pure_context, Bool, ())
+        Core._call_in_world_total(world, f, args...)
+    else
+        Base.invoke_in_world(world, f, args...)
+    end
+end
+# Invoke `f(args...)` in the caller's current TLS world without recording a static
+# backedge from the caller to `f`. Unlike `_call_in_world`, this never switches
+# worlds, so `Base.invoke_in_world` is valid in generated-function pure contexts too.
+@inline _invoke_current_world(f, args...) =
+    Base.invoke_in_world(ccall(:jl_get_tls_world_age, UInt, ()), f, args...)
+
+@inline _resolve_world(world::UInt)::UInt = world
+@inline _resolve_world(::Nothing)::UInt = ccall(:jl_get_tls_world_age, UInt, ())
+@noinline _safe_string(world::Union{UInt, Nothing}, @nospecialize(x))::String =
+    _call_in_world(_resolve_world(world), string, x)::String
+@noinline _safe_show_backtrace(world::Union{UInt, Nothing}, @nospecialize(bt))::String =
+    _call_in_world(_resolve_world(world), sprint, Base.Fix2(Base.show_backtrace, bt))::String
+
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
 
@@ -634,15 +659,16 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     enzymejl_parmtype = nothing
 
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == sretkind
+        if attr isa LLVM.TypeAttribute && attr.kind == sretkind
             res = attr.value
             if !LLVM.isopaque(vt)
                 @assert vt.element_type == res
             end
             return res::LLVM.LLVMType
         end
+
+        attr isa LLVM.StringAttribute || continue
+        ekind = attr.kind
 
         if ekind == "enzymejl_sret_union_bytes"
             nbytes = parse(Int, attr.value)
@@ -709,7 +735,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     ) #=error=#
     world = enzyme_world_if_active()
 
-    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$enzymejl_parmtype enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
+    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$(_safe_string(world, enzymejl_parmtype)) enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
     ir = string(fn)
     bt = nothing
     if btval !== nothing
@@ -726,9 +752,8 @@ export sret_ty
 
 function get_rooted_typ(fn::LLVM.Function, idx::Int)::LLVM.LLVMType
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == "enzymejl_rooted_typ"
+        attr isa LLVM.StringAttribute || continue
+        if attr.kind == "enzymejl_rooted_typ"
             ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
             return Base.unsafe_pointer_to_objref(ptr)
         end

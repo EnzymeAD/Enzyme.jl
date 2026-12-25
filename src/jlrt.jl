@@ -321,7 +321,8 @@ function emit_conditional_throw!(B::LLVM.IRBuilder, @nospecialize(cond::LLVM.Val
     strty = LLVM.PointerType(LLVM.Int8Type())
     FT = LLVM.FunctionType(T_void, [strty, LLVM.IntType(1)])
 
-    name = "jl_conditional_throw_" * string(errty)
+    errname = errty isa DataType ? String(nameof(errty)) : ""
+    name = "jl_conditional_throw_" * errname * "_" * string(objectid(errty))
     if haskey(mod.functions, name)
         fn = mod.functions[name]
     else

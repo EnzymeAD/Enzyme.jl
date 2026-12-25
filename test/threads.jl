@@ -863,3 +863,103 @@ end
         @test dispatches_on_body(boxed_threads!, Tuple{TT.parameters..., Const{Bool}}, mode) == unspecialized
     end
 end
+
+@testset "Concurrent GC across readonly/math safepoint callees (#4348, #4054)" begin
+    @noinline function gc_sp_check_valid(v::Vector{Float64}, k::Int)
+        s = true
+        GC.@preserve v begin
+            p = pointer(v)
+            for i in 1:8
+                s &= isfinite(unsafe_load(p, i + (k & 7)))
+            end
+        end
+        return s
+    end
+
+    @noinline function gc_sp_make_and_check(x::Vector{Float64})
+        v = similar(x)
+        @inbounds for i in eachindex(x)
+            v[i] = x[i] * 2.0 + 1.0
+        end
+        ok = true
+        for k in 1:100_000
+            ok &= gc_sp_check_valid(v, k)
+        end
+        return v, ok
+    end
+
+    sink = Ref{Any}(nothing)
+    @noinline function gc_sp_clobber_pool(r)
+        for _ in 1:256
+            r[] = Ref((0xdeadbeef00000001, 0xdeadbeef00000002, 0xdeadbeef00000003))
+        end
+        return nothing
+    end
+
+    function gc_sp_outer(x::Vector{Float64}, r)
+        v, ok = gc_sp_make_and_check(x)
+        gc_sp_clobber_pool(r)
+        return ok ? sum(v) : 0.0
+    end
+
+    @noinline function gc_sp_math_loc(x::Vector{Float64}, k::Int, c::Float64)
+        k == 1 && return 0.0
+        work = Vector{Float64}(undef, k - 1)
+        m = 0.0
+        @inbounds for i in 1:k
+            m = 0.0
+            stick = 1.0
+            for j in 1:(i - 1)
+                z = tanh(x[7 + j])
+                m += stick * z * work[j]
+                stick *= sqrt(1.0 - z * z)
+            end
+            if i < k
+                work[i] = (x[i] - c * m) / stick^c
+            end
+        end
+        return m
+    end
+
+    function gc_sp_math_obj(x::Vector{Float64})
+        s = 0.0
+        for p in 1:40
+            m = gc_sp_math_loc(x, mod1(p, 7), 0.3 + 0.01 * p)
+            s += m * m
+        end
+        return s
+    end
+
+    x = fill(1.5, 50_000)
+    dx = zeros(50_000)
+    expected = 4.0 * length(x)
+    _, val = autodiff(ReverseWithPrimal, gc_sp_outer, Active, Duplicated(x, dx), Const(sink))
+    @test val == expected
+    @test dx[1] == 2.0
+
+    xm = [0.1 * sin(i) for i in 1:14]
+    ref_m = Enzyme.gradient(Reverse, gc_sp_math_obj, xm)[1]
+
+    if Threads.nthreads() >= 2
+        running = Threads.Atomic{Bool}(true)
+        collector = Threads.@spawn begin
+            while running[]
+                sleep(0.001)
+                GC.gc(true)
+            end
+        end
+        try
+            for _ in 1:30
+                fill!(dx, 0.0)
+                _, v2 = autodiff(ReverseWithPrimal, gc_sp_outer, Active, Duplicated(x, dx), Const(sink))
+                @test v2 == expected && dx[1] == 2.0
+            end
+            for _ in 1:1000
+                @test isequal(Enzyme.gradient(Reverse, gc_sp_math_obj, xm)[1], ref_m)
+            end
+        finally
+            running[] = false
+            wait(collector)
+        end
+    end
+end

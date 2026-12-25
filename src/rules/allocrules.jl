@@ -34,7 +34,7 @@ function array_shadow_handler(
         # what triggers it.
         throw(
             AssertionError(
-                "THERE IS A TYPE WHICH IS ZERO INIT ($typ)",
+                lazy"THERE IS A TYPE WHICH IS ZERO INIT ($typ)",
             ),
         )
         # Only the regular, checked version does the zero.
@@ -152,7 +152,7 @@ end
             "jl_alloc_genericmemory_unchecked", "ijl_alloc_genericmemory_unchecked",
             "julia.gc_alloc_memory",
         ),
-        @cfunction(
+        Enzyme.@callback_cfunction(
             array_shadow_handler,
             LLVM.API.LLVMValueRef,
             (
