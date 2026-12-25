@@ -187,9 +187,9 @@ end
 
 # Run Enzyme's own CPU compiler jobs in the world captured at the end of `__init__`, so
 # packages loaded later do not invalidate and recompile the precompiled compiler (following
-# GPUCompiler#1177 / CUDA.jl#3703). Only freeze Enzyme's own CPU target+params; jobs
-# wrapping a foreign backend target/params (e.g. CUDA's `PTXCompilerTarget`) stay unfrozen
-# here because that backend may load after Enzyme.
+# GPUCompiler#1177 / CUDA.jl#3703). Only freeze Enzyme's own CPU target+params here; GPU
+# backend extensions (`EnzymeCUDAExt`, `EnzymeAMDGPUExt`, `EnzymeMetalExt`) each freeze
+# their own world after both Enzyme and the GPU backend have initialized.
 @static if isdefined(GPUCompiler, :FrozenWorld)
     const initialization_world = GPUCompiler.FrozenWorld()
     freeze_compiler!() = (GPUCompiler.freeze!(initialization_world); nothing)
@@ -8676,6 +8676,66 @@ function clear_caches!()
         empty!(GLOBAL_FWD_CACHE.dict)
         empty!(GLOBAL_REV_CACHE.dict)
     end
+    return nothing
+end
+
+function _gpu_precompile_fn(p::Ptr{Float32})
+    v = unsafe_load(p)
+    unsafe_store!(p, v * v)
+    return nothing
+end
+
+"""
+    precompile_gpu_compiler(parent_config::GPUCompiler.CompilerConfig)
+
+Precompile Enzyme's deferred GPU compilation pipeline (`Enzyme.tape_type` and
+`GPUCompiler.compile_deferred`) for a backend `CompilerConfig` without requiring a GPU.
+Called from GPU backend extensions' `@compile_workload` blocks on Julia 1.12+, where
+`CodeInstance` cache owners prevent foreign device inference results from leaking into
+native compilation.
+"""
+function precompile_gpu_compiler(parent_config::GPUCompiler.CompilerConfig)
+    parent_mi = GPUCompiler.methodinstance(typeof(_gpu_precompile_fn), Tuple{Ptr{Float32}})
+    parent_job = GPUCompiler.CompilerJob(parent_mi, parent_config)
+    # Warm up host-side `Enzyme.tape_type(parent_job, ...)` -> `GPUCompiler.compile(:llvm, job)`.
+    Enzyme.tape_type(
+        parent_job,
+        Enzyme.ReverseSplitModified(Enzyme.ReverseSplitWithPrimal, Val((true, true))),
+        Enzyme.Const{typeof(_gpu_precompile_fn)},
+        Enzyme.Const{Nothing},
+        Enzyme.Duplicated{Ptr{Float32}},
+    )
+    # Warm up `GPUCompiler.compile_deferred(nested_job)` (used by `autodiff_deferred`
+    # and `autodiff_deferred_thunk` inside GPU kernels).
+    @static if isdefined(GPUCompiler, :compile_deferred)
+        target = GPUCompiler.nest_target(EnzymeTarget(), parent_config.target)
+        params = GPUCompiler.nest_params(
+            EnzymeCompilerParams(
+                Tuple{Enzyme.Const{typeof(_gpu_precompile_fn)}, Enzyme.Duplicated{Ptr{Float32}}},
+                API.DEM_ReverseModeCombined,
+                1,
+                Enzyme.Const{Nothing},
+                true,
+                true,
+                (false, false),
+                false,
+                false,
+                UnknownTapeType,
+                Enzyme.FFIABI,
+                false,
+                false,
+                false,
+            ),
+            parent_config.params,
+        )
+        config = GPUCompiler.CompilerConfig(target, params; kernel = false, toplevel = false)
+        job = GPUCompiler.CompilerJob(parent_mi, config)
+        JuliaContext() do _
+            ir, _, _ = GPUCompiler.compile_deferred(job)
+            LLVM.dispose(ir)
+        end
+    end
+    clear_caches!()
     return nothing
 end
 

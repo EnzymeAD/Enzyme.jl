@@ -3,6 +3,9 @@ module EnzymeCUDAExt
 using CUDA
 using Enzyme
 using Enzyme: EnzymeRules
+using GPUCompiler
+using LLVM
+using PrecompileTools: @setup_workload, @compile_workload
 
 # A CuPtr is a device address. Use the type tree of a Ptr for it. Type analysis then knows
 # that integer arithmetic on a CuPtr is pointer arithmetic. On Julia 1.13, LLVM folds
@@ -12,9 +15,12 @@ function Enzyme.typetree_inner(::Type{CuPtr{T}}, ctx, dl, seen::Enzyme.Compiler.
 end
 
 # Device pointers and device references refer to mutable device memory. Their activity
-# comes from their element type, as for an Array. `CuRefValue` is not public, and it is in
-# CUDACore on CUDA 6 and in CUDA on CUDA 5. `parentmodule(CuPtr)` is that module.
-const CuRefValue = parentmodule(CuPtr).CuRefValue
+# comes from their element type, as for an Array. `CuRefValue` and `CUDACompilerParams`
+# are not public, and they live in CUDACore on CUDA 6 and in CUDA on CUDA 5.
+# `parentmodule(CuPtr)` is that module.
+const CUDAMod = parentmodule(CuPtr)
+const CuRefValue = CUDAMod.CuRefValue
+const CUDACompilerParams = CUDAMod.CUDACompilerParams
 Enzyme.Compiler.is_mutable_array(::Type{<:Union{CuPtr, CuArrayPtr, CuRefValue}}) = true
 
 # Complex is handled here because the shadow operations are element-wise: zeroing is a
@@ -274,6 +280,59 @@ for (DstArr, SrcArr) in ARRAY_COPY_DIRECTIONS
                 end
             end
             return (nothing, nothing, nothing, nothing, nothing)
+        end
+    end
+end
+
+# Run Enzyme's nested CUDA compiler jobs in the world captured once both Enzyme and CUDA
+# (plus this extension) have initialized, so methods defined later do not invalidate the
+# precompiled GPU compiler pipeline.
+@static if isdefined(GPUCompiler, :FrozenWorld)
+    const initialization_world = GPUCompiler.FrozenWorld()
+
+    GPUCompiler.compiler_world(
+        @nospecialize(
+            job::GPUCompiler.CompilerJob{
+                Enzyme.Compiler.EnzymeTarget{GPUCompiler.PTXCompilerTarget},
+                Enzyme.Compiler.EnzymeCompilerParams{CUDACompilerParams},
+            }
+        )
+    ) = initialization_world
+
+    function __init__()
+        GPUCompiler.freeze!(initialization_world)
+        return nothing
+    end
+end
+
+# On Julia < 1.12, GPU compilation during precompilation leaks foreign MethodInstances
+# into native compilation (matching CUDACore/src/precompile.jl).
+@static if VERSION >= v"1.12-"
+    if :NVPTX in LLVM.backends()
+        @setup_workload begin
+            params = if hasfield(CUDACompilerParams, :sm)
+                sm = CUDAMod.SMVersion(v"7.5")
+                if hasfield(CUDACompilerParams, :ptxas_flags)
+                    CUDACompilerParams(; sm, ptx = v"7.0", ptxas_flags = ())
+                else
+                    CUDACompilerParams(; sm, ptx = v"7.0")
+                end
+            elseif hasfield(CUDACompilerParams, :cap)
+                CUDACompilerParams(; cap = v"7.5", ptx = v"7.0")
+            elseif fieldcount(CUDACompilerParams) == 0
+                CUDACompilerParams()
+            else
+                nothing
+            end
+            if params !== nothing
+                target = GPUCompiler.PTXCompilerTarget(; cap = v"7.5", ptx = v"7.0")
+                config = GPUCompiler.CompilerConfig(
+                    target, params; kernel = true, always_inline = false
+                )
+                @compile_workload begin
+                    Enzyme.Compiler.precompile_gpu_compiler(config)
+                end
+            end
         end
     end
 end
