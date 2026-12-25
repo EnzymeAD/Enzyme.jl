@@ -615,6 +615,21 @@ end
         @test refcount(dx) == 1
         @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
     end
+
+    # With runtime activity the shadow of a constant is the constant itself, and so is its
+    # buffer. The shadow of its reshape is still another array, which releases that buffer.
+    @testset "constant with runtime activity (#3370)" begin
+        c, x, dx = JLArray(ones(4)), JLArray(ones(2)), JLArray(zeros(2))
+        f(p) = sum(reshape(p.c, 2, :)) * sum(p.x)
+        autodiff(set_runtime_activity(Reverse), f, Active, Duplicated((; c, x), (; c, x = dx)))
+        GC.gc(true)
+        @test refcount(c) == 1
+
+        c = JLArray(ones(4))
+        autodiff(set_runtime_activity(Forward), f, Duplicated((; c, x), (; c, x = dx)))
+        GC.gc(true)
+        @test refcount(c) == 1
+    end
 end
 
 # Chunked `onehot` and forward-mode `gradient` on GPU arrays (#4048).
