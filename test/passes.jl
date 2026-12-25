@@ -444,7 +444,7 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @jl_get_abi_converter"
@@ -495,7 +495,7 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @ijl_get_abi_converter"

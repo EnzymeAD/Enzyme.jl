@@ -492,7 +492,7 @@ function root_load_in(@nospecialize(inst::LLVM.Value), @nospecialize(ptr::LLVM.V
         !inst.volatile && !LLVM.isatomic(inst)
 end
 
-function resolve_cfuncdata_type(op::LLVM.Value, enzyme_ctx::Union{EnzymeContext, Nothing}, inst::LLVM.Instruction)
+function resolve_cfuncdata_type(op::LLVM.Value, enzyme_ctx::EnzymeContext, inst::LLVM.Instruction)
     base, offset = get_base_and_offset(op; offsetAllowed = true, inttoptr = true, inst = inst)
     if isa(base, LLVM.GlobalVariable)
         if base.name == "jl_small_typeof" || base.name == "ijl_small_typeof"
@@ -501,7 +501,7 @@ function resolve_cfuncdata_type(op::LLVM.Value, enzyme_ctx::Union{EnzymeContext,
         end
         if offset == 0
             found = julia_value_of_slot(base, enzyme_ctx)
-            found === nothing && (found = named_global(base, enzyme_ctx === nothing ? nothing : inserted_values(enzyme_ctx)))
+            found === nothing && (found = named_global(base, inserted_values(enzyme_ctx)))
             found === nothing || return something(found)
         end
     end
@@ -528,7 +528,7 @@ function cfunc_call_users(ci::LLVM.CallInst, unspec::LLVM.Function)
 end
 
 """
-    rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing)
+    rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)
 
 Julia 1.12+ lowers `@cfunction` to a world-age-guarded dispatch site that calls
 `jl_get_abi_converter` to obtain a callable pointer for the target in the
@@ -552,7 +552,7 @@ Also record the thunk's declared return type and signature from `cfuncdata` as
 attributes), since the thunk has no `MethodInstance` and `set_module_types!`
 needs those types to attach `enzymejl_rooted_typ` and parameter type metadata.
 """
-function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing} = nothing)
+function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     for fname in ("jl_get_abi_converter", "ijl_get_abi_converter")
         if !haskey(mod.functions, fname)
             continue
