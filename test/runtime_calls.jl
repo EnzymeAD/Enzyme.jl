@@ -1,4 +1,4 @@
-using Enzyme, Test, Logging
+using Enzyme, Test, Logging, SparseArrays
 
 @testset "jl_typeof" begin
     # https://github.com/EnzymeAD/Enzyme.jl/issues/2405
@@ -275,4 +275,127 @@ end
     autodiff(Reverse, loss_3821, Active, Duplicated(u0, du0), MixedDuplicated(p, dp))
     @test du0 ≈ [4.5, 9.0]
     @test dp[].a ≈ 15.0
+end
+
+# https://github.com/EnzymeAD/Enzyme.jl/issues/4328
+@noinline function invoke_base_4328(xs::Number...)
+    s = zero(xs[1])
+    for x in xs
+        s += x * x
+    end
+    return s
+end
+invoke_base_4328(x::Float64, xs::Float64...) =
+    invoke(invoke_base_4328, Tuple{Vararg{Number}}, x, xs...)
+
+invoke_caller_4328(x) = invoke_base_4328(x, 2x, 3x, 4x)
+
+@static if VERSION >= v"1.12"
+    @noinline function invoke_method_base_4328(xs::Number...)
+        s = zero(xs[1])
+        for x in xs
+            s += x * x
+        end
+        return s
+    end
+    const INVOKE_METHOD_BASE_4328 = which(invoke_method_base_4328, Tuple{Vararg{Number}})
+    invoke_method_base_4328(x::Float64, xs::Float64...) =
+        invoke(invoke_method_base_4328, INVOKE_METHOD_BASE_4328, x, xs...)
+    invoke_method_caller_4328(x) = invoke_method_base_4328(x, 2x, 3x, 4x)
+end
+
+@noinline function invoke_mut_base_4328!(out::AbstractVector, xs::Number...)
+    s = zero(xs[1])
+    for x in xs
+        s += x * x
+    end
+    out[1] += s
+    return nothing
+end
+invoke_mut_base_4328!(out::Vector{Float64}, x::Float64, xs::Float64...) =
+    invoke(invoke_mut_base_4328!, Tuple{AbstractVector, Vararg{Number}}, out, x, xs...)
+
+function invoke_loop_4328(x::Vector{Float64})
+    buf = [x[1]]
+    out = [0.0]
+    for _ in 1:2
+        invoke_mut_base_4328!(out, buf[1], 2 * buf[1])
+        buf[1] = buf[1] * 2.0
+    end
+    return out[1]
+end
+
+struct InvokeClosure4328
+    w::Float64
+end
+@noinline function (c::InvokeClosure4328)(xs::Number...)
+    s = zero(xs[1])
+    for x in xs
+        s += c.w * x * x
+    end
+    return s
+end
+(c::InvokeClosure4328)(x::Float64, xs::Float64...) =
+    invoke(c, Tuple{Vararg{Number}}, x, xs...)
+
+@testset "jl_invoke preserves MethodInstance (#4328)" begin
+    # k(x) = x^2 + (2x)^2 + (3x)^2 + (4x)^2 = 30 x^2, k'(2) = 120
+    @test invoke_caller_4328(2.0) == 120.0
+    @test autodiff(Reverse, invoke_caller_4328, Active, Active(2.0)) == ((120.0,),)
+    @test autodiff(ReverseWithPrimal, invoke_caller_4328, Active, Active(2.0)) == ((120.0,), 120.0)
+    @test autodiff(Forward, invoke_caller_4328, Duplicated(2.0, 1.0)) == (120.0,)
+    @test collect(autodiff(Forward, invoke_caller_4328, BatchDuplicated(2.0, (1.0, 2.0)))[1]) == [120.0, 240.0]
+    @test autodiff(set_runtime_activity(Reverse), invoke_caller_4328, Active, Active(2.0)) == ((120.0,),)
+    @test autodiff(set_runtime_activity(Forward), invoke_caller_4328, Duplicated(2.0, 1.0)) == (120.0,)
+    @test autodiff(set_strong_zero(Reverse), invoke_caller_4328, Active, Active(2.0)) == ((120.0,),)
+    @test autodiff(set_strong_zero(Forward), invoke_caller_4328, Duplicated(2.0, 1.0)) == (120.0,)
+
+    # Split reverse mode
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(invoke_caller_4328)}, Active, Active{Float64})
+    tape, primal, _ = fwd(Const(invoke_caller_4328), Active(2.0))
+    @test primal == 120.0
+    @test rev(Const(invoke_caller_4328), Active(2.0), 1.0, tape) == ((120.0,),)
+
+    # Batched reverse mode
+    function invoke_batch_rev(out, x)
+        out[1] = invoke_base_4328(x[1], 2x[1], 3x[1], 4x[1])
+        out[2] = 2 * out[1]
+        return nothing
+    end
+    y = [0.0, 0.0]
+    dy1, dy2 = [1.0, 0.0], [0.0, 1.0]
+    dx1, dx2 = [0.0], [0.0]
+    autodiff(Reverse, invoke_batch_rev, Const, BatchDuplicated(y, (dy1, dy2)), BatchDuplicated([2.0], (dx1, dx2)))
+    @test dx1[1] ≈ 120.0
+    @test dx2[1] ≈ 240.0
+
+    # Mutating invoke inside a loop (checks ModifiedBetween alignment)
+    # iter 1: 5 x^2, iter 2: 5 (2x)^2 = 20 x^2 -> total 25 x^2, deriv at x=3 is 150
+    x = [3.0]
+    dx = [0.0]
+    @test invoke_loop_4328(x) == 225.0
+    autodiff(Reverse, invoke_loop_4328, Active, Duplicated(x, dx))
+    @test dx[1] ≈ 150.0
+    @test autodiff(Forward, invoke_loop_4328, Duplicated(x, [1.0]))[1] ≈ 150.0
+
+    # Active callable struct
+    c = InvokeClosure4328(3.0)
+    dc = Ref(InvokeClosure4328(0.0))
+    # w * (x^2 + (2x)^2) = 5 w x^2 -> d/dw = 5 x^2 = 20, d/dx = 10 w x = 60 at w=3, x=2
+    @test autodiff(Forward, Duplicated(c, InvokeClosure4328(1.0)), Duplicated(2.0, 0.0), Duplicated(4.0, 0.0)) == (20.0,)
+    @test autodiff(Forward, Duplicated(c, InvokeClosure4328(0.0)), Duplicated(2.0, 1.0), Duplicated(4.0, 2.0)) == (60.0,)
+    res = autodiff(Reverse, MixedDuplicated(c, dc), Active, Active(2.0), Active(4.0))
+    @test dc[].w == 20.0
+    @test res[1][1] == 12.0
+    @test res[1][2] == 24.0
+
+    @static if VERSION >= v"1.12"
+        @test autodiff(Reverse, invoke_method_caller_4328, Active, Active(2.0)) == ((120.0,),)
+        @test autodiff(Forward, invoke_method_caller_4328, Duplicated(2.0, 1.0)) == (120.0,)
+    end
+
+    # SparseArrays hvcat uses `invoke(hvcat, _base_number_cat.hvcat[2], ...)` on Julia 1.14+
+    hvcat_loss(x) = sum([x x^2; 2x 3x])
+    @test autodiff(Reverse, hvcat_loss, Active, Active(2.0)) == ((10.0,),)
+    @test autodiff(Forward, hvcat_loss, Duplicated(2.0, 1.0)) == (10.0,)
 end
