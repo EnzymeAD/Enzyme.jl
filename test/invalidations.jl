@@ -221,10 +221,21 @@ end
             Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
             Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
         }
-        specs = [
+        specs = Any[
             "_thunk(abstract)" => (Enzyme.Compiler._thunk, (GPUCompiler.CompilerJob, Bool)),
             "_thunk(concrete)" => (Enzyme.Compiler._thunk, (jobT, Bool)),
         ]
+        if Enzyme.Compiler.HAS_GPUCOMPILER_2
+            call_record_symbolic_slots!(mod, relocs_box, ctx) =
+                Enzyme.Compiler.record_symbolic_slots!(mod, relocs_box[1], ctx)
+            push!(
+                specs,
+                "record_symbolic_slots!" => (
+                    call_record_symbolic_slots!,
+                    (Enzyme.LLVM.Module, Vector{Any}, Enzyme.EnzymeContext),
+                ),
+            )
+        end
         compile_probe = (GPUCompiler.compile, (Symbol, GPUCompiler.CompilerJob))
         precompile(compile_probe...)
         isvalid_code(compile_probe...) ||

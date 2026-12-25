@@ -1481,6 +1481,7 @@ and whoever resolves the records must see them too.
 """
 function record_symbolic_slots!(mod::LLVM.Module, relocs, ctx::EnzymeContext)
     @static if HAS_GPUCOMPILER_2
+        relocs = relocs::GPUCompiler.Relocations
         named = Set{String}(rec.name for rec in relocs.records)
         for gv in mod.globals
             haskey(gv.metadata, "julia.constgv") || continue
