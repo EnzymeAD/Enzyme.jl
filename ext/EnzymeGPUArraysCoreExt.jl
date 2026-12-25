@@ -141,9 +141,7 @@ end
 
 # True when an operand takes no cotangent: `Const`, or a runtime-activity shadow
 # that aliases the primal. Writing to the latter would clobber the primal.
-@inline _isconst(_, ::Const) = true
-@inline _isconst(config, x::Annotation) =
-    EnzymeRules.runtime_activity(config) && x.dval === x.val
+@inline _isconst(config, x::Annotation) = !EnzymeRules.runtime_active(config, x)
 
 #=
 Augmented return for the rules here: output argument plus a tape. Enzyme checks

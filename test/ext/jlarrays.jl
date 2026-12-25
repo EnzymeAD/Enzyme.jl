@@ -312,6 +312,20 @@ output and doesn't happen on CUDA.
             Duplicated(Symmetric(jl(X0), :U), Symmetric(dX, :U)), Const(jl(randn(n, 3))),
         )
     end
+
+    @testset "constant with runtime activity in a batch (#4396)" begin
+        # `a` is constant: the shadows hold `a` itself.
+        a, b, C = jl([1.0 3.0; 2.0 4.0]), jl([1.0 2.0; 3.0 4.0]), jl(zeros(2, 2))
+        db1, db2 = jl(zeros(2, 2)), jl(zeros(2, 2))
+        product!(p) = matmul!(p.C, p.a, p.b)
+        Enzyme.autodiff(
+            set_runtime_activity(Reverse), product!, Const,
+            BatchDuplicated((; C, a, b), ((; C = jl(ones(2, 2)), a, b = db1), (; C = jl(ones(2, 2)), a, b = db2))),
+        )
+        @test collect(a) == [1.0 3.0; 2.0 4.0]
+        @test collect(db1) ≈ [3.0 3.0; 7.0 7.0]
+        @test collect(db2) ≈ [3.0 3.0; 7.0 7.0]
+    end
 end
 
 #=
@@ -391,6 +405,20 @@ descends into the backend reduction kernel, which aborts on a JLArray.
     reduced dims. The losses stay off broadcasts, which a JLArray can't
     differentiate (see the `fill!` rule below).
     =#
+    @testset "constant with runtime activity in a batch (#4396)" begin
+        # `c` is constant: the shadows hold `c` itself.
+        c, x = jl(copy(x0)), jl([1.0, 2.0])
+        dx1, dx2 = jl(zeros(2)), jl(zeros(2))
+        product(p) = sum(p.c) * sum(p.x)
+        Enzyme.autodiff(
+            set_runtime_activity(Reverse), product, Active,
+            BatchDuplicated((; c, x), ((; c, x = dx1), (; c, x = dx2))),
+        )
+        @test collect(c) == x0
+        @test collect(dx1) ≈ fill(10.0, 2)
+        @test collect(dx2) ≈ fill(10.0, 2)
+    end
+
     @testset "dims" begin
         X0 = [1.0 2.0 3.0; 4.0 5.0 6.0]
         w = jl([1.0, 2.0, 3.0])
