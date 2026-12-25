@@ -100,6 +100,33 @@ end
 inserted_values(enzyme_ctx::EnzymeContext) = enzyme_ctx.inserted_values
 inserted_values(::Nothing) = nothing
 
+# The Julia object stored in the `jl_value_t*` slot that `ptr` points to (e.g. a load's
+# pointer operand or a `cfuncdata` type slot), if statically known.
+function absint_slot(@nospecialize(ptr::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, inst::Union{LLVM.Instruction, Nothing} = nothing)::Tuple{Bool, Any}
+    ce, offset = get_base_and_offset(ptr; offsetAllowed = true, inttoptr = true, inst = inst)
+    if isa(ce, GlobalVariable)
+        if ce.name == "jl_small_typeof" || ce.name == "ijl_small_typeof"
+            if offset >= 0 && offset % sizeof(Ptr{Cvoid}) == 0
+                found = small_typeof(UInt(offset))
+                found === nothing || return (true, something(found))
+            end
+            return (false, nothing)
+        end
+        offset == 0 || return (false, nothing)
+        found = julia_value_of_slot(ce, enzyme_ctx)
+        found === nothing || return (true, something(found))
+        found = julia_global(ce.name)
+        found === nothing || return (true, something(found))
+    elseif isa(ce, LLVM.ConstantInt) && offset == 0
+        addr = convert(UInt, ce)
+        addr == 0 && return (false, nothing)
+        valptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, addr))
+        valptr == C_NULL && return (false, nothing)
+        return (true, Base.unsafe_pointer_to_objref(valptr))
+    end
+    return (false, nothing)
+end
+
 # The object `arg` stands for. `enzyme_ctx` is the compilation `arg` belongs to, which knows the
 # values it named (`nothing` outside of one); `phis` are the phis being resolved further up, see
 # `absint_phi`.
@@ -111,10 +138,10 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             found === nothing || return (true, something(found))
         end
         if isa(ce, LLVM.LoadInst)
+            legal, val = absint_slot(ce.operands[1], enzyme_ctx, ce)
+            legal && return (true, val)
             gv = ce.operands[1]
             if isa(gv, LLVM.GlobalVariable)
-                found = julia_value_of_slot(gv, enzyme_ctx)
-                found === nothing || return (true, something(found))
                 ce = slot_initializer_address(gv, ce)
             end
         end
@@ -278,32 +305,6 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             found === nothing || return (true, something(found))
         end
     end
-
-    if isa(arg, LLVM.LoadInst) &&
-            ((arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived)))
-        ptr = arg.operands[1]
-        ce, _ = get_base_and_offset(ptr; offsetAllowed = false, inttoptr = true)
-        if isa(ce, GlobalVariable)
-            found = julia_value_of_slot(ce, enzyme_ctx)
-            found === nothing || return (true, something(found))
-            found = julia_global(ce.name)
-            found === nothing || return (true, something(found))
-        end
-        if isa(ce, LLVM.ConstantInt)
-            ptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, convert(UInt, ce)))
-            if ptr == C_NULL
-                # bt = GPUCompiler.backtrace(arg)
-                # btstr = sprint() do io
-                #     Base.show_backtrace(io, bt)
-                # end
-                # @error "Found null pointer at\n $btstr" arg
-                return (false, nothing)
-            end
-            typ = Base.unsafe_pointer_to_objref(ptr)
-            return (true, typ)
-        end
-    end
-
 
     if isa(arg, LLVM.PHIInst)
         return absint_phi(arg, enzyme_ctx, partial, istracked, typetag, phis)

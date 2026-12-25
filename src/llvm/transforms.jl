@@ -492,23 +492,6 @@ function root_load_in(@nospecialize(inst::LLVM.Value), @nospecialize(ptr::LLVM.V
         !inst.volatile && !LLVM.isatomic(inst)
 end
 
-function resolve_cfuncdata_type(op::LLVM.Value, enzyme_ctx::EnzymeContext, inst::LLVM.Instruction)
-    base, offset = get_base_and_offset(op; offsetAllowed = true, inttoptr = true, inst = inst)
-    if isa(base, LLVM.GlobalVariable)
-        if base.name == "jl_small_typeof" || base.name == "ijl_small_typeof"
-            offset >= 0 && offset % sizeof(Ptr{Cvoid}) == 0 || return nothing
-            found = small_typeof(UInt(offset))
-            return found === nothing ? nothing : something(found)
-        end
-        if offset == 0
-            found = julia_value_of_slot(base, enzyme_ctx)
-            found === nothing && (found = julia_global(base.name))
-            found === nothing || return something(found)
-        end
-    end
-    return nothing
-end
-
 function cfunc_call_users(unspec::LLVM.Function)
     calls = LLVM.CallInst[]
     worklist = LLVM.Value[unspec]
@@ -581,11 +564,11 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
             if !isa(unspec, LLVM.Function)
                 error("Enzyme internal error: cfuncdata of $fname has no unspecialized dispatcher in $(string(data))")
             end
-            declrt = resolve_cfuncdata_type(init.operands[slot + 1], enzyme_ctx, ci)
-            sigt = resolve_cfuncdata_type(init.operands[slot + 2], enzyme_ctx, ci)
+            has_rt, declrt = absint_slot(init.operands[slot + 1], enzyme_ctx, ci)
+            has_sig, sigt = absint_slot(init.operands[slot + 2], enzyme_ctx, ci)
             replace_uses!(ci, unspec)
             LLVM.erase!(ci)
-            if declrt isa Type && sigt isa DataType && sigt <: Tuple && !isempty(sigt.parameters)
+            if has_rt && has_sig && declrt isa Type && sigt isa DataType && sigt <: Tuple && !isempty(sigt.parameters)
                 if !haskey(unspec.function_attributes, "enzymejl_rt")
                     push!(
                         unspec.function_attributes,
