@@ -35,9 +35,7 @@ kernel.
 
 # True when an operand takes no cotangent: `Const`, or a runtime-activity shadow
 # that aliases the primal. Writing to the latter would clobber the primal.
-@inline _isconst(_, ::Const) = true
-@inline _isconst(config, x::Annotation) =
-    EnzymeRules.runtime_activity(config) && x.dval === x.val
+@inline _isconst(config, x::Annotation) = !EnzymeRules.runtime_active(config, x)
 
 # The `init` for a reduction over shadows. `init` is a constant offset of the
 # primal, so its derivative is zero.
