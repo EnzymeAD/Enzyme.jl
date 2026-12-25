@@ -496,21 +496,22 @@ function resolve_cfuncdata_type(op::LLVM.Value, enzyme_ctx::EnzymeContext, inst:
     base, offset = get_base_and_offset(op; offsetAllowed = true, inttoptr = true, inst = inst)
     if isa(base, LLVM.GlobalVariable)
         if base.name == "jl_small_typeof" || base.name == "ijl_small_typeof"
+            offset >= 0 && offset % sizeof(Ptr{Cvoid}) == 0 || return nothing
             found = small_typeof(UInt(offset))
             return found === nothing ? nothing : something(found)
         end
         if offset == 0
             found = julia_value_of_slot(base, enzyme_ctx)
-            found === nothing && (found = named_global(base, inserted_values(enzyme_ctx)))
+            found === nothing && (found = julia_global(base.name))
             found === nothing || return something(found)
         end
     end
     return nothing
 end
 
-function cfunc_call_users(ci::LLVM.CallInst, unspec::LLVM.Function)
+function cfunc_call_users(unspec::LLVM.Function)
     calls = LLVM.CallInst[]
-    worklist = LLVM.Value[ci, unspec]
+    worklist = LLVM.Value[unspec]
     seen = Set{LLVM.Value}(worklist)
     while !isempty(worklist)
         v = pop!(worklist)
@@ -582,7 +583,9 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
             end
             declrt = resolve_cfuncdata_type(init.operands[slot + 1], enzyme_ctx, ci)
             sigt = resolve_cfuncdata_type(init.operands[slot + 2], enzyme_ctx, ci)
-            if declrt isa Type && sigt isa DataType && !isempty(sigt.parameters)
+            replace_uses!(ci, unspec)
+            LLVM.erase!(ci)
+            if declrt isa Type && sigt isa DataType && sigt <: Tuple && !isempty(sigt.parameters)
                 if !haskey(unspec.function_attributes, "enzymejl_rt")
                     push!(
                         unspec.function_attributes,
@@ -595,7 +598,7 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
                     fixup_1p12_sret!(unspec)
                 end
                 _, _, returnRoots0 = get_return_info(declrt)
-                calls = (is_sret_union(declrt) || returnRoots0 !== nothing) ? cfunc_call_users(ci, unspec) : LLVM.CallInst[]
+                calls = (is_sret_union(declrt) || returnRoots0 !== nothing) ? cfunc_call_users(unspec) : LLVM.CallInst[]
                 if is_sret_union(declrt)
                     attr = StringAttribute("enzymejl_sret_union_bytes", string(union_alloca_type(declrt)))
                     push!(unspec.parameter_attributes[1], attr)
@@ -611,8 +614,6 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
                     end
                 end
             end
-            replace_uses!(ci, unspec)
-            LLVM.erase!(ci)
         end
     end
     return nothing

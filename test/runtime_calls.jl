@@ -110,6 +110,16 @@ function cfunc_refunion_call(x::Float64)
     return r === nothing ? 0.0 : r::Float64
 end
 
+function cfunc_refunion_rooted_cb(x::Float64)
+    return x > 0 ? CFuncRooted([x * 2.0], x, 3.0) : nothing
+end
+
+function cfunc_refunion_rooted_call(x::Float64)
+    cf = @cfunction(cfunc_refunion_rooted_cb, Ref{Union{CFuncRooted, Nothing}}, (Float64,))
+    r = ccall(cf, Any, (Float64,), x)
+    return r === nothing ? 0.0 : (r::CFuncRooted).a[1]
+end
+
 @testset "cfunction gfthunk rooted arguments and return conventions" begin
     @test values(
         Enzyme.autodiff(
@@ -152,6 +162,14 @@ end
         )[1],
     ) == (2.0, 4.0)
     @test Enzyme.autodiff(Reverse, cfunc_refunion_call, Active(3.0))[1][1] == 2.0
+
+    @test values(
+        Enzyme.autodiff(
+            Forward, cfunc_refunion_rooted_call,
+            BatchDuplicated(3.0, (1.0, 2.0)),
+        )[1],
+    ) == (2.0, 4.0)
+    @test Enzyme.autodiff(Reverse, cfunc_refunion_rooted_call, Active(3.0))[1][1] == 2.0
 end
 
 @testset "jl_f_current_scope" begin
