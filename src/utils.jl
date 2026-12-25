@@ -634,6 +634,12 @@ export typed_fieldoffset
         Base.invoke_in_world(world, f, args...)
     end
 end
+# Invoke `f(args...)` in the caller's current TLS world without recording a static
+# backedge from the caller to `f`. Unlike `_call_in_world`, this never switches
+# worlds, so `Base.invoke_in_world` is valid in generated-function pure contexts too.
+@inline _invoke_current_world(f, args...) =
+    Base.invoke_in_world(ccall(:jl_get_tls_world_age, UInt, ()), f, args...)
+
 @inline _resolve_world(world::UInt)::UInt = world
 @inline _resolve_world(::Nothing)::UInt = ccall(:jl_get_tls_world_age, UInt, ())
 @noinline _safe_string(world::Union{UInt, Nothing}, @nospecialize(x))::String =

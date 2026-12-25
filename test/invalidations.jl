@@ -385,4 +385,75 @@ end
     @test ok
 end
 
+@testset "typed compiler boundaries isolate upstream invalidations" begin
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        interpT = Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        enzymeJobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        specs = Any[
+            "return_type" => (Enzyme.Compiler.return_type, (interpT, Core.MethodInstance)),
+            "primal_return_type_world(mi)" => (
+                Enzyme.Compiler.primal_return_type_world,
+                (Enzyme.Mode, UInt, Core.MethodInstance),
+            ),
+            "primal_return_type_world(TT)" => (
+                Enzyme.Compiler.primal_return_type_world,
+                (Enzyme.Mode, UInt, Type),
+            ),
+            "codeinst" => (Enzyme.Compiler.codeinst, (Core.MethodInstance, UInt)),
+        ]
+        if Enzyme.Compiler.HAS_GPUCOMPILER_2
+            push!(
+                specs,
+                "emit_unresolved_llvm" => (Enzyme.Compiler.emit_unresolved_llvm, (GPUCompiler.CompilerJob,)),
+                "compile_unhooked_impl" => (Enzyme.Compiler.compile_unhooked_impl, (Symbol, enzymeJobT)),
+            )
+        end
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeReal <: Real end
+        Base.convert(::Type{T}, ::FakeReal) where {T<:Real} = zero(T)
+        Base.convert(::Type{String}, ::FakeReal) = ""
+        Base.:(>)(::FakeReal, ::Int) = false
+        Base.:(>=)(::FakeReal, ::Int) = false
+        Base.:(!=)(::FakeReal, ::Real) = true
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests

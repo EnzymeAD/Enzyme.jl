@@ -410,6 +410,24 @@ function native_invoke_available(mod::LLVM.Module)::Bool
     return !generating_output() && module_targets_host(mod)
 end
 
+function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
+    @static if VERSION >= v"1.12-"
+        CC = Core.Compiler
+        interp = CC.NativeInterpreter(world)
+        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
+        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
+        return ci isa Core.CodeInstance ? ci : nothing
+    else
+        # The runtime's own compilation entry: infer with the native
+        # interpreter, hand the result to the JIT, and return the
+        # `CodeInstance` with its entry points set. When codegen fails it
+        # falls back to the unspecialized code, which `native_codeinst`
+        # rejects for lacking a specialized entry point.
+        ci = ccall(:jl_compile_method_internal, Any, (Any, UInt), mi, world)
+        return ci isa Core.CodeInstance ? ci : nothing
+    end
+end
+
 """
     codeinst(mi::MethodInstance, world::UInt) -> Union{Nothing, CodeInstance}
 
@@ -428,21 +446,11 @@ declaration [`declare_native!`](@ref) makes is derived from
 `mi.specTypes`, so compile that signature.
 """
 function codeinst(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
-    @static if VERSION >= v"1.12-"
-        CC = Core.Compiler
-        interp = CC.NativeInterpreter(world)
-        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
-        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
-        return ci isa Core.CodeInstance ? ci : nothing
-    else
-        # The runtime's own compilation entry: infer with the native
-        # interpreter, hand the result to the JIT, and return the
-        # `CodeInstance` with its entry points set. When codegen fails it
-        # falls back to the unspecialized code, which `native_codeinst`
-        # rejects for lacking a specialized entry point.
-        ci = ccall(:jl_compile_method_internal, Any, (Any, UInt), mi, world)
-        return ci isa Core.CodeInstance ? ci : nothing
-    end
+    return Enzyme._invoke_current_world(
+        _codeinst_impl,
+        mi,
+        world,
+    )::Union{Nothing, Core.CodeInstance}
 end
 
 """

@@ -1454,6 +1454,28 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
     return nothing
 end
 
+@static if HAS_GPUCOMPILER_2
+    const UnresolvedLLVMResult = Tuple{
+        LLVM.Module,
+        @NamedTuple{
+            entry::LLVM.Function,
+            compiled::Dict{Any, Any},
+            relocations::GPUCompiler.Relocations,
+        }
+    }
+    function _emit_unresolved_llvm_impl(@nospecialize(job::CompilerJob))::UnresolvedLLVMResult
+        ir, meta = GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        return (
+            ir::LLVM.Module,
+            (;
+                entry = meta.entry::LLVM.Function,
+                compiled = meta.compiled::Dict{Any, Any},
+                relocations = meta.relocations::GPUCompiler.Relocations,
+            ),
+        )
+    end
+end
+
 """
     emit_unresolved_llvm(job)
 
@@ -1465,7 +1487,10 @@ GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
     @static if HAS_GPUCOMPILER_2
-        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        return Enzyme._invoke_current_world(
+            _emit_unresolved_llvm_impl,
+            job,
+        )::UnresolvedLLVMResult
     else
         return GPUCompiler.emit_llvm(job)
     end
