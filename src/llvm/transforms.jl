@@ -218,8 +218,8 @@ function fixup_1p12_sret!(f::LLVM.Function)
     if VERSION < v"1.12"
         return
     end
-    mi, RT = enzyme_custom_extract_mi(f, false)
-    if mi === nothing
+    _, RT = enzyme_custom_extract_mi(f, false)
+    if RT === nothing
         return
     end
 
@@ -492,8 +492,27 @@ function root_load_in(@nospecialize(inst::LLVM.Value), @nospecialize(ptr::LLVM.V
         !inst.volatile && !LLVM.isatomic(inst)
 end
 
+function cfunc_call_users(unspec::LLVM.Function)
+    calls = LLVM.CallInst[]
+    worklist = LLVM.Value[unspec]
+    seen = Set{LLVM.Value}(worklist)
+    while !isempty(worklist)
+        v = pop!(worklist)
+        for u in v.uses
+            user = u.user
+            if isa(user, LLVM.CallInst) && user.called_operand == v
+                push!(calls, user)
+            elseif isa(user, LLVM.PHIInst) && !(user in seen)
+                push!(seen, user)
+                push!(worklist, user)
+            end
+        end
+    end
+    return calls
+end
+
 """
-    rewrite_abi_converter_calls!(mod::LLVM.Module)
+    rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)
 
 Julia 1.12+ lowers `@cfunction` to a world-age-guarded dispatch site that calls
 `jl_get_abi_converter` to obtain a callable pointer for the target in the
@@ -511,8 +530,13 @@ already emitted an in-module `unspecialized` dispatcher thunk for every site
 resolves the callee from the correct cache in the current world, so replace
 every `jl_get_abi_converter` call with it and let the world-age guard fold
 away.
+
+Also record the thunk's declared return type and signature from `cfuncdata` as
+`enzymejl_rt` / `enzymejl_sigt` (plus any `sret`-union or `returnRoots`
+attributes), since the thunk has no `MethodInstance` and `set_module_types!`
+needs those types to attach `enzymejl_rooted_typ` and parameter type metadata.
 """
-function rewrite_abi_converter_calls!(mod::LLVM.Module)
+function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     for fname in ("jl_get_abi_converter", "ijl_get_abi_converter")
         if !haskey(mod.functions, fname)
             continue
@@ -540,8 +564,39 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module)
             if !isa(unspec, LLVM.Function)
                 error("Enzyme internal error: cfuncdata of $fname has no unspecialized dispatcher in $(string(data))")
             end
+            has_rt, declrt = absint_slot(init.operands[slot + 1], enzyme_ctx, ci)
+            has_sig, sigt = absint_slot(init.operands[slot + 2], enzyme_ctx, ci)
             replace_uses!(ci, unspec)
             LLVM.erase!(ci)
+            if has_rt && has_sig && declrt isa Type && sigt isa DataType && sigt <: Tuple && !isempty(sigt.parameters)
+                if !haskey(unspec.function_attributes, "enzymejl_rt")
+                    push!(
+                        unspec.function_attributes,
+                        StringAttribute("enzymejl_rt", string(convert(UInt, unsafe_to_pointer(declrt)))),
+                    )
+                    push!(
+                        unspec.function_attributes,
+                        StringAttribute("enzymejl_sigt", string(convert(UInt, unsafe_to_pointer(sigt)))),
+                    )
+                    fixup_1p12_sret!(unspec)
+                end
+                _, _, returnRoots0 = get_return_info(declrt)
+                calls = (is_sret_union(declrt) || returnRoots0 !== nothing) ? cfunc_call_users(unspec) : LLVM.CallInst[]
+                if is_sret_union(declrt)
+                    attr = StringAttribute("enzymejl_sret_union_bytes", string(union_alloca_type(declrt)))
+                    push!(unspec.parameter_attributes[1], attr)
+                    for call in calls
+                        push!(call.argument_attributes[1], attr)
+                    end
+                end
+                if returnRoots0 !== nothing
+                    attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+                    push!(unspec.parameter_attributes[2], attr)
+                    for call in calls
+                        push!(call.argument_attributes[2], attr)
+                    end
+                end
+            end
         end
     end
     return nothing

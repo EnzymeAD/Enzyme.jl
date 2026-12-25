@@ -860,7 +860,7 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
     end
 
-    return rewrite_abi_converter_calls!(mod)
+    return rewrite_abi_converter_calls!(mod, enzyme_ctx)
 end
 
 include("rule_deps.jl")
@@ -1958,7 +1958,12 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
             continue
         end
         mi, RT = enzyme_custom_extract_mi(f, false)
-        if mi === nothing
+        specTypes = if mi !== nothing
+            mi.specTypes
+        elseif RT !== nothing && haskey(f.function_attributes, "enzymejl_sigt")
+            sigt_attr = f.function_attributes["enzymejl_sigt"]::LLVM.StringAttribute
+            Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, sigt_attr.value)))
+        else
             continue
         end
 
@@ -1977,14 +1982,14 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
         # Unsupported calling conv
         # also wouldn't have any type info for this [would for earlier args though]
-        if Base.isvarargtype(mi.specTypes.parameters[end])
+        if Base.isvarargtype(specTypes.parameters[end])
             continue
         end
 
         world = enzyme_world()
 
         jlargs = classify_arguments(
-            mi.specTypes,
+            specTypes,
             ftype,
             sret !== nothing,
             returnRoots !== nothing,
@@ -1998,7 +2003,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
         push!(f.function_attributes, StringAttribute("enzyme_ta_norecur"))
 
-        if !no_type_setting(mi.specTypes; world)[1]
+        if !no_type_setting(specTypes; world)[1]
             for arg in jlargs
                 if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
                     continue
@@ -2064,7 +2069,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
             end
         end
 
-        if !no_type_setting(mi.specTypes; world)[2]
+        if !no_type_setting(specTypes; world)[2]
             if sret !== nothing
                 idx = 0
                 if !in(0, parmsRemoved)

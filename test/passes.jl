@@ -444,7 +444,7 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @jl_get_abi_converter"
@@ -495,11 +495,72 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @ijl_get_abi_converter"
                 @check "phi ptr [ %fptr, %top ], [ @gfthunk, %guard_pass ]"
+                string(mod)
+            end
+        end
+    end
+
+    struct _PassRooted
+        a::Vector{Float64}
+        b::Float64
+    end
+
+    @testset "Rewrite abi converter calls attaches gfthunk type attributes" begin
+        sigt = Tuple{typeof(identity), _PassRooted}
+        declrt = _PassRooted
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module,
+                """
+                @jl_world_counter = external global i64
+                @declrt = external constant ptr
+                @sigt = external constant ptr
+                @cfuncdata = private global [8 x ptr] [ptr @gfthunk, ptr null, ptr null, ptr null, ptr @gfthunk, ptr @declrt, ptr @sigt, ptr inttoptr (i64 1 to ptr)]
+
+                declare ptr @ijl_get_abi_converter(ptr, ptr)
+
+                define internal void @gfthunk(ptr sret({ ptr addrspace(10), double }) %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots) {
+                top:
+                  ret void
+                }
+
+                define void @trampoline(ptr %ct, ptr %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots) {
+                top:
+                  %last_world_p = getelementptr inbounds i64, ptr @cfuncdata, i32 1
+                  %last_world = load atomic i64, ptr %last_world_p acquire, align 8
+                  %fptr = load atomic ptr, ptr @cfuncdata monotonic, align 8
+                  %world = load atomic i64, ptr @jl_world_counter acquire, align 8
+                  %stale = icmp ne i64 %last_world, %world
+                  br i1 %stale, label %guard_pass, label %guard_exit
+
+                guard_pass:
+                  %cw = call ptr @ijl_get_abi_converter(ptr %ct, ptr @cfuncdata)
+                  br label %guard_exit
+
+                guard_exit:
+                  %target = phi ptr [ %fptr, %top ], [ %cw, %guard_pass ]
+                  call void %target(ptr sret({ ptr addrspace(10), double }) %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots)
+                  ret void
+                }
+                """,
+            )
+            enzyme_ctx = Enzyme.EnzymeContext(Base.get_world_counter())
+            Enzyme.Compiler.record_julia_value!(enzyme_ctx, "declrt", declrt, Enzyme.Compiler.unsafe_to_pointer(declrt))
+            Enzyme.Compiler.record_julia_value!(enzyme_ctx, "sigt", sigt, Enzyme.Compiler.unsafe_to_pointer(sigt))
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, enzyme_ctx)
+            gf = mod.functions["gfthunk"]
+            @test haskey(gf.function_attributes, "enzymejl_rt")
+            @test haskey(gf.function_attributes, "enzymejl_sigt")
+            @test haskey(gf.parameter_attributes[2], "enzymejl_returnRoots")
+            @test @filecheck begin
+                @check_label "define void @trampoline"
+                @check "call void %target"
+                @check_same "\"enzymejl_returnRoots\"=\"1\""
                 string(mod)
             end
         end
