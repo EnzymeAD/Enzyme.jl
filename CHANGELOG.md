@@ -13,6 +13,9 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
+### Fixed
+
+- Reverse-mode `jacobian` of a function that returns an empty array threw ``UndefVarError: `outshape` not defined``. It now returns an empty jacobian, as forward mode does.
 
 ## v0.13.224 - 2026-12-16
 

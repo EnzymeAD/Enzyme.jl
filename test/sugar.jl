@@ -493,6 +493,11 @@ end
     @test Enzyme.jacobian(Enzyme.Reverse, x -> [x, 2 * x], 3.0, n_outs = Val((2,)), chunk = Val(1))[1] ≈ [1.0, 2.0]
     @test Enzyme.jacobian(Enzyme.Reverse, x -> [x, 2 * x], 3.0, n_outs = Val((2,)), chunk = Val(2))[1] ≈ [1.0, 2.0]
 
+    # empty output
+    @test size(Enzyme.jacobian(Enzyme.Reverse, x -> Float64[], [2.0, 3.0])[1]) == (0, 2)
+    @test size(Enzyme.jacobian(Enzyme.Reverse, x -> Float64[], [2.0 3.0], chunk = Val(2))[1]) == (0, 1, 2)
+    @test size(Enzyme.jacobian(Enzyme.Reverse, x -> Float64[], 3.0)[1]) == (0,)
+
     x = float.(reshape(1:6, 2, 3))
 
     fillabs2(x) = [sum(abs2, x), 10 * sum(abs2, x), 100 * sum(abs2, x), 1000 * sum(abs2, x)]
