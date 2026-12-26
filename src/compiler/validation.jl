@@ -1771,15 +1771,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         continue
                     end
 
-                    msg = sprint() do io::IO
-                        println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[1])")
-                        println(io, string(enzymefn))
-                        println(io, "BAD")
-                        println(io, "acur=", acur)
-                        println(io, "aoff=", aoff)
-                        println(io, "prev=", prev)
-                    end
-                    throw(AssertionError(msg))
+                    throw(
+                        AssertionError(
+                            lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[1])\n$(string(enzymefn))\nBAD\nacur=$(string(acur))\naoff=$aoff\nprev=$(string(prev))",
+                        ),
+                    )
                 end
                 continue
             elseif isa(al, LLVM.GlobalVariable)
@@ -1818,13 +1814,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             end
         end
 
-        msg = sprint() do io::IO
-            println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[2])")
-            println(io, string(enzymefn))
-            println(io, "cur=", string(cur))
-            println(io, "off=", off)
-        end
-        throw(AssertionError(msg))
+        throw(
+            AssertionError(
+                lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n$(string(enzymefn))\ncur=$(string(cur))\noff=$off",
+            ),
+        )
     end
     return
 end

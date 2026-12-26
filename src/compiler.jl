@@ -1350,7 +1350,10 @@ end
 function refers_to(@nospecialize(c::LLVM.Value), g::LLVM.GlobalVariable)::Bool
     c == g && return true
     isa(c, LLVM.ConstantExpr) || return false
-    return any(Base.Fix2(refers_to, g), c.operands)
+    for op in c.operands
+        refers_to(op, g) && return true
+    end
+    return false
 end
 
 # Rebuild the constant `c` as instructions emitted by `B`, with `val` in place of `g`.
@@ -6684,7 +6687,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     config = job.config
 
-    params = config.params
+    params = config.params::EnzymeCompilerParams
 
     enzyme_ctx = enzyme_context()
 
@@ -6710,7 +6713,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     primal_target = (job.config.target::EnzymeTarget).target
-    primal_params = (job.config.params::EnzymeCompilerParams).params
+    primal_params = params.params
     if primal_target isa GPUCompiler.NativeCompilerTarget
         if !(primal_params isa PrimalCompilerParams)
             # XXX: This means mode is not propagated and rules are not applied for GPU code.

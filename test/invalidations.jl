@@ -436,11 +436,20 @@ end
                 (Enzyme.Mode, UInt, Type),
             ),
             "codeinst" => (Enzyme.Compiler.codeinst, (Core.MethodInstance, UInt)),
+            "rewrite_union_returns_as_ref" => (
+                Enzyme.Compiler.rewrite_union_returns_as_ref,
+                (LLVM.Function, Int64, UInt, Int, Enzyme.EnzymeContext),
+            ),
+            "refers_to" => (Enzyme.Compiler.refers_to, (LLVM.Value, LLVM.GlobalVariable)),
         ]
         if Enzyme.Compiler.HAS_GPUCOMPILER_2
             push!(
                 specs,
                 "emit_unresolved_llvm" => (Enzyme.Compiler.emit_unresolved_llvm, (GPUCompiler.CompilerJob,)),
+                "relocate_julia_value_globals!" => (
+                    Enzyme.Compiler.relocate_julia_value_globals!,
+                    (LLVM.Module, GPUCompiler.Relocations, Dict{String, Any}, String),
+                ),
                 "compile_unhooked_impl" => (Enzyme.Compiler.compile_unhooked_impl, (Symbol, enzymeJobT)),
             )
         end
@@ -514,12 +523,14 @@ end
                 ),
             ),
         ]
-        validation_specs = Any[
-            "check_ir" => (Enzyme.Compiler.check_ir, (interpT, jobT, LLVM.Module, Enzyme.EnzymeContext)),
+        llvmbc_specs = Any[
             "try_import_llvmbc" => (
                 Enzyme.Compiler.try_import_llvmbc,
                 (LLVM.Module, String, String, Set{String}),
             ),
+        ]
+        validation_specs = Any[
+            "check_ir" => (Enzyme.Compiler.check_ir, (interpT, jobT, LLVM.Module, Enzyme.EnzymeContext)),
             "check_ir!" => (
                 Enzyme.Compiler.check_ir!,
                 (
@@ -542,6 +553,7 @@ end
         for (name, (f, types)) in vcat(
             sizeof_specs,
             sret_sizeof_specs,
+            llvmbc_specs,
             validation_specs,
             Any["bt_probe" => bt_probe, "sret_probe" => sret_probe],
         )
@@ -550,14 +562,29 @@ end
         end
 
         struct FakeString <: AbstractString end
-        Base.thisind(::FakeString, i::Int) = i
         Base.cconvert(::Type{Cstring}, ::FakeString) = Cstring(C_NULL)
 
-        invalidated = [name for (name, (f, types)) in validation_specs if !isvalid_code(f, types)]
+        invalidated = [
+            "$name (cconvert)" for (name, (f, types)) in vcat(llvmbc_specs, validation_specs) if !isvalid_code(f, types)
+        ]
+
+        Base.thisind(::FakeString, i::Int) = i
+
+        for (name, (f, types)) in llvmbc_specs
+            isvalid_code(f, types) || push!(invalidated, "$name (thisind)")
+        end
+        if isvalid_code(bt_probe...)
+            for (name, (f, types)) in validation_specs
+                isvalid_code(f, types) || push!(invalidated, "$name (thisind)")
+            end
+        end
 
         struct FakeDict{K, V} <: AbstractDict{K, V} end
         Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state = 1) = nothing
 
+        for (name, (f, types)) in llvmbc_specs
+            isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
+        end
         if isvalid_code(bt_probe...)
             for (name, (f, types)) in validation_specs
                 isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
@@ -567,12 +594,17 @@ end
         struct FakeSized end
         Base.sizeof(::Type{FakeSized}) = 8
 
-        for (name, (f, types)) in sizeof_specs
+        for (name, (f, types)) in vcat(sizeof_specs, llvmbc_specs)
             isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
         end
-        if isvalid_code(sret_probe...) && isvalid_code(bt_probe...)
-            for (name, (f, types)) in vcat(sret_sizeof_specs, validation_specs)
+        if isvalid_code(sret_probe...)
+            for (name, (f, types)) in sret_sizeof_specs
                 isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
+            end
+            if isvalid_code(bt_probe...)
+                for (name, (f, types)) in validation_specs
+                    isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
+                end
             end
         end
         isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
