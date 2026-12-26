@@ -412,7 +412,6 @@ end
     end
 end
 
-
 @inline function refn_seed(x::T) where {T}
     if T <: Complex
         return conj(x) / 2
@@ -547,7 +546,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
         ErrIfFuncWritten,
     }
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, f, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -561,7 +560,7 @@ Enzyme.autodiff(ReverseWithPrimal, x->x*x, Active(3.0))
 
     rt, A = if A0 isa UnionAll
         rt0 = Compiler.primal_return_type(Reverse, FTy, tt)
-        rt0, A0{rt0}
+        rt0, Compiler.instantiate_annotation(A0, rt0, width)
     else
         eltype(A0), A0
     end
@@ -791,7 +790,7 @@ f(x) = x*x
         throw(ErrorException("Active arguments not allowed in forward mode"))
     end
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, f, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -872,7 +871,7 @@ code, as well as high-order differentiation.
         StrongZero,
     }
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, f, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -884,7 +883,7 @@ code, as well as high-order differentiation.
 
     if A isa UnionAll
         rt = Compiler.primal_return_type(Reverse, FTy, tt)
-        A2 = A{rt}
+        A2 = Compiler.instantiate_annotation(A, rt, width)
         if rt == Union{}
             rt = Nothing
         end
@@ -1011,7 +1010,7 @@ code, as well as high-order differentiation.
         throw(ErrorException("Active arguments not allowed in forward mode"))
     end
     tt′ = vaTypeof(args...)
-    width = same_or_one(1, args...)
+    width = same_or_one(1, f, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -1046,7 +1045,7 @@ code, as well as high-order differentiation.
         if rt == Union{}
             rt = Nothing
         end
-        rt = RT{rt}
+        rt = Compiler.instantiate_annotation(RT, rt, width)
     else
         @assert RT isa DataType
         rt = RT
@@ -1154,7 +1153,7 @@ result, ∂v, ∂A
         StrongZero,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, FA, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1173,7 +1172,7 @@ result, ∂v, ∂A
 
     A = if A0 isa UnionAll
         rt0 = Compiler.primal_return_type(Reverse, eltype(FA), tt)
-        A0{rt0}
+        Compiler.instantiate_annotation(A0, rt0, width)
     else
         A0
     end
@@ -1293,7 +1292,7 @@ forward = autodiff_thunk(Forward, Const{typeof(f)}, Duplicated, Duplicated{Float
         RuntimeActivity,
         StrongZero,
     }
-    width = same_or_one(1, A, args...)
+    width = same_or_one(1, FA, A, args...)
     if width == 0
         throw(ErrorException("Cannot differentiate with a batch size of 0"))
     end
@@ -1366,7 +1365,7 @@ end
         ShadowInit,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, FA, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1448,7 +1447,7 @@ import .Compiler: remove_innerty, UnknownTapeType
         StrongZero,
     }
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, FA, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1611,7 +1610,7 @@ result, ∂v, ∂A
     }
     @assert RABI == FFIABI
     width = if Width == 0
-        w = same_or_one(1, args...)
+        w = same_or_one(1, FA, args...)
         if w == 0
             throw(ErrorException("Cannot differentiate with a batch size of 0"))
         end
@@ -1631,7 +1630,7 @@ result, ∂v, ∂A
     rt = if A2 isa UnionAll
         primal_tt = Tuple{map(eltype, args)...}
         rt0 = Compiler.primal_return_type(Reverse, eltype(FA), primal_tt)
-        A2{rt0}
+        Compiler.instantiate_annotation(A2, rt0, width)
     else
         A2
     end
@@ -1664,28 +1663,6 @@ result, ∂v, ∂A
         Val(RuntimeActivity),
         Val(StrongZero)
     ) #=ShadowInit=#
-
-    RT = if A2 <: Duplicated && width != 1
-        if A2 isa UnionAll
-            BatchDuplicated{T, width} where {T}
-        else
-            BatchDuplicated{eltype(A2), width}
-        end
-    elseif A2 <: DuplicatedNoNeed && width != 1
-        if A2 isa UnionAll
-            BatchDuplicatedNoNeed{T, width} where {T}
-        else
-            BatchDuplicatedNoNeed{eltype(A2), width}
-        end
-    elseif A2 <: MixedDuplicated && width != 1
-        if A2 isa UnionAll
-            BatchMixedDuplicated{T, width} where {T}
-        else
-            BatchMixedDuplicated{eltype(A2), width}
-        end
-    else
-        A2
-    end
 
     aug_thunk =
         Compiler.AugmentedForwardThunk{Ptr{Cvoid}, FA, rt, TT, width, ReturnPrimal, TapeType}(

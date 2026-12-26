@@ -8680,6 +8680,94 @@ function clear_caches!()
 end
 
 """
+    annotation_width(A)
+
+Return the batch width that the activity annotation `A` must have.
+Return `nothing` if `A` is valid at all widths (`Const`, `Active`) or if the
+width of `A` is not known.
+"""
+function annotation_width(@nospecialize(A::Type))
+    if A <: Duplicated || A <: DuplicatedNoNeed || A <: MixedDuplicated
+        return 1
+    elseif A <: BatchDuplicated || A <: BatchDuplicatedNoNeed ||
+            A <: BatchDuplicatedFunc || A <: BatchMixedDuplicated
+        A isa DataType || return nothing
+        # All batch annotations have the width as the second type parameter.
+        return A.parameters[2]
+    end
+    return nothing
+end
+
+"""
+    batched_annotation_name(A, width)
+
+Return the name of the annotation to use in place of `A` in a thunk of width `width`.
+A thunk of width 1 uses the annotations that are not batch annotations.
+"""
+function batched_annotation_name(@nospecialize(A::Type), width::Int)
+    T = A isa DataType ? string(eltype(A)) : "T"
+    name = if A <: Duplicated || A <: BatchDuplicated
+        "Duplicated"
+    elseif A <: DuplicatedNoNeed || A <: BatchDuplicatedNoNeed
+        "DuplicatedNoNeed"
+    elseif A <: MixedDuplicated || A <: BatchMixedDuplicated
+        "MixedDuplicated"
+    else
+        return string(nameof(Base.unwrap_unionall(A)), "{", T, ", ", width, ", ...}")
+    end
+    width == 1 && return string(name, "{", T, "}")
+    return string("Batch", name, "{", T, ", ", width, "}")
+end
+
+function annotation_width_mismatch(@nospecialize(A::Type), position::String, width::Int)
+    w = annotation_width(A)
+    if w !== nothing && w != width
+        return "Batch width mismatch: the thunk has width $width, but $position has annotation $A of width $w. " *
+            "Use $(batched_annotation_name(A, width))."
+    end
+    return nothing
+end
+
+"""
+    annotation_widths_mismatch(FA, A, TT, width)
+
+Return an error message if the function annotation `FA`, the return annotation `A`,
+or an argument annotation in `TT` has a batch width that is not `width`.
+Return `nothing` if all widths are correct.
+"""
+function annotation_widths_mismatch(
+        @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), width::Int
+    )
+    msg = annotation_width_mismatch(FA, "the function", width)
+    msg === nothing || return msg
+    msg = annotation_width_mismatch(A, "the return value", width)
+    msg === nothing || return msg
+    for (i, T) in enumerate(TT.parameters)
+        msg = annotation_width_mismatch(T, "argument $i", width)
+        msg === nothing || return msg
+    end
+    return nothing
+end
+
+"""
+    check_annotation_widths(FA, A, TT, width)
+
+Throw an error if the function annotation `FA`, the return annotation `A`, or an
+argument annotation in `TT` has a batch width that is not `width`.
+
+The ABI wrapper reads `width` shadows for each argument that is not `Const` or
+`Active`. If an annotation holds a different number of shadows, the wrapper reads
+memory that is not a shadow. This gives incorrect derivatives or a crash.
+"""
+function check_annotation_widths(
+        @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), width::Int
+    )
+    msg = annotation_widths_mismatch(FA, A, TT, width)
+    msg === nothing || error(msg)
+    return nothing
+end
+
+"""
     instantiate_annotation(A, rt, width)
 
 Fill in the free parameters of a (possibly partially applied) activity annotation
@@ -8789,6 +8877,7 @@ end
         # @assert eltype(A) == rrt
         A2
     end
+    check_annotation_widths(FA, rt2, TT, width)
 
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
@@ -9126,6 +9215,9 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         @assert A isa DataType
         A
     end
+    # Return the error as the body of the function, as for the other errors of this generator.
+    width_msg = annotation_widths_mismatch(FA, rt2, TT, Width)
+    width_msg === nothing || return stub(world, source, :(error($width_msg)))
 
     params = EnzymeCompilerParams(
         PrimalCompilerParams(Mode),
