@@ -751,6 +751,9 @@ let # overload `inlining_policy`
 
                 return false
             elseif info isa AlwaysInlineCallInfo
+                # Inference may have discarded the tree. Leave the call in place
+                # when the inliner has no source to retrieve.
+                src === nothing && return false
                 @safe_debug "Forcing inlining for primitive func" info.tt
 
                 return true
