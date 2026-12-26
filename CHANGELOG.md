@@ -13,6 +13,9 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
+### Fixed
+
+- The gradient of `A \ b` is now correct for a tall `A` and no longer throws for a wide `A` [#4360].
 
 ## v0.13.224 - 2026-12-16
 
@@ -190,3 +193,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
 [#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
 [#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292
+[#4360]: https://github.com/EnzymeAD/Enzyme.jl/issues/4360

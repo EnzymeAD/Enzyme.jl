@@ -75,6 +75,29 @@ _trisolve(A, B) = A \ B
 _trisolve(A::AbstractMatrix{T}, B::StridedVecOrMat{T}) where {T <: LinearAlgebra.BlasFloat} =
     _tri_blas_args(A) === nothing ? A \ B : _trisolve!(A, copy(B))
 
+# Pullback of y = P b for a non-square A, where P = pinv(A), F = qr(A, ColumnNorm()) and r = b - A y:
+#   dA += -z y' + r (P z)' + (P' y) (dy - P A dy)'
+#   db += z, where  z = P' dy
+function _lstsq_pullback!(config, A, b, dys, y, r, F)
+    # A[:, F.p] = F.Q * F.R, so that P' x = F.Q * (pinv(F.R') * x[F.p, :])
+    G = LinearAlgebra.qr(F.R', ColumnNorm())
+    for (i, dy) in enumerate(dys)
+        dA = _active_shadow(config, A, i)
+        db = _active_shadow(config, b, i)
+        z = F.Q * (G \ dy[F.p, :])
+        if dA !== nothing
+            w = F.Q * (G \ y[F.p, :])
+            dy_null = dy .- F \ (F.Q * (F.R * dy[F.p, :]))
+            dA .+= r * (F \ z)' .+ w * dy_null' .- z * y'
+        end
+        if db !== nothing
+            db .+= z
+        end
+        dy .= eltype(dy)(0)
+    end
+    return nothing
+end
+
 # y=inv(A) B
 #   dA −= z y^T
 #   dB += z, where  z = inv(A^T) dy
@@ -117,8 +140,9 @@ function EnzymeRules.augmented_primal(
         res
     end
 
-    cache_b = if EnzymeRules.overwritten(config)[3]
-        copy(b.val)
+    # The residual, which the pullback for a non-square A needs
+    cache_r = if cache_A isa LinearAlgebra.QRPivoted && !(A isa Const)
+        b.val - A.val * res
     else
         nothing
     end
@@ -141,9 +165,9 @@ function EnzymeRules.augmented_primal(
                     NTuple{EnzymeRules.width(config), eltype(RT)}
                 ) : Nothing,
             UT,
-            typeof(cache_b),
+            A isa Const ? Nothing : Union{Nothing, eltype(RT)},
         },
-    }((cache_res, dres, cache_A, cache_b))
+    }((cache_res, dres, cache_A, cache_r))
 
     return EnzymeRules.AugmentedReturn{
         EnzymeRules.primal_type(config, RT),
@@ -165,14 +189,15 @@ function EnzymeRules.reverse(
         b::Annotation{<:Array},
     ) where {RT}
 
-    y, dys, cache_A, cache_b = cache
-
-    if !EnzymeRules.overwritten(config)[3]
-        cache_b = b.val
-    end
+    y, dys, cache_A, cache_r = cache
 
     if EnzymeRules.width(config) == 1
         dys = (dys,)
+    end
+
+    if cache_A isa LinearAlgebra.QRPivoted
+        _lstsq_pullback!(config, A, b, dys, y, cache_r, cache_A)
+        return (nothing, nothing)
     end
 
     dAs = if EnzymeRules.width(config) == 1
