@@ -5412,7 +5412,12 @@ end
 # versa) does not dispatch to a nonexistent rule in the outer mode; the outer
 # compilation's `set_module_types!` re-applies `"enzyme_custom"` if and only if a
 # rule exists for the outer mode.
-function strip_custom_rule_attrs!(fn::LLVM.Function)
+#
+# With `keep_preserve = true` the `enzyme_preserve_primal` attribute stays. The module-level
+# call runs before `fixup_callconv!`, whose dead-argument elimination would otherwise drop
+# unused arguments of a function with a rule, and the copy cached for nested AD would no
+# longer match the rule's signature. `post_optimize!` removes the attribute later.
+function strip_custom_rule_attrs!(fn::LLVM.Function; keep_preserve::Bool = false)
     attributes = fn.function_attributes
     had_custom = false
     for fattr in collect(attributes)
@@ -5423,7 +5428,7 @@ function strip_custom_rule_attrs!(fn::LLVM.Function)
             had_custom = true
         end
     end
-    if had_custom
+    if had_custom && !keep_preserve
         for fattr in collect(attributes)
             if isa(fattr, LLVM.StringAttribute) && fattr.kind == PRESERVEPRIMAL_ATTR_KIND
                 delete!(attributes, fattr)
@@ -5433,9 +5438,9 @@ function strip_custom_rule_attrs!(fn::LLVM.Function)
     return had_custom
 end
 
-function strip_custom_rule_attrs!(mod::LLVM.Module)
+function strip_custom_rule_attrs!(mod::LLVM.Module; keep_preserve::Bool = false)
     for f in mod.functions
-        strip_custom_rule_attrs!(f)
+        strip_custom_rule_attrs!(f; keep_preserve)
     end
     return
 end
@@ -7564,7 +7569,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every deferred module is linked by now, so nothing declares the entry of
     # an imported cached thunk any more.
     internalize_imported_thunks!(mod)
-    strip_custom_rule_attrs!(mod)
+    strip_custom_rule_attrs!(mod; keep_preserve = true)
 
     for (fname, lnk) in custom
         haskey(mod.functions, fname) || continue
