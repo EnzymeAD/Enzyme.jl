@@ -240,6 +240,23 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
                 index += 1
                 found = Any[]
                 legal, Ty = absint(arg.operands[index], enzyme_ctx, partial, false, false, phis)
+                Ty = unbind(Ty)
+                @static if isdefined(Core, :TypeEgal)
+                    if legal && Ty === Core.TypeEgal
+                        if length(arg.arguments) == index + 1
+                            slegal, foundv = absint(arg.arguments[index + 1], enzyme_ctx, false, false, false, phis)
+                            if slegal
+                                foundv = unbind(foundv)
+                                if foundv isa Type && !Base.has_free_typevars(foundv)
+                                    return (true, Core.TypeEgal{foundv})
+                                end
+                            elseif partial
+                                return (true, Type)
+                            end
+                        end
+                        return (false, nothing)
+                    end
+                end
                 unionalls = TypeVar[]
                 for sarg in @view arg.arguments[(index + 1):end]
                     slegal, foundv = absint(sarg, enzyme_ctx, partial, false, false, phis)
@@ -781,8 +798,34 @@ function abs_typeof(
                 index += 1
             end
 
-            if nm == "jl_f_isdefined" || nm == "ijl_f_isdefined"
+            if nm == "jl_f_isdefined" || nm == "ijl_f_isdefined" ||
+                    nm == "jl_f_has_free_typevars" || nm == "ijl_f_has_free_typevars"
                 return (true, Bool, GPUCompiler.MUT_REF)
+            end
+
+            if nm == "jl_f_apply_type" || nm == "ijl_f_apply_type"
+                legal, val = absint(arg, enzyme_ctx, false)
+                if legal
+                    return (true, Core.Typeof(unbind(val)), GPUCompiler.BITS_REF)
+                end
+                if partial
+                    index += 1
+                    if index <= length(arg.arguments)
+                        legal_ty, Ty = absint(arg.arguments[index], enzyme_ctx, false)
+                        if legal_ty
+                            Ty = unbind(Ty)
+                            if Ty isa Core.TypeofVararg
+                                return (true, Core.TypeofVararg, GPUCompiler.BITS_REF)
+                            elseif Ty === Union
+                                return (true, Union{Type, TypeVar}, GPUCompiler.BITS_REF)
+                            else
+                                return (true, Type, GPUCompiler.BITS_REF)
+                            end
+                        end
+                    end
+                    return (true, Union{Type, Core.TypeofVararg, TypeVar}, GPUCompiler.BITS_REF)
+                end
+                return (false, nothing, nothing)
             end
 
             if nm == "jl_new_structv" || nm == "ijl_new_structv"

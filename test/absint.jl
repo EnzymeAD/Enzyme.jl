@@ -1154,3 +1154,121 @@ end
         LLVM.dispose(mod)
     end
 end
+
+@testset "absint and abs_typeof on jl_f_apply_type and jl_f_has_free_typevars" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("apply_type_test")
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_fnptr = LLVM.PointerType(LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]; vararg = true))
+        julia_call = LLVM.Function(mod, "julia.call", LLVM.FunctionType(T_prjlvalue, [T_fnptr, T_prjlvalue]; vararg = true))
+        apply_type_fn = LLVM.Function(mod, "jl_f_apply_type", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]; vararg = true))
+        has_free_tv_fn = LLVM.Function(mod, "jl_f_has_free_typevars", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]; vararg = true))
+        f = LLVM.Function(mod, "entry", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue]))
+        unknown = only(f.parameters)
+        bb = LLVM.BasicBlock(f, "entry")
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+
+        function add_inserted(idx, val)
+            gv = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$$idx", 10)
+            enzyme_ctx.inserted_values["inserted\$$idx"] = val
+            return gv
+        end
+
+        gv_vec = add_inserted(1, Vector)
+        gv_f64 = add_inserted(2, Float64)
+        gv_va = add_inserted(3, Vararg)
+        gv_union = add_inserted(4, Union)
+        gv_intval = add_inserted(5, 1)
+        gv_free_tv = add_inserted(6, Vector{TypeVar(:T)})
+        @static if isdefined(Core, :TypeEgal)
+            gv_typeegal = add_inserted(7, Core.TypeEgal)
+        end
+
+        null_ptr = LLVM.null(T_prjlvalue)
+        jc_ft = LLVM.function_type(julia_call)
+
+        calls = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(bb))
+            c_vec_exact = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_vec, gv_f64])
+            c_vec_unknown = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_vec, unknown])
+            c_va_unknown = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_va, unknown])
+            c_union_unknown = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_union, unknown])
+            c_has_free = LLVM.call!(B, jc_ft, julia_call, [has_free_tv_fn, null_ptr, unknown])
+            te_calls = @static if isdefined(Core, :TypeEgal)
+                (
+                    exact = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, gv_f64]),
+                    unknown = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, unknown]),
+                    nested_partial = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, c_vec_unknown]),
+                    free_tv = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, gv_free_tv]),
+                    non_type = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, gv_intval]),
+                    bad_arity = LLVM.call!(B, jc_ft, julia_call, [apply_type_fn, null_ptr, gv_typeegal, gv_f64, gv_f64]),
+                )
+            else
+                nothing
+            end
+            LLVM.ret!(B)
+            (; c_vec_exact, c_vec_unknown, c_va_unknown, c_union_unknown, c_has_free, te_calls)
+        end
+
+        @test Enzyme.Compiler.absint(calls.c_vec_exact, enzyme_ctx, false) == (true, Vector{Float64})
+        @test Enzyme.Compiler.abs_typeof(calls.c_vec_exact, enzyme_ctx, false) == (true, Core.Typeof(Vector{Float64}), GPUCompiler.BITS_REF)
+        @test Enzyme.Compiler.abs_typeof(calls.c_vec_exact, enzyme_ctx, true) == (true, Core.Typeof(Vector{Float64}), GPUCompiler.BITS_REF)
+
+        @test Enzyme.Compiler.absint(calls.c_vec_unknown, enzyme_ctx, false) == (false, nothing)
+        @test Enzyme.Compiler.absint(calls.c_vec_unknown, enzyme_ctx, true) == (true, Vector)
+        @test Enzyme.Compiler.abs_typeof(calls.c_vec_unknown, enzyme_ctx, false) == (false, nothing, nothing)
+        @test Enzyme.Compiler.abs_typeof(calls.c_vec_unknown, enzyme_ctx, true) == (true, Type, GPUCompiler.BITS_REF)
+
+        @test Enzyme.Compiler.abs_typeof(calls.c_va_unknown, enzyme_ctx, true) == (true, Core.TypeofVararg, GPUCompiler.BITS_REF)
+        @test Enzyme.Compiler.abs_typeof(calls.c_union_unknown, enzyme_ctx, true) == (true, Union{Type, TypeVar}, GPUCompiler.BITS_REF)
+        @test Enzyme.Compiler.abs_typeof(calls.c_has_free, enzyme_ctx, false) == (true, Bool, GPUCompiler.MUT_REF)
+
+        @static if isdefined(Core, :TypeEgal)
+            te = calls.te_calls
+            @test Enzyme.Compiler.absint(te.exact, enzyme_ctx, false) == (true, Core.TypeEgal{Float64})
+            @test Enzyme.Compiler.absint(te.exact, enzyme_ctx, true) == (true, Core.TypeEgal{Float64})
+            @test Enzyme.Compiler.abs_typeof(te.exact, enzyme_ctx, false) == (true, Core.TypeEgal{Core.TypeEgal{Float64}}, GPUCompiler.BITS_REF)
+            @test Enzyme.Compiler.abs_typeof(te.exact, enzyme_ctx, true) == (true, Core.TypeEgal{Core.TypeEgal{Float64}}, GPUCompiler.BITS_REF)
+
+            @test Enzyme.Compiler.absint(te.unknown, enzyme_ctx, false) == (false, nothing)
+            @test Enzyme.Compiler.absint(te.unknown, enzyme_ctx, true) == (true, Type)
+            @test Enzyme.Compiler.abs_typeof(te.unknown, enzyme_ctx, false) == (false, nothing, nothing)
+            @test Enzyme.Compiler.abs_typeof(te.unknown, enzyme_ctx, true) == (true, Type, GPUCompiler.BITS_REF)
+
+            @test Enzyme.Compiler.absint(te.nested_partial, enzyme_ctx, false) == (false, nothing)
+            @test Enzyme.Compiler.absint(te.nested_partial, enzyme_ctx, true) == (true, Type)
+            @test Enzyme.Compiler.abs_typeof(te.nested_partial, enzyme_ctx, true) == (true, Type, GPUCompiler.BITS_REF)
+
+            for invalid in (te.free_tv, te.non_type, te.bad_arity)
+                @test Enzyme.Compiler.absint(invalid, enzyme_ctx, false) == (false, nothing)
+                @test Enzyme.Compiler.absint(invalid, enzyme_ctx, true) == (false, nothing)
+            end
+        end
+
+        LLVM.dispose(mod)
+    end
+end
+
+function absint_dynamic_typeof_dt(r::Ref{DataType}, x::Float64)
+    T = Core.Typeof(r[])
+    return T === Core.Typeof(Float64) ? 2.0 * x : 3.0 * x
+end
+
+function absint_dynamic_typeof_any(r::Ref{Any}, x::Float64)
+    T = Core.Typeof(r[])
+    return T === Core.Typeof(Float64) ? 2.0 * x : 3.0 * x
+end
+
+@testset "Dynamic Core.Typeof differentiation" begin
+    @test autodiff(Reverse, absint_dynamic_typeof_dt, Active, Const(Ref{DataType}(Float64)), Active(3.0)) == ((nothing, 2.0),)
+    @test autodiff(Reverse, absint_dynamic_typeof_dt, Active, Const(Ref{DataType}(Int)), Active(3.0)) == ((nothing, 3.0),)
+    @test autodiff(set_runtime_activity(Reverse), absint_dynamic_typeof_dt, Active, Const(Ref{DataType}(Float64)), Active(3.0)) == ((nothing, 2.0),)
+    @test autodiff(Forward, absint_dynamic_typeof_dt, Const(Ref{DataType}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
+    @test autodiff(Forward, absint_dynamic_typeof_dt, Const(Ref{DataType}(Int)), Duplicated(3.0, 1.0)) == (3.0,)
+
+    @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(Float64)), Active(3.0)) == ((nothing, 2.0),)
+    @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(Int)), Active(3.0)) == ((nothing, 3.0),)
+    @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(1.5)), Active(3.0)) == ((nothing, 3.0),)
+    @test autodiff(Forward, absint_dynamic_typeof_any, Const(Ref{Any}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
+end
