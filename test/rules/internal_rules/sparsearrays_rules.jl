@@ -149,6 +149,28 @@ end
     @test U_sparse_test.A1.nzval == [1.0]
 end
 
+@testset "Sparse mul! with a constant and runtime activity (#4396)" begin
+    S, x0 = sparse([3.0 0.0; 0.0 4.0]), [1.0, 2.0]
+    mode = Enzyme.set_runtime_activity(Enzyme.Reverse)
+
+    # `x` is constant: the shadow holds `x` itself.
+    @testset "reshaped" begin
+        dS, x = Enzyme.make_zero(S), copy(x0)
+        f(p) = sum(abs2, mul!(zeros(2, 1), p.S, reshape(p.x, 2, 1)))
+        Enzyme.autodiff(mode, f, Active, Duplicated((; S, x), (; S = dS, x)))
+        @test x == x0
+        @test dS.nzval ≈ [6.0, 32.0]
+    end
+
+    @testset "in a batch" begin
+        dSs, x = (Enzyme.make_zero(S), Enzyme.make_zero(S)), copy(x0)
+        f(p) = sum(abs2, mul!(zeros(2), p.S, p.x))
+        Enzyme.autodiff(mode, f, Active, BatchDuplicated((; S, x), map(dS -> (; S = dS, x), dSs)))
+        @test x == x0
+        @test all(dS -> dS.nzval ≈ [6.0, 32.0], dSs)
+    end
+end
+
 @testset "Sparse mul! with overwritten inputs (#3725)" begin
     K0 = sparse([1.0 2.0; 0.0 3.0])
 

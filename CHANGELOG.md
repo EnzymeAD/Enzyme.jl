@@ -13,6 +13,10 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
+### Fixed
+
+- With runtime activity, the rules for `ldiv!`, sparse `mul!` and GPU arrays and the forward rule for `\` took a constant that was reshaped for an active argument. In a batch, those for sparse `mul!` and GPU arrays did so for every constant. They read a derivative from it, or wrote one into it [#4396].
+
 
 ## v0.13.224 - 2026-12-16
 
@@ -190,3 +194,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
 [#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
 [#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292
+[#4396]: https://github.com/EnzymeAD/Enzyme.jl/issues/4396

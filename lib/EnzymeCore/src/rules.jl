@@ -1,12 +1,22 @@
 module EnzymeRules
 
 import EnzymeCore
-import EnzymeCore: Annotation, Const, Duplicated, BatchDuplicated, Active, Mode
+import EnzymeCore:
+    Annotation,
+    Const,
+    Duplicated,
+    DuplicatedNoNeed,
+    BatchDuplicated,
+    BatchDuplicatedNoNeed,
+    Active,
+    MixedDuplicated,
+    BatchMixedDuplicated,
+    Mode
 export RevConfig, RevConfigWidth
 export FwdConfig, FwdConfigWidth
 export AugmentedReturn
-import ..EnzymeCore: needs_primal
-export needs_primal, needs_shadow, width, overwritten, runtime_activity
+import ..EnzymeCore: needs_primal, runtime_activity, strong_zero
+export needs_primal, needs_shadow, width, overwritten, runtime_activity, runtime_active, strong_zero
 export primal_type, shadow_type, tape_type, easy_scalar_rule, forward_rule_return_type, augmented_rule_return_type
 
 import Base: unwrapva, isvarargtype, unwrap_unionall, rewrap_unionall
@@ -85,7 +95,9 @@ Get the size of a batch.
 @inline width(::Type{<:FwdConfig{<:Any, <:Any, Width}}) where {Width} = Width
 
 @inline runtime_activity(::FwdConfig{<:Any, <:Any, <:Any, RuntimeActivity}) where {RuntimeActivity} = RuntimeActivity
+@inline runtime_activity(::Type{<:FwdConfig{<:Any, <:Any, <:Any, RuntimeActivity}}) where {RuntimeActivity} = RuntimeActivity
 @inline strong_zero(::FwdConfig{<:Any, <:Any, <:Any, <:Any, StrongZero}) where {StrongZero} = StrongZero
+@inline strong_zero(::Type{<:FwdConfig{<:Any, <:Any, <:Any, <:Any, StrongZero}}) where {StrongZero} = StrongZero
 
 
 """
@@ -125,7 +137,64 @@ between).
 @inline overwritten(::Type{<:RevConfig{<:Any, <:Any, <:Any, Overwritten}}) where {Overwritten} = Overwritten
 
 @inline runtime_activity(::RevConfig{<:Any, <:Any, <:Any, <:Any, RuntimeActivity}) where {RuntimeActivity} = RuntimeActivity
+@inline runtime_activity(::Type{<:RevConfig{<:Any, <:Any, <:Any, <:Any, RuntimeActivity}}) where {RuntimeActivity} = RuntimeActivity
 @inline strong_zero(::RevConfig{<:Any, <:Any, <:Any, <:Any, <:Any, StrongZero}) where {StrongZero} = StrongZero
+@inline strong_zero(::Type{<:RevConfig{<:Any, <:Any, <:Any, <:Any, <:Any, StrongZero}}) where {StrongZero} = StrongZero
+
+"""
+    runtime_active(config, x::Annotation)
+    runtime_active(config, x::Annotation, i)
+
+Whether the argument `x` of a custom rule has a derivative. With `i`, this is about the `i`-th
+shadow of a batch, and without it about any of them.
+
+This is `false` for a `Const`. With runtime activity (see the [FAQ](@ref faq-runtime-activity))
+it is also `false` for an argument that turns out to be constant when the function runs. The
+shadow of such an argument is the primal itself, so a rule must neither read a derivative from
+it nor write one into it.
+
+Do not check for this with `x.dval === x.val`. `reshape` makes a new array on the same memory,
+also for the shadow, so for a reshaped constant that is `false`.
+"""
+@inline runtime_active(config, ::Const) = false
+@inline runtime_active(config, ::Union{Active, MixedDuplicated, BatchMixedDuplicated}) = true
+@inline runtime_active(config, x::Union{Duplicated, DuplicatedNoNeed}) =
+    !(runtime_activity(config) && same_memory(x.val, x.dval) === true)
+@inline function runtime_active(config, x::Union{BatchDuplicated, BatchDuplicatedNoNeed})
+    for i in eachindex(x.dval)
+        runtime_active(config, x, i) && return true
+    end
+    return false
+end
+@inline runtime_active(config, x::Annotation, i) = runtime_active(config, x)
+@inline runtime_active(config, x::Union{BatchDuplicated, BatchDuplicatedNoNeed}, i) =
+    !(runtime_activity(config) && same_memory(x.val, x.dval[i]) === true)
+
+# Whether the shadow `dx` is on the memory of the primal `x`, also as another array or in another
+# wrapper. `nothing` if they are equal but not on any memory: the derivative of 1.0 can be 1.0.
+@inline function same_memory(x::T, dx::T) where {T}
+    if T <: DenseArray
+        # The address of the elements, since two columns of a matrix are not the same.
+        return isempty(x) ? nothing : pointer(x) == pointer(dx)
+    elseif ismutabletype(T) || (isprimitivetype(T) && T <: Ref)
+        return x === dx
+    elseif fieldcount(T) == 0
+        return x === dx ? nothing : false
+    end
+    return same_memory(x, dx, Val(fieldcount(T)))
+end
+@inline same_memory(x, dx) = false
+
+# The same for the first `N` fields
+@inline same_memory(x, dx, ::Val{0}) = nothing
+@inline function same_memory(x, dx, ::Val{N}) where {N}
+    # A field can be undefined, like `du2` of a `Tridiagonal`.
+    isdefined(x, N) == isdefined(dx, N) || return false
+    field = isdefined(x, N) ? same_memory(getfield(x, N), getfield(dx, N)) : nothing
+    field === false && return false
+    others = same_memory(x, dx, Val(N - 1))
+    return others === nothing ? field : others
+end
 
 """
     primal_type(::FwdConfig, ::Type{<:Annotation{RT}})

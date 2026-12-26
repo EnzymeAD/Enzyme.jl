@@ -858,6 +858,30 @@ end
     end
 end
 
+# `reshape` makes a new array on the same memory, also for the shadow of a constant.
+@testset "Reshaped constants with runtime activity (#4396)" begin
+    w, dw = [0.7, 1.2], [0.3, -0.4]
+    forward = set_runtime_activity(ForwardWithPrimal)
+
+    A = [2.0, 0.5, 0.3, 1.5]
+    solve(w, A) = sum(reshape(A, 2, 2) \ w)
+    dy, y = autodiff(forward, solve, Duplicated(w, dw), Const(A))
+    @test y ≈ solve(w, A)
+    @test dy ≈ solve(dw, A)
+
+    C = cholesky([3.0 0.4; 0.4 2.0])
+    b = [1.0, 2.0]
+    solve!(w, b) = w[1] * sum(ldiv!(C, reshape(b, 2, 1)))
+    dy, y = autodiff(forward, solve!, Duplicated(w, dw), Const(copy(b)))
+    @test y ≈ w[1] * sum(C \ b)
+    @test dy ≈ dw[1] * sum(C \ b)
+
+    M, B = ComplexF64[2.0 0.4; 0.0 1.5], ComplexF64[1.0, 2.0]
+    triangular(M, B) = sum(abs2, ldiv!(zeros(ComplexF64, 2, 1), UpperTriangular(M), reshape(B, 2, 1)))
+    autodiff(set_runtime_activity(Reverse), triangular, Active, Duplicated(M, zero(M)), Const(B))
+    @test B == [1.0, 2.0]
+end
+
 @testset "Forward dense linear solve" begin
     A = [2.0 0.5; 0.3 1.5]
     b = [1.0, 2.0]
