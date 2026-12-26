@@ -277,6 +277,19 @@ end
 
 include("logic.jl")
 include("analyses/type.jl")
+
+"""
+    TapePointee
+
+The pointee of the opaque pointers in a tape type (see `Compiler.to_tape_type`),
+`Core.LLVMPtr{TapePointee, AS}`. A tape pointer points to cached values of the
+primal, which may be active: unlike `Core.LLVMPtr{Cvoid}`, whose pointee is a
+ghost type, the activity analysis does not treat such a pointer as guaranteed
+constant, so an outer differentiation keeps the shadow of a stored tape
+(Enzyme.jl#4330). The type tree makes no claim about what it points to.
+"""
+struct TapePointee end
+
 include("typetree.jl")
 include("gradientutils.jl")
 include("utils.jl")

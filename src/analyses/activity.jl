@@ -278,7 +278,8 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             return AnyState
         end
 
-        if is_arrayorvararg_ty(T) &&
+        # A tape pointer may point to active cached values (Enzyme.jl#4330).
+        if is_arrayorvararg_ty(T) && ptreltype(T) !== Enzyme.TapePointee &&
                 active_reg_inner(
                 ptreltype(T),
                 seen,

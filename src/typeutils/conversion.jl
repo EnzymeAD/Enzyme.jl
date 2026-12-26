@@ -23,11 +23,11 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         if 10 <= addrspace <= 12
             return Any, true
         elseif LLVM.isopaque(Type)
-            return Core.LLVMPtr{Cvoid, Int(addrspace)}, false
+            return Core.LLVMPtr{Enzyme.TapePointee, Int(addrspace)}, false
         else
             e = Type.element_type
             if e isa LLVM.FunctionType
-                return Core.LLVMPtr{Cvoid, Int(addrspace)}, false
+                return Core.LLVMPtr{Enzyme.TapePointee, Int(addrspace)}, false
             else
                 return Core.LLVMPtr{to_tape_type(e)[1], Int(addrspace)}, false
             end
