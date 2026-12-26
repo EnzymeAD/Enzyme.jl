@@ -386,15 +386,19 @@ function actual_size(@nospecialize(typ2))::Int
         end
     else
         if typ2 <: GenericMemory
-            return sum(map(sizeof, fieldtypes(typ2)))
+            sz = 0
+            for ft in fieldtypes(typ2)
+                sz += Core.sizeof(ft)
+            end
+            return sz
         end
     end
     if typ2 <: String || typ2 <: Symbol || typ2 <: Core.SimpleVector || typ2 <: Core.Module
-        return sizeof(Int)
+        return Core.sizeof(Int)
     elseif Base.isconcretetype(typ2)
-        return sizeof(typ2)
+        return Core.sizeof(typ2)
     else
-        return sizeof(Int)
+        return Core.sizeof(Int)
     end
 end
 
@@ -407,7 +411,7 @@ end
     fc = fieldcount(typ2)
     for i in 1:fc
         if i == fc
-            return (i, sizeof(typ2))
+            return (i, Core.sizeof(typ2))
         else
             fo = fieldoffset(typ2, i + 1)
             if fo != 0
@@ -575,7 +579,7 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
         sizeof(Ptr{Cvoid})
     else
         try
-            sizeof(etyp)
+            Core.sizeof(etyp)
         catch
             0
         end

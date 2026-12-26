@@ -1394,8 +1394,8 @@ function unboxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM
     T_int64 = LLVM.Int64Type()
     return union_member_dispatch!(B, "enzyme.unboxed_union_return", uty, LLVM.Value[boxed, buffer], UT) do B2, k, T, params
         obj, bufp = params
-        if sizeof(T) != 0
-            memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+        if Core.sizeof(T) != 0
+            memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
         end
         v = insert_value!(B2, LLVM.UndefValue(uty), LLVM.null(LLVM.elements(uty)[1]), 0)
         insert_value!(B2, v, LLVM.ConstantInt(T_int8, k), 1)
@@ -2109,7 +2109,7 @@ function box_inline_union!(B::LLVM.IRBuilder, alloctx::LLVM.IRBuilder, val::LLVM
             push!(boxed, unsafe_to_llvm(B, T.instance))
         else
             box = emit_allocobj!(B, T, "union.tape")
-            memcpy!(B, box, 0, payload, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+            memcpy!(B, box, 0, payload, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
             push!(boxed, box)
         end
     end
@@ -2151,7 +2151,7 @@ function bitsunion_tape_select!(B::LLVM.IRBuilder, sret::LLVM.Value, offset::Int
     for (j, S) in enumerate(Base.uniontypes(U))
         is_singleton = Base.issingletontype(S)
         S_jlty = type_tag_to_llvm(B, S)
-        S_size = LLVM.ConstantInt(sizeof(S))
+        S_size = LLVM.ConstantInt(Core.sizeof(S))
         S_singleton = LLVM.ConstantInt(T_int1, is_singleton)
         S_singleton_val = unsafe_to_llvm(B, is_singleton ? S.instance : nothing)
         if jlty === nothing
@@ -2233,7 +2233,7 @@ function fill_sret_union_tape!(B::LLVM.IRBuilder, tape::LLVM.Value, sret::LLVM.V
                 _, size, _, _ = bitsunion_tape_select!(B2, sretp, offset, T)
                 memcpy!(B2, objp, 0, src, 0, size)
             elseif tape_roots == 0
-                memcpy!(B2, objp, 0, src, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+                memcpy!(B2, objp, 0, src, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
             else
                 # The tape is the last field, so its roots are the last roots of the member.
                 r0 = datatype_npointers(M) - tape_roots
@@ -2940,7 +2940,7 @@ function enzyme_custom_common_rev(
                 singleton = Base.issingletontype(jlrettype)
                 any_singleton |= singleton
                 m_ty = type_tag_to_llvm(B, jlrettype)
-                m_size = LLVM.ConstantInt(sizeof(jlrettype))
+                m_size = LLVM.ConstantInt(Core.sizeof(jlrettype))
                 m_singleton = LLVM.ConstantInt(T_int1, singleton)
                 m_singleton_val = unsafe_to_llvm(B, singleton ? jlrettype.instance : nothing)
             end
@@ -3272,7 +3272,7 @@ function enzyme_custom_common_rev(
             ext = extract_value!(B, res, idx)
             shadowVType = LLVM.LLVMType(API.EnzymeGetShadowType(width, v.value_type))
             if ext.value_type != shadowVType
-                size = sizeof(Ty)
+                size = Core.sizeof(Ty)
                 align = Base.datatype_alignment(Ty)
                 premask = C_NULL
                 API.EnzymeGradientUtilsAddToInvertedPointerDiffeTT(

@@ -1040,7 +1040,7 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     isa(payload, LLVM.Constant) || return nothing
     bytes = constant_bytes(payload)
     bytes === nothing && return nothing
-    length(bytes) == sizeof(T) || return nothing
+    length(bytes) == Core.sizeof(T) || return nothing
     return Some{Any}(Base.inferencebarrier(reinterpret)(T, bytes)[1])
 end
 
@@ -2079,7 +2079,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                                 split_value_size(layout, convert(LLVMType, arg.typ))
                             end
                         else
-                            sizeof(arg.typ)
+                            Core.sizeof(arg.typ)
                         end
                         shift!(rest, dl, 0, sz, 0)
                     end
@@ -3080,7 +3080,7 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         T_pint8 = LLVM.PointerType(T_int8)
         T_ppint8 = LLVM.PointerType(T_pint8)
 
-        esizeof(@nospecialize(X::DataType))::Int = X === Any ? sizeof(Int) : sizeof(X)::Int
+        esizeof(@nospecialize(X::DataType))::Int = X === Any ? Core.sizeof(Int) : Core.sizeof(X)::Int
 
         TT = Compiler.tape_type(LLVMType)
         aligned_size = convert(Int, AlignedSize::LLVM.ConstantInt)
@@ -3095,8 +3095,8 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
             N = convert(Int, Count)
 
             ETT = (N == 1 ? TT : NTuple{N, TT})::DataType
-            if sizeof(ETT)::Int != N * aligned_size
-                GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
+            if Core.sizeof(ETT)::Int != N * aligned_size
+                GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT Core.sizeof(
                     ETT,
                 ) TargetSize = N * aligned_size LLVMType
                 emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig

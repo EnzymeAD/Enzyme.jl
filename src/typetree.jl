@@ -510,7 +510,7 @@ else
 
             # Allocated inline so adjust first path
             if allocatedinline(subT)
-                shift!(subtree, dl, 0, sizeof(subT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(subT), offset)
             else
                 Enzyme.merge!(subtree, TypeTree(API.DT_Pointer, ctx))
                 only!(subtree, offset)
@@ -518,7 +518,7 @@ else
 
             Enzyme.merge!(tt, subtree)
         end
-        canonicalize!(tt, sizeof(AT), dl)
+        canonicalize!(tt, Core.sizeof(AT), dl)
 
         return tt
     end
@@ -580,7 +580,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
         endbytes = offset + Int(desc[f].size)
         nextbytes = if f == fieldcount(T)
-            Int(sizeof(T))
+            Int(Core.sizeof(T))
         else
             Int(fieldoffset(T, f + 1))
         end
@@ -597,7 +597,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
             rmT = remove_nothing_from_union_type(subT)
             if !(rmT isa Union)
                 subtree = copy(typetree(rmT, ctx, dl, seen))
-                shift!(subtree, dl, 0, sizeof(rmT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(rmT), offset)
                 merge!(tt, subtree)
             end
             subtree = copy(typetree(UInt8, ctx, dl, seen))
@@ -619,7 +619,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
         # Allocated inline so adjust first path
         if !desc[f].isptr
-            shift!(subtree, dl, 0, sizeof(subT), offset)
+            shift!(subtree, dl, 0, Core.sizeof(subT), offset)
         else
             merge!(subtree, TypeTree(API.DT_Pointer, ctx))
             only!(subtree, offset)
@@ -628,7 +628,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         merge!(tt, subtree)
     end
 
-    canonicalize!(tt, sizeof(T), dl)
+    canonicalize!(tt, Core.sizeof(T), dl)
     return tt
 end
 
