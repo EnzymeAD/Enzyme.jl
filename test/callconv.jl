@@ -617,3 +617,18 @@ end
     @test only(autodiff(ForwardInline, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
     @test only(autodiff(Forward, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
 end
+
+@noinline grow_cold(n) = (n > 1000 && println(resize!(UInt8[], n)); nothing)
+f_grow_cold(x) = (grow_cold(length(x)); sum(abs2, x))
+jvp_grow_cold(x, v) = autodiff_deferred(Forward, Const(f_grow_cold), Duplicated, Duplicated(x, v))[1]
+
+@testset "Nested AD through a function returning roots" begin
+    # `resize!` reaches `_growend!`, whose closure returns roots. Under nested AD the outer
+    # compile saw the inner compile's rewritten copy, which has no roots argument, and
+    # tagged its `#self#` argument as the roots argument ("broken gc calling conv fix").
+    x = [1.0, 2.0, 3.0]
+    v = [1.0, 0.0, 0.0]
+    hv = zero(x)
+    autodiff(Reverse, jvp_grow_cold, Active, Duplicated(x, hv), Const(v))
+    @test hv ≈ [2.0, 0.0, 0.0]
+end
