@@ -312,10 +312,22 @@ end
 
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
-    unique!(errors)
-    return if !isempty(errors)
+    if !isempty(errors)
+        # Avoid `unique!(errors)`: `IRError` is non-concrete, so `Base.unique!` infers
+        # its seen set as `Set{<:IRError}` and pulls abstract `Set` iteration edges.
+        seen = Set{IRError}()
+        n = 0
+        for err in errors
+            if !(err in seen)
+                push!(seen, err)
+                n += 1
+                errors[n] = err
+            end
+        end
+        resize!(errors, n)
         throw(InvalidIRError(job, errors))
     end
+    return
 end
 
 """
@@ -837,6 +849,18 @@ function lazy_lookup_callee_type(inst::LLVM.Instruction)
     return nothing
 end
 
+@noinline function _resolve_flib_path(@nospecialize(flib))::Union{String, Nothing}
+    try
+        return Libdl.dlpath(flib)
+    catch
+        try
+            return Libdl.dlpath(Libdl.dlopen(flib))
+        catch
+            return nothing
+        end
+    end
+end
+
 function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})::Tuple{Bool, Union{Nothing, LLVM.Function}}
     found = false
     inmod = nothing
@@ -867,9 +891,9 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), e2)
                 end
-                cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
                 # TODO MethodError: no method matching redir_out(::Cmd, ::ObjectFile.ELF.ELFSectionRef{ObjectFile.ELF.ELFHandle{IOStream}})
                 @static if false
+                    cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
                     data2 = open(flib, "r") do io
                         lib = only(readmeta(io))
                         sections = Sections(lib)
@@ -1035,9 +1059,20 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
     bt = backtrace(inst)
     dest = inst.called_operand
 
-    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all(Base.Fix1(==, dest.operands[1]), dest.operands)
-        dest = dest.operands[1]
-        inst.called_operand = dest
+    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands)
+        ops = dest.operands
+        first_op = ops[1]
+        all_same = true
+        for i in 2:length(ops)
+            if ops[i] != first_op
+                all_same = false
+                break
+            end
+        end
+        if all_same
+            dest = first_op
+            inst.called_operand = dest
+        end
     end
     if isa(dest, LLVM.ConstantExpr) && dest.opcode == LLVM.Opcode.IntToPtr && isa(dest.operands[1], LLVM.ConstantExpr) && dest.operands[1].opcode == LLVM.Opcode.PtrToInt
         dest = dest.operands[1].operands[1]
@@ -1239,15 +1274,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             flib_path = if isa(flib, String)
                 flib
             else
-                try
-                    Libdl.dlpath(flib)
-                catch err
-                    try
-                        Libdl.dlpath(Libdl.dlopen(flib))
-                    catch err2
-                        nothing
-                    end
-                end
+                Base.inferencebarrier(_resolve_flib_path)(flib)::Union{String, Nothing}
             end
 
             found, replaceWith = if isa(flib_path, String)
@@ -1693,7 +1720,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                 @assert legal
                 if !guaranteed_nonactive(Ty, world)
                     NTy = Base.RefValue{Ty}
-                    @assert sizeof(Ty) == sizeof(NTy)
+                    @assert Core.sizeof(Ty) == Core.sizeof(NTy)
                     cur.operands[3] = unsafe_to_llvm(LLVM.IRBuilder(cur), NTy)
                 end
                 continue
