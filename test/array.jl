@@ -462,9 +462,46 @@ end
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
 
+struct GMWithPtr
+    x::Float64
+    r::Vector{Float64}
+end
+
+struct GMBig12WithPtr
+    t::NTuple{12, Float64}
+    r::Vector{Float64}
+end
+
 function gm_copyto_only!(dst, src)
     copyto!(dst, src)
     return nothing
+end
+
+function gm_withptr_copy_loss(src)
+    dst = similar(src)
+    copyto!(dst, src)
+    return dst[1].x * 2.0 + dst[1].r[1] * 3.0 + dst[2].x * 5.0 + dst[2].r[1] * 7.0
+end
+
+function gm_withptr_const_loss(dst, src, a)
+    copyto!(dst, src)
+    return (dst[1].x + dst[1].r[1] + dst[2].x) * a
+end
+
+function gm_withptr_shift_left(v)
+    unsafe_copyto!(v, 1, v, 2, 2)
+    return v[1].x + 2.0 * v[1].r[1] + 3.0 * v[2].x + 5.0 * v[2].r[1]
+end
+
+function gm_withptr_shift_right(v)
+    unsafe_copyto!(v, 2, v, 1, 2)
+    return v[2].x + 2.0 * v[2].r[1] + 3.0 * v[3].x + 5.0 * v[3].r[1]
+end
+
+function gm_withptr_undef_copy_loss(src)
+    dst = Vector{GMWithPtr}(undef, 2)
+    unsafe_copyto!(dst, 1, src, 1, 2)
+    return dst[1].x * 3.0 + dst[1].r[1] * 5.0
 end
 
 function gm_any_push_loss(x)
@@ -496,7 +533,7 @@ function gm_any_shift_right(v)
 end
 
 @static if VERSION >= v"1.11-"
-    @testset "GenericMemory copyto (boxed)" begin
+    @testset "GenericMemory copyto" begin
         @testset "Boxed Vector{Any} push! and Const(src) non-interned zero boxes" begin
             @test autodiff(Reverse, gm_any_push_loss, Active, Active(0.5))[1][1] ≈ 21.0
             @test autodiff(Forward, gm_any_push_loss, Duplicated(0.5, 1.0))[1] ≈ 21.0
@@ -538,6 +575,86 @@ end
             autodiff(Reverse, gm_any_shift_right, Active, Duplicated(va, dva))
             @test dr1 == [2.0] && dr2 == [5.0] && dr3 == [0.0]
             @test dva[2] === dr1 && dva[3] === dr2
+        end
+
+        @testset "Inline non-union structs (floats, GC pointers, shifts, #undef, batch)" begin
+            for rta in (false, true)
+                src = [GMWithPtr(2.0, [3.0]), GMWithPtr(4.0, [5.0])]
+                dsrc = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+                autodiff(set_runtime_activity(Reverse, rta), gm_withptr_copy_loss, Active, Duplicated(src, dsrc))
+                @test dsrc[1].x ≈ 2.0 && dsrc[1].r == [3.0]
+                @test dsrc[2].x ≈ 5.0 && dsrc[2].r == [7.0]
+
+                dsrc_f = [GMWithPtr(1.0, [1.0]), GMWithPtr(1.0, [1.0])]
+                @test autodiff(set_runtime_activity(Forward, rta), gm_withptr_copy_loss, Duplicated(src, dsrc_f))[1] ≈ 17.0
+
+                dst_c = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+                ddst_c = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+                @test autodiff(set_runtime_activity(Reverse, rta), gm_withptr_const_loss, Active, Duplicated(dst_c, ddst_c), Const(src), Active(7.0))[1][3] ≈ 9.0
+                @test autodiff(set_runtime_activity(Forward, rta), gm_withptr_const_loss, Duplicated(dst_c, ddst_c), Const(src), Duplicated(7.0, 1.0))[1] ≈ 9.0
+                @test src[1].r == [3.0] && src[2].r == [5.0]
+            end
+
+            # Runtime-inactive Duplicated(src, src)
+            src_wp = [GMWithPtr(2.0, [3.0]), GMWithPtr(4.0, [5.0])]
+            dst_wp = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+            ddst_wp = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+            @test autodiff(set_runtime_activity(Reverse), gm_withptr_const_loss, Active, Duplicated(dst_wp, ddst_wp), Duplicated(src_wp, src_wp), Active(7.0))[1][3] ≈ 9.0
+            @test autodiff(set_runtime_activity(Forward), gm_withptr_const_loss, Duplicated(dst_wp, ddst_wp), Duplicated(src_wp, src_wp), Duplicated(7.0, 1.0))[1] ≈ 9.0
+            @test src_wp[1].r == [3.0] && src_wp[2].r == [5.0]
+
+            # #undef (NULL) pointer slot
+            src_u = Vector{GMWithPtr}(undef, 2)
+            src_u[1] = GMWithPtr(2.0, [3.0])
+            dsrc_u = Vector{GMWithPtr}(undef, 2)
+            dsrc_u[1] = GMWithPtr(0.0, [0.0])
+            autodiff(Reverse, gm_withptr_undef_copy_loss, Active, Duplicated(src_u, dsrc_u))
+            @test dsrc_u[1].x ≈ 3.0 && dsrc_u[1].r == [5.0]
+            @test !isassigned(dsrc_u, 2)
+
+            # Overlapping shifts
+            dr1_l, dr2_l, dr3_l = [0.0], [0.0], [0.0]
+            wp_l = [GMWithPtr(1.0, [10.0]), GMWithPtr(2.0, [20.0]), GMWithPtr(3.0, [30.0])]
+            dwp_l = [GMWithPtr(0.0, dr1_l), GMWithPtr(0.0, dr2_l), GMWithPtr(0.0, dr3_l)]
+            autodiff(Reverse, gm_withptr_shift_left, Active, Duplicated(wp_l, dwp_l))
+            @test dwp_l[1].x ≈ 0.0 && dwp_l[2].x ≈ 1.0 && dwp_l[3].x ≈ 3.0
+            @test dr1_l == [0.0] && dr2_l == [2.0] && dr3_l == [5.0]
+            @test dwp_l[1].r === dr2_l && dwp_l[2].r === dr3_l
+
+            dr1_r, dr2_r, dr3_r = [0.0], [0.0], [0.0]
+            wp_r = [GMWithPtr(1.0, [10.0]), GMWithPtr(2.0, [20.0]), GMWithPtr(3.0, [30.0])]
+            dwp_r = [GMWithPtr(0.0, dr1_r), GMWithPtr(0.0, dr2_r), GMWithPtr(0.0, dr3_r)]
+            autodiff(Reverse, gm_withptr_shift_right, Active, Duplicated(wp_r, dwp_r))
+            @test dwp_r[1].x ≈ 1.0 && dwp_r[2].x ≈ 3.0 && dwp_r[3].x ≈ 0.0
+            @test dr1_r == [2.0] && dr2_r == [5.0] && dr3_r == [0.0]
+            @test dwp_r[2].r === dr1_r && dwp_r[3].r === dr2_r
+
+            # Pre-populated cotangent preservation + >8-float coalesced run loop + batch mode + zero-length
+            big_src = [GMBig12WithPtr(ntuple(Float64, 12), [1.0])]
+            big_dsrc = [GMBig12WithPtr(ntuple(_ -> 0.0, 12), [0.0])]
+            big_dst = copy(big_src)
+            big_ddst = [GMBig12WithPtr(ntuple(i -> Float64(2i), 12), [0.0])]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(big_dst, big_ddst), Duplicated(big_src, big_dsrc))
+            @test big_dsrc[1].t == ntuple(i -> Float64(2i), 12)
+            @test big_ddst[1].t == ntuple(_ -> 0.0, 12)
+
+            src_b = [GMWithPtr(2.0, [1.0]), GMWithPtr(3.0, [2.0])]
+            dsrc_b1 = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+            dsrc_b2 = [GMWithPtr(0.0, [0.0]), GMWithPtr(0.0, [0.0])]
+            dst_b = copy(src_b)
+            ddst_b1 = [GMWithPtr(4.0, [0.0]), GMWithPtr(5.0, [0.0])]
+            ddst_b2 = [GMWithPtr(40.0, [0.0]), GMWithPtr(50.0, [0.0])]
+            autodiff(Reverse, gm_copyto_only!, BatchDuplicated(dst_b, (ddst_b1, ddst_b2)), BatchDuplicated(src_b, (dsrc_b1, dsrc_b2)))
+            @test dsrc_b1[1].x ≈ 4.0 && dsrc_b1[2].x ≈ 5.0
+            @test dsrc_b2[1].x ≈ 40.0 && dsrc_b2[2].x ≈ 50.0
+            @test ddst_b1[1].x ≈ 0.0 && ddst_b2[2].x ≈ 0.0
+
+            z_src = GMWithPtr[]
+            z_dsrc = GMWithPtr[]
+            z_dst = GMWithPtr[]
+            z_ddst = GMWithPtr[]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(z_dst, z_ddst), Duplicated(z_src, z_dsrc))
+            @test isempty(z_dsrc)
         end
     end
 end
