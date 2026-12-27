@@ -34,13 +34,6 @@ function copy_abi_attrs!(call::LLVM.CallInst, fn::LLVM.Function)
     return nothing
 end
 
-@static if isdefined(Base, :generating_output)
-    import Base: generating_output
-else
-    # Julia 1.10 has no `Base.generating_output`.
-    generating_output()::Bool = @ccall(jl_generating_output()::Cint) != 0
-end
-
 @static if VERSION >= v"1.12-"
     function read_jit_gcstack_arg()::Bool
         off = fieldoffset(Base.CodegenParams, Base.fieldindex(Base.CodegenParams, :gcstack_arg))
