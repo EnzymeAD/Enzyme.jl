@@ -1000,3 +1000,127 @@ end
     Enzyme.autodiff(Reverse, threads_two_inplace, Active, Duplicated(x, dx))
     @test dx ≈ 2.0 .* sin.(x) .* cos.(x)
 end
+
+# Shared @noinline helper called with mixed modifiedBetween (first mutated after, second read-only)
+function _threads_mixed_mod(x)
+    buf = copy(x)
+    y1 = similar(x)
+    y2 = similar(x)
+    _threads_noinline_sq!(y1, buf)
+    buf .= 3.0 .* x
+    _threads_noinline_sq!(y2, buf)
+    return sum(y1) + sum(y2)
+end
+
+@testset "Threads modifiedBetween $(Threads.nthreads())" begin
+    # Read-only captured input not modified after @threads should not allocate an O(n) tape
+    function threads_readonly_reduce(x)
+        n = length(x)
+        nt = Threads.nthreads()
+        partial = zeros(eltype(x), nt)
+        chunk = cld(n, nt)
+        Threads.@threads for t in 1:nt
+            lo = (t - 1) * chunk + 1
+            hi = min(t * chunk, n)
+            s = zero(eltype(x))
+            for i in lo:hi
+                @inbounds s += sin(x[i])
+            end
+            @inbounds partial[t] = s
+        end
+        return sum(partial)
+    end
+
+    # Captured array mutated after @threads must still be cached
+    function threads_post_mutate(x)
+        buf = copy(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(buf)
+            @inbounds y[i] = buf[i]^2
+        end
+        buf .= 0.0
+        return sum(y)
+    end
+
+    # Direct scalar mutation of captured array / Ref after @threads without a trailing call
+    function threads_post_mutate_scalar(x)
+        buf = copy(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(buf)
+            @inbounds y[i] = buf[i]^2
+        end
+        @inbounds buf[1] = 0.0
+        s = zero(eltype(y))
+        for i in eachindex(y)
+            @inbounds s += y[i]
+        end
+        return s
+    end
+
+    function threads_post_mutate_ref(x)
+        r = Ref(x[1])
+        y = similar(x)
+        Threads.@threads for i in eachindex(x)
+            @inbounds y[i] = r[] * x[i]
+        end
+        r[] = 0.0
+        s = zero(eltype(y))
+        for i in eachindex(y)
+            @inbounds s += y[i]
+        end
+        return s
+    end
+
+    function threads_in_loop(x, n)
+        y = copy(x)
+        for _ in 1:n
+            Threads.@threads for i in eachindex(y)
+                @inbounds y[i] = y[i] * y[i] + 0.5
+            end
+        end
+        return sum(y)
+    end
+
+    x = collect(range(0.1, 1.0, length = 1024))
+    dx = zero(x)
+
+    call_readonly!(dx, x) = (Enzyme.autodiff(Reverse, threads_readonly_reduce, Active, Duplicated(x, dx)); nothing)
+    call_readonly!(dx, x)
+    @test dx ≈ cos.(x)
+    # Tape allocation must stay O(1) w.r.t. length(x) (no per-element tape)
+    x_big = collect(range(0.1, 1.0, length = 65536))
+    dx_big = zero(x_big)
+    call_readonly!(dx_big, x_big)
+    @test dx_big ≈ cos.(x_big)
+    fill!(dx_big, 0.0)
+    @test (@allocated call_readonly!(dx_big, x_big)) < sizeof(x_big) ÷ 4
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* x
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate_scalar, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* x
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate_ref, Active, Duplicated(x, dx))
+    expected_ref = fill(x[1], length(x))
+    expected_ref[1] += sum(x)
+    @test dx ≈ expected_ref
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_in_loop, Active, Duplicated(x, dx), Const(3))
+    y1 = x .^ 2 .+ 0.5
+    y2 = y1 .^ 2 .+ 0.5
+    @test dx ≈ 8.0 .* x .* y1 .* y2
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, _threads_mixed_mod, Active, Duplicated(x, dx))
+    @test dx ≈ 20.0 .* x
+
+    dx1, dx2 = zero(x), zero(x)
+    Enzyme.autodiff(Reverse, _threads_mixed_mod, Active, BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ 20.0 .* x
+    @test dx2 ≈ 20.0 .* x
+end
