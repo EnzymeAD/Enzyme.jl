@@ -262,6 +262,10 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
+    split_readonly_roots!(mod, enzyme_ctx)
+
+    run!(GCInvariantVerifierPass(strong = false), mod)
+
     removeDeadArgs!(mod, tm, #=post_gc_fixup=# false)
 
     run!(GCInvariantVerifierPass(strong = false), mod)

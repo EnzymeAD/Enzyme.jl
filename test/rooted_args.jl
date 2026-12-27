@@ -170,3 +170,93 @@ unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
     @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(0))[1] == 2.0
     @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))
 end
+
+# Issue #4401: static activity analysis for split-ABI roots containing both
+# active and constant tracked pointers (e.g., `map` over `eachcol(Const(batch))`).
+function map_eachcol_loss(θ, batch)
+    return sum(map(x -> sum(θ .* x), eachcol(batch)))
+end
+
+function map_eachcol_nonlinear(θ, batch)
+    return sum(map(x -> sum(abs2, θ .* x), eachcol(batch)))
+end
+
+function map_eachrow_loss(θ, batch)
+    return sum(map(x -> sum(θ .* x), eachrow(batch)))
+end
+
+struct MixedRootsPair
+    a::Vector{Float64}
+    b::Vector{Float64}
+    n::Int
+end
+
+@noinline function eval_mixed_roots_pair(p::MixedRootsPair)
+    s = 0.0
+    for i in 1:p.n
+        s += p.a[i] * p.b[i]
+    end
+    return s
+end
+
+mixed_roots_caller(a, b) = eval_mixed_roots_pair(MixedRootsPair(a, b, length(a)))
+
+@testset "Mixed-activity split roots (#4401)" begin
+    θ = Float32[0.3, 0.5]
+    batch = Float32[1 2 3; 4 5 6]
+
+    # Active θ, Const batch (Reverse)
+    dθ = zeros(Float32, 2)
+    autodiff(Reverse, Const(map_eachcol_loss), Active, Duplicated(θ, dθ), Const(batch))
+    @test dθ ≈ Float32[6.0, 15.0]
+
+    # Const θ, Active batch (Reverse)
+    dbatch = zeros(Float32, size(batch))
+    autodiff(Reverse, Const(map_eachcol_loss), Active, Const(θ), Duplicated(batch, dbatch))
+    @test dbatch ≈ repeat(θ, 1, 3)
+
+    # Both active (Reverse)
+    dθ = zeros(Float32, 2)
+    dbatch = zeros(Float32, size(batch))
+    autodiff(Reverse, Const(map_eachcol_loss), Active, Duplicated(θ, dθ), Duplicated(batch, dbatch))
+    @test dθ ≈ Float32[6.0, 15.0]
+    @test dbatch ≈ repeat(θ, 1, 3)
+
+    # Forward mode with Const batch
+    fwd = autodiff(Forward, Const(map_eachcol_loss), Duplicated(θ, Float32[1.0, 0.0]), Const(batch))
+    @test fwd[1] ≈ 6.0f0
+
+    # BatchDuplicated reverse mode with Const batch
+    dθ1 = zeros(Float32, 2)
+    dθ2 = zeros(Float32, 2)
+    autodiff(
+        Reverse,
+        Const(map_eachcol_loss),
+        BatchDuplicated(θ, (dθ1, dθ2)),
+        Const(batch),
+    )
+    @test dθ1 ≈ Float32[6.0, 15.0]
+    @test dθ2 ≈ Float32[6.0, 15.0]
+
+    # Nonlinear map over eachcol
+    dθ = zeros(Float32, 2)
+    autodiff(Reverse, Const(map_eachcol_nonlinear), Active, Duplicated(θ, dθ), Const(batch))
+    @test dθ ≈ Float32[2 * θ[1] * (1 + 4 + 9), 2 * θ[2] * (16 + 25 + 36)]
+
+    # map over eachrow
+    θ3 = Float32[0.2, 0.4, 0.6]
+    dθ3 = zeros(Float32, 3)
+    autodiff(Reverse, Const(map_eachrow_loss), Active, Duplicated(θ3, dθ3), Const(batch))
+    @test dθ3 ≈ Float32[5.0, 7.0, 9.0]
+
+    # General noinline struct with mixed-activity roots
+    a = [1.0, 2.0, 3.0]
+    b = [4.0, 5.0, 6.0]
+    da = zeros(3)
+    autodiff(Reverse, Const(mixed_roots_caller), Active, Duplicated(a, da), Const(b))
+    @test da ≈ b
+
+    db = zeros(3)
+    autodiff(Reverse, Const(mixed_roots_caller), Active, Const(a), Duplicated(b, db))
+    @test db ≈ a
+end
