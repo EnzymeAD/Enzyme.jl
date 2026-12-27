@@ -130,6 +130,8 @@ EnzymeStringFree(str) = ccall((:EnzymeStringFree, libEnzyme), Cvoid, (Cstring,),
 @inline Base.convert(::Type{API.CDIFFE_TYPE}, ::Type{A}) where {A <: EnzymeCore.Const} = API.DFT_CONSTANT
 @inline Base.convert(::Type{API.CDIFFE_TYPE}, ::Type{A}) where {A <: EnzymeCore.Active} =
     API.DFT_OUT_DIFF
+@inline Base.convert(::Type{API.CDIFFE_TYPE}, ::Type{A}) where {A <: EnzymeCore.BatchActiveFunc} =
+    API.DFT_OUT_DIFF
 @inline Base.convert(::Type{API.CDIFFE_TYPE}, ::Type{A}) where {A <: EnzymeCore.Duplicated} =
     API.DFT_DUP_ARG
 @inline Base.convert(::Type{API.CDIFFE_TYPE}, ::Type{A}) where {A <: EnzymeCore.BatchDuplicated} =

@@ -991,3 +991,93 @@ arith_sub_reshape(v) = sum(ARITH_CONST_COLUMN - v)
         @test Enzyme.gradient(mode, arith_sub_reshape, v)[1] == fill(-1.0, 2)
     end
 end
+
+struct BAFVec3
+    a::Float64
+    b::Float64
+    c::Float64
+end
+
+struct BAFNonSingleton
+    scale::Float64
+end
+(s::BAFNonSingleton)() = s.scale
+
+baf_seed1() = 3.5
+baf_seed3() = (1.0, 2.0, -4.0)
+baf_onehot_t3() = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+baf_onehot_v3() = (BAFVec3(1.0, 0.0, 0.0), BAFVec3(0.0, 1.0, 0.0), BAFVec3(0.0, 0.0, 1.0))
+baf_bad_seed() = (1.0, 2.0)
+
+baf_f_scalar(x) = x^3 + 2.0 * x
+baf_f_tuple(x, y) = (x * y, x^2 + y, sin(x) * y)
+baf_f_vec3(x, y) = BAFVec3(x * y, x^2 + 3.0 * y, sin(x) + cos(y))
+baf_f_mut(v) = BAFVec3(v[1] * v[2], v[1] + 2.0 * v[2], v[2]^2)
+
+@testset "BatchActiveFunc" begin
+    for mode in (Reverse, set_abi(Reverse, InlineABI))
+        r1 = autodiff(mode, baf_f_scalar, BatchActiveFunc{Float64, 1, typeof(baf_seed1)}, Active(2.0))
+        @test r1[1][1] ≈ 3.5 * 14.0
+        r1p = autodiff(WithPrimal(mode), baf_f_scalar, BatchActiveFunc{Float64, 1, typeof(baf_seed1)}, Active(2.0))
+        @test r1p[1][1] ≈ 3.5 * 14.0
+        @test r1p[2] ≈ baf_f_scalar(2.0)
+
+        r3 = autodiff(mode, baf_f_scalar, BatchActiveFunc{Float64, 3, typeof(baf_seed3)}, Active(2.0))
+        @test r3[1][1] == (14.0, 28.0, -56.0)
+        r3u = autodiff(mode, baf_f_scalar, BatchActiveFunc{T, 3, typeof(baf_seed3)} where {T}, Active(2.0))
+        @test r3u[1][1] == (14.0, 28.0, -56.0)
+
+        rt = autodiff(mode, baf_f_tuple, BatchActiveFunc{T, 3, typeof(baf_onehot_t3)} where {T}, Active(1.5), Active(2.5))
+        dx, dy = rt[1]
+        @test dx[1] ≈ 2.5
+        @test dx[2] ≈ 3.0
+        @test dx[3] ≈ cos(1.5) * 2.5
+        @test dy[1] ≈ 1.5
+        @test dy[2] ≈ 1.0
+        @test dy[3] ≈ sin(1.5)
+
+        rv = autodiff(mode, baf_f_vec3, BatchActiveFunc{BAFVec3, 3, typeof(baf_onehot_v3)}, Active(0.7), Active(1.3))
+        vx, vy = rv[1]
+        @test vx[1] ≈ 1.3
+        @test vx[2] ≈ 1.4
+        @test vx[3] ≈ cos(0.7)
+        @test vy[1] ≈ 0.7
+        @test vy[2] ≈ 3.0
+        @test vy[3] ≈ -sin(1.3)
+
+        rvp = autodiff(WithPrimal(mode), baf_f_vec3, BatchActiveFunc{T, 3, typeof(baf_onehot_v3)} where {T}, Active(0.7), Active(1.3))
+        @test rvp[2] == baf_f_vec3(0.7, 1.3)
+        @test rvp[1][1][2] ≈ 1.4
+        @test rvp[1][2][2] ≈ 3.0
+    end
+
+    # Zero allocations for immutable struct Jacobian under both FFIABI and InlineABI
+    g_ffi(x, y) = autodiff(Reverse, baf_f_vec3, BatchActiveFunc{BAFVec3, 3, typeof(baf_onehot_v3)}, Active(x), Active(y))[1]
+    g_inl(x, y) = autodiff(set_abi(Reverse, InlineABI), baf_f_vec3, BatchActiveFunc{BAFVec3, 3, typeof(baf_onehot_v3)}, Active(x), Active(y))[1]
+    g_ffi(0.7, 1.3)
+    g_inl(0.7, 1.3)
+    @test (@allocated g_ffi(0.7, 1.3)) == 0
+    @test (@allocated g_inl(0.7, 1.3)) == 0
+
+    # Combined with BatchDuplicated input
+    v = [2.0, 3.0]
+    dvs = (zeros(2), zeros(2), zeros(2))
+    autodiff(Reverse, baf_f_mut, BatchActiveFunc{T, 3, typeof(baf_onehot_v3)} where {T}, BatchDuplicated(v, dvs))
+    @test dvs[1] ≈ [3.0, 2.0]
+    @test dvs[2] ≈ [1.0, 2.0]
+    @test dvs[3] ≈ [0.0, 6.0]
+
+    # Split mode via autodiff_thunk
+    fwd, rev = autodiff_thunk(ReverseSplitWithPrimal, Const{typeof(baf_f_vec3)}, BatchActiveFunc{BAFVec3, 3, typeof(baf_onehot_v3)}, Active{Float64}, Active{Float64})
+    tape, val, _ = fwd(Const(baf_f_vec3), Active(0.7), Active(1.3))
+    @test val == baf_f_vec3(0.7, 1.3)
+    sx, sy = rev(Const(baf_f_vec3), Active(0.7), Active(1.3), tape)[1]
+    @test sx[1] ≈ 1.3 && sx[2] ≈ 1.4 && sx[3] ≈ cos(0.7)
+    @test sy[1] ≈ 0.7 && sy[2] ≈ 3.0 && sy[3] ≈ -sin(1.3)
+
+    # Error handling
+    @test_throws ErrorException autodiff(Reverse, baf_f_mut, BatchActiveFunc{T, 3, typeof(baf_onehot_v3)} where {T}, BatchDuplicated(v, (zeros(2), zeros(2))))
+    @test_throws ErrorException autodiff(Forward, baf_f_scalar, BatchActiveFunc{Float64, 1, typeof(baf_seed1)}, Duplicated(2.0, 1.0))
+    @test_throws AssertionError autodiff(Reverse, baf_f_scalar, BatchActiveFunc{Float64, 3, typeof(baf_bad_seed)}, Active(2.0))
+    @test_throws AssertionError autodiff(Reverse, baf_f_scalar, BatchActiveFunc{Float64, 1, BAFNonSingleton}, Active(2.0))
+end

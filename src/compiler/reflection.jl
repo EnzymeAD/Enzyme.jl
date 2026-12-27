@@ -32,7 +32,7 @@ function get_job(
     )::Tuple{Any, Type}
 
     @assert primal !== nothing
-    rt = A{rt}
+    rt = A isa UnionAll ? instantiate_annotation(A, rt, width) : A
     target = Compiler.EnzymeTarget()
     if modifiedBetween === nothing
         defaultMod = mode != API.DEM_ReverseModeCombined && mode != API.DEM_ForwardMode

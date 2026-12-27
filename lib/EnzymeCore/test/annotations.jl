@@ -194,3 +194,18 @@ end
     @test BatchMixedDuplicated{Any, 2}(1.0, (Ref{Any}(2.0), Ref{Any}(3.0))) isa BatchMixedDuplicated{Any, 2}
     @test_throws AssertionError BatchMixedDuplicated{Any, 2}(1.0, (Ref{Any}(2.0), Ref{Any}(3)))
 end
+
+@testset "BatchActiveFunc" begin
+    seed_fn() = (1.0, 2.0, 3.0)
+    a = BatchActiveFunc{Float64, 3, typeof(seed_fn)}(1.0)
+    @test a isa BatchActiveFunc{Float64, 3, typeof(seed_fn)}
+    @test a isa EnzymeCore.Annotation{Float64}
+    @test a.val === 1.0
+    @test eltype(typeof(a)) === Float64
+    @test EnzymeCore.batch_size(a) == 3
+    @test EnzymeCore.batch_size(typeof(a)) == 3
+    @test EnzymeCore.batch_size(BatchActiveFunc{T, 3, typeof(seed_fn)} where {T}) == 3
+    @test EnzymeCore.get_func(a) === typeof(seed_fn)
+    @test EnzymeCore.get_func(typeof(a)) === typeof(seed_fn)
+    @test EnzymeCore.get_func(BatchActiveFunc{T, 3, typeof(seed_fn)} where {T}) === typeof(seed_fn)
+end

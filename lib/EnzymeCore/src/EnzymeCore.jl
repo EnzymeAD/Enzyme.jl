@@ -5,7 +5,7 @@ export ReverseSplitModified, ReverseSplitWidth, ReverseHolomorphic, ReverseHolom
 export Const, Active, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed, Annotation
 export MixedDuplicated, BatchMixedDuplicated
 export DefaultABI, FFIABI, InlineABI, NonGenABI
-export BatchDuplicatedFunc
+export BatchDuplicatedFunc, BatchActiveFunc
 export within_autodiff, ignore_derivatives
 export needs_primal
 
@@ -208,6 +208,25 @@ get_func(::BatchDuplicatedFunc{T, N, Func}) where {T, N, Func} = Func
 get_func(::Type{BatchDuplicatedFunc{T, N, Func}}) where {T, N, Func} = Func
 
 """
+    BatchActiveFunc{T, N, Func} <: Annotation{T}
+
+Return-activity annotation for reverse-mode AD whose `N` batched output adjoint
+seeds are produced inside the compiled derivative wrapper by calling the
+zero-argument singleton function `Func()` (returning `NTuple{N, T}`, or `T` when
+`N == 1`).
+
+Because `Func()` is inlined into the compiled LLVM wrapper with `alwaysinline`,
+constant seeds (such as one-hot basis vectors for immutable `SVector` or `Tuple`
+Jacobians) fold away at compile time even under [`FFIABI`](@ref), avoiding
+runtime seed construction and allocations.
+"""
+struct BatchActiveFunc{T, N, Func} <: Annotation{T}
+    val::T
+end
+get_func(::BatchActiveFunc{T, N, Func}) where {T, N, Func} = Func
+get_func(::Type{<:BatchActiveFunc{<:Any, <:Any, Func}}) where {Func} = Func
+
+"""
     BatchDuplicatedNoNeed(x, ∂f_∂xs, check=true)
 
 Like [`DuplicatedNoNeed`](@ref), except contains several shadows to compute derivatives
@@ -229,9 +248,11 @@ BatchDuplicatedNoNeed(x::T, y::NTuple{N, T}, check::Bool = true) where {T, N} = 
 
 @inline batch_size(::BatchDuplicated{T, N}) where {T, N} = N
 @inline batch_size(::BatchDuplicatedFunc{T, N}) where {T, N} = N
+@inline batch_size(::BatchActiveFunc{T, N}) where {T, N} = N
 @inline batch_size(::BatchDuplicatedNoNeed{T, N}) where {T, N} = N
 @inline batch_size(::Type{BatchDuplicated{T, N}}) where {T, N} = N
 @inline batch_size(::Type{BatchDuplicatedFunc{T, N}}) where {T, N} = N
+@inline batch_size(::Type{<:BatchActiveFunc{<:Any, N}}) where {N} = N
 @inline batch_size(::Type{BatchDuplicatedNoNeed{T, N}}) where {T, N} = N
 
 
