@@ -816,3 +816,48 @@ end
     @test dm1.x ≈ 1.5
     @test dm2.x ≈ 4.5
 end
+
+struct LenHolderFwd{T}
+    data::T
+    len::Int
+end
+
+function max_len_from_any_vec(holders::Vector{Any}, x::Vector{Float64})
+    maxlen = -1
+    for h in holders
+        if h isa LenHolderFwd && h.len > maxlen
+            maxlen = h.len
+        end
+    end
+    return Float64(maxlen) * sum(abs2, x)
+end
+
+@testset "Forward getfield when shadow return is unused" begin
+    h1 = LenHolderFwd([1.0, 2.0], 2)
+    h2 = LenHolderFwd((3.0, 4.0), 5)
+    holders = Any[h1, h2]
+    dholders = Any[LenHolderFwd(zeros(2), 0), LenHolderFwd((0.0, 0.0), 0)]
+    x = [1.0, 2.0, 3.0]
+    dx = [1.0, 0.5, -1.0]
+
+    for rta in (false, true)
+        res = Enzyme.autodiff(
+            Enzyme.set_runtime_activity(Forward, rta),
+            max_len_from_any_vec,
+            Duplicated,
+            Duplicated(holders, dholders),
+            Duplicated(x, dx),
+        )[1]
+        @test res ≈ 5.0 * sum(2 .* x .* dx)
+
+        bres = Enzyme.autodiff(
+            Enzyme.set_runtime_activity(Forward, rta),
+            max_len_from_any_vec,
+            BatchDuplicated,
+            BatchDuplicated(holders, (dholders, dholders)),
+            BatchDuplicated(x, (dx, ones(3))),
+        )[1]
+        @test bres[1] ≈ 5.0 * sum(2 .* x .* dx)
+        @test bres[2] ≈ 5.0 * sum(2 .* x)
+    end
+end
