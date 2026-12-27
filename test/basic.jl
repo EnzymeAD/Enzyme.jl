@@ -264,6 +264,164 @@ end
     end
 end
 
+@testset "Complex elementary math functions (issue #4182)" begin
+    # Exact issue #4182 reproducer: imag(exp(complex(1.0, x))) at x == ±0.0
+    f_exp_im(x) = imag(exp(complex(one(x), x)))
+    for T in (Float32, Float64)
+        for x in (zero(T), -zero(T), T(0.3))
+            exact = exp(one(T)) * cos(x)
+            @test autodiff(Forward, f_exp_im, Duplicated(x, one(T)))[1] ≈ exact
+            @test autodiff(Reverse, f_exp_im, Active, Active(x))[1][1] ≈ exact
+        end
+    end
+    @test autodiff(Forward, f_exp_im, Duplicated(1.0e-300, 1.0))[1] ≈ exp(1.0)
+    @test autodiff(Reverse, f_exp_im, Active, Active(1.0e-300))[1][1] ≈ exp(1.0)
+
+    # Unary complex math ops at axis / special-branch points for both Float32 and Float64
+    for T in (Float32, Float64)
+        C = Complex{T}
+        tol = T == Float32 ? 1.0f-4 : 1.0e-11
+        cases = (
+            (exp, exp, C(1, 0)),
+            (exp, exp, C(1, -zero(T))),
+            (expm1, exp, C(1, 0)),
+            (exp2, w -> T(log(2)) * exp2(w), C(1, 0)),
+            (exp10, w -> T(log(10)) * exp10(w), C(1, 0)),
+            (cis, w -> im * cis(w), C(1, 0)),
+            (cispi, w -> T(pi) * im * cispi(w), C(1, 0)),
+            (sin, cos, C(0, 1)),
+            (cos, w -> -sin(w), C(0, 1)),
+            (tan, w -> inv(cos(w))^2, C(0, 1)),
+            (sinh, cosh, C(1, 0)),
+            (cosh, sinh, C(1, 0)),
+            (tanh, w -> inv(cosh(w))^2, C(1, 0)),
+            (sinpi, w -> T(pi) * cospi(w), C(1, 0.5)),
+            (cospi, w -> -T(pi) * sinpi(w), C(0.5, 0.5)),
+            (log, inv, C(1, 0)),
+            (log1p, w -> inv(1 + w), C(0.5, 0)),
+            (asin, w -> inv(sqrt(1 - w)) * inv(sqrt(1 + w)), C(0, 1)),
+            (acos, w -> -inv(sqrt(1 - w)) * inv(sqrt(1 + w)), C(0, 0)),
+            (asinh, w -> inv(sqrt(1 - im * w)) * inv(sqrt(1 + im * w)), C(1, 0)),
+            (acosh, w -> inv(sqrt(w - 1)) * inv(sqrt(w + 1)), C(-2, 0.5)),
+            (atan, w -> inv(1 - im * w) * inv(1 + im * w), C(1, 0)),
+            (atanh, w -> inv(1 - w) * inv(1 + w), C(0, 1)),
+        )
+        for (fn, dfn, z) in cases
+            dval = dfn(z)
+            fwd_re = autodiff(Forward, fn, Duplicated(z, C(1, 0)))[1]
+            fwd_im = autodiff(Forward, fn, Duplicated(z, C(0, 1)))[1]
+            @test isapprox(fwd_re, dval; rtol = tol, atol = tol)
+            @test isapprox(fwd_im, im * dval; rtol = tol, atol = tol)
+
+            rev_im = autodiff(Reverse, w -> imag(fn(w)), Active, Active(z))[1][1]
+            @test isapprox(rev_im, im * conj(dval); rtol = tol, atol = tol)
+
+            rev_holo = autodiff(ReverseHolomorphic, fn, Active, Active(z))[1][1]
+            @test isapprox(rev_holo, dval; rtol = tol, atol = tol)
+        end
+
+        # sincospi (tuple return) at integer and half-integer real parts
+        for z in (C(1, 0.5), C(0.5, 0.5))
+            ds = T(pi) * cospi(z)
+            dc = -T(pi) * sinpi(z)
+            fwd_re = autodiff(Forward, sincospi, Duplicated(z, C(1, 0)))[1]
+            fwd_im = autodiff(Forward, sincospi, Duplicated(z, C(0, 1)))[1]
+            @test isapprox(fwd_re[1], ds; rtol = tol, atol = tol)
+            @test isapprox(fwd_re[2], dc; rtol = tol, atol = tol)
+            @test isapprox(fwd_im[1], im * ds; rtol = tol, atol = tol)
+            @test isapprox(fwd_im[2], im * dc; rtol = tol, atol = tol)
+            rev_sp = autodiff(
+                Reverse, w -> begin
+                    s, c = sincospi(w)
+                    real(s) + imag(c)
+                end, Active, Active(z)
+            )[1][1]
+            @test isapprox(rev_sp, conj(ds) + im * conj(dc); rtol = tol, atol = tol)
+        end
+
+        # Complex power ^: Complex^Complex, Complex^Real, Real^Complex
+        zc = C(2, 0)
+        pc = C(3, 0)
+        dz_cc = pc * zc^(pc - 1)
+        dp_cc = zc^pc * log(zc)
+        @test isapprox(autodiff(Forward, ^, Duplicated(zc, C(0, 1)), Const(pc))[1], im * dz_cc; rtol = tol, atol = tol)
+        @test isapprox(autodiff(Forward, ^, Const(zc), Duplicated(pc, C(0, 1)))[1], im * dp_cc; rtol = tol, atol = tol)
+        rev_cc = autodiff(Reverse, (z, p) -> imag(z^p), Active, Active(zc), Active(pc))[1]
+        @test isapprox(rev_cc[1], im * conj(dz_cc); rtol = tol, atol = tol)
+        @test isapprox(rev_cc[2], im * conj(dp_cc); rtol = tol, atol = tol)
+
+        pr = T(2.5)
+        dz_cr = pr * zc^(pr - 1)
+        dp_cr = zc^pr * log(zc)
+        @test isapprox(autodiff(Forward, ^, Duplicated(zc, C(0, 1)), Const(pr))[1], im * dz_cr; rtol = tol, atol = tol)
+        @test isapprox(autodiff(Forward, ^, Const(zc), Duplicated(pr, one(T)))[1], dp_cr; rtol = tol, atol = tol)
+        rev_cr = autodiff(Reverse, (z, p) -> real(z^p) + imag(z^p), Active, Active(zc), Active(pr))[1]
+        @test isapprox(rev_cr[1], (1 + im) * conj(dz_cr); rtol = tol, atol = tol)
+        @test isapprox(rev_cr[2], real(dp_cr) + imag(dp_cr); rtol = tol, atol = tol)
+
+        xr = T(2.0)
+        dx_rc = pc * xr^(pc - 1)
+        dp_rc = xr^pc * log(C(xr))
+        @test isapprox(autodiff(Forward, ^, Duplicated(xr, one(T)), Const(pc))[1], dx_rc; rtol = tol, atol = tol)
+        @test isapprox(autodiff(Forward, ^, Const(xr), Duplicated(pc, C(0, 1)))[1], im * dp_rc; rtol = tol, atol = tol)
+        rev_rc = autodiff(Reverse, (x, p) -> real(x^p) + imag(x^p), Active, Active(xr), Active(pc))[1]
+        @test isapprox(rev_rc[1], real(dx_rc) + imag(dx_rc); rtol = tol, atol = tol)
+        @test isapprox(rev_rc[2], (1 + im) * conj(dp_rc); rtol = tol, atol = tol)
+
+        # Boundary cases: z^0 has zero dz; 0^p (Re(p) >= 0) has zero dp
+        @test autodiff(Forward, ^, Duplicated(zc, C(0, 1)), Const(C(0, 0)))[1] == zero(C)
+        @test autodiff(Forward, ^, Const(C(0, 0)), Duplicated(pc, C(0, 1)))[1] == zero(C)
+    end
+
+    # Batched forward mode
+    dzs = (ComplexF64(1.0, 0.0), ComplexF64(0.0, 1.0), ComplexF64(2.0, -3.0))
+    z0 = ComplexF64(1.0, 0.0)
+    bres = autodiff(Forward, exp, BatchDuplicated(z0, dzs))[1]
+    for (r, dz) in zip(bres, dzs)
+        @test r ≈ exp(z0) * dz
+    end
+
+    # StrongZero
+    z_huge = ComplexF64(1000.0, 0.0)
+    @test autodiff(set_strong_zero(Forward), exp, Duplicated(z_huge, ComplexF64(0.0, 0.0)))[1] === ComplexF64(0.0, 0.0)
+    r_sz = autodiff(set_strong_zero(Forward), exp, Duplicated(z_huge, ComplexF64(0.0, 1.0)))[1]
+    @test real(r_sz) == 0.0 && !isnan(real(r_sz)) && isinf(imag(r_sz)) && imag(r_sz) > 0
+    @test autodiff(set_strong_zero(Reverse), z -> 0.0 * imag(exp(z)), Active, Active(z_huge))[1][1] === ComplexF64(0.0, 0.0)
+
+    # Mixed ComplexF32 and ComplexF64 in the same function
+    function mixed_cmplx(z64::ComplexF64, z32::ComplexF32)
+        a = exp(z64) + sin(z64) + atanh(z64) + (z64 + 2.0)^ComplexF64(1.5, 0.0)
+        b = exp(z32) + sin(z32) + atanh(z32) + (z32 + 2.0f0)^ComplexF32(1.5f0, 0.0f0)
+        return imag(a) + Float64(imag(b))
+    end
+    z64 = ComplexF64(0.0, 0.5)
+    z32 = ComplexF32(0.0f0, 0.5f0)
+    rev_mix = autodiff(Reverse, mixed_cmplx, Active, Active(z64), Active(z32))[1]
+    @test rev_mix[1] ≈ ComplexF64(
+        autodiff(Forward, mixed_cmplx, Duplicated(z64, ComplexF64(1.0, 0.0)), Const(z32))[1],
+        autodiff(Forward, mixed_cmplx, Duplicated(z64, ComplexF64(0.0, 1.0)), Const(z32))[1],
+    ) rtol = 1.0e-10
+    @test rev_mix[2] ≈ ComplexF32(
+        autodiff(Forward, mixed_cmplx, Const(z64), Duplicated(z32, ComplexF32(1.0f0, 0.0f0)))[1],
+        autodiff(Forward, mixed_cmplx, Const(z64), Duplicated(z32, ComplexF32(0.0f0, 1.0f0)))[1],
+    ) rtol = 1.0f-5
+
+    # Nested 2nd-order AD through companion-calling complex ops at axis points
+    g_exp(x) = real(exp(complex(1.0, x)))
+    dg_exp_rev(x) = autodiff_deferred(Reverse, Const(g_exp), Active, Active(x))[1][1]
+    @test autodiff(Forward, dg_exp_rev, Duplicated(0.0, 1.0))[1] ≈ -exp(1.0)
+    @test autodiff(Reverse, dg_exp_rev, Active, Active(0.0))[1][1] ≈ -exp(1.0)
+
+    g_sin(x) = imag(sin(complex(x, 1.0)))
+    dg_sin_rev(x) = autodiff_deferred(Reverse, Const(g_sin), Active, Active(x))[1][1]
+    @test autodiff(Forward, dg_sin_rev, Duplicated(0.0, 1.0))[1] ≈ -sinh(1.0)
+    @test autodiff(Reverse, dg_sin_rev, Active, Active(0.0))[1][1] ≈ -sinh(1.0)
+
+    g_sinpi(x) = imag(sinpi(complex(x, 0.5)))
+    dg_sinpi_rev(x) = autodiff_deferred(Reverse, Const(g_sinpi), Active, Active(x))[1][1]
+    @test autodiff(Forward, dg_sinpi_rev, Duplicated(1.0, 1.0))[1] ≈ pi^2 * sinh(0.5 * pi)
+end
+
 abstract type AbsFwdType end
 
 # Two copies of the same type.
