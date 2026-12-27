@@ -666,6 +666,44 @@ function gm_union_memref_offset_loss(src)
     return (dst[1]::Float64) * 3.0 + (dst[2]::Float64) * 5.0
 end
 
+function gm_memref_copy_loss(x)
+    src = MemoryRef{Float64}[memoryref(x.ref.mem, 2)]
+    dst = similar(src)
+    copyto!(dst, src)
+    return dst[1][] * 5.0
+end
+
+function gm_memref_const_loss(dst, src, a)
+    copyto!(dst, src)
+    return dst[1][] * a
+end
+
+function gm_union_ptr_copy_loss(x)
+    src = Union{Ptr{Float64}, Nothing}[pointer(x), nothing]
+    dst = similar(src)
+    copyto!(dst, src)
+    return unsafe_load(dst[1]::Ptr{Float64}) * 3.0
+end
+
+function gm_union_ptr_float_copy_loss(x, y)
+    src = Union{Ptr{Float64}, Float64}[pointer(x), y]
+    dst = similar(src)
+    copyto!(dst, src)
+    return unsafe_load(dst[1]::Ptr{Float64}) * 3.0 + (dst[2]::Float64) * 5.0
+end
+
+function gm_union_ptr_overlap_shift(x, y, z)
+    v = Union{Tuple{Ptr{Float64}, Float64}, Tuple{Ptr{Float64}, Nothing}}[
+        (pointer(x), x[1]),
+        (pointer(y), nothing),
+        (pointer(z), z[1]),
+    ]
+    unsafe_copyto!(v, 2, v, 1, 2)
+    e2 = v[2]::Tuple{Ptr{Float64}, Float64}
+    e3 = v[3]::Tuple{Ptr{Float64}, Nothing}
+    return unsafe_load(e2[1]) * 2.0 + e2[2] * 3.0 + unsafe_load(e3[1]) * 5.0
+end
+
 function gm_withptr_copy_loss(src)
     dst = similar(src)
     copyto!(dst, src)
@@ -1052,6 +1090,44 @@ end
             m_dsrc = Union{Float64, Nothing}[nothing, 0.0, 0.0]
             autodiff(Reverse, gm_union_memref_offset_loss, Active, Duplicated(m_src, m_dsrc))
             @test m_dsrc[1] === nothing && m_dsrc[2] ≈ 3.0 && m_dsrc[3] ≈ 5.0
+        end
+
+        @testset "Inline MemoryRef and raw Ptr / union-Ptr elements" begin
+            # Active MemoryRef{Float64} with non-zero offset
+            xm = [1.0, 2.0, 3.0]
+            dxm = [0.0, 0.0, 0.0]
+            autodiff(Reverse, gm_memref_copy_loss, Active, Duplicated(xm, dxm))
+            @test dxm == [0.0, 5.0, 0.0]
+            @test autodiff(Forward, gm_memref_copy_loss, Duplicated(xm, [0.0, 1.0, 0.0]))[1] ≈ 5.0
+
+            # Const(src) for Vector{MemoryRef{Float64}} must rebase shadow ptr into zeroed Memory
+            xmc = [1.0, 2.0]
+            mr_src = MemoryRef{Float64}[memoryref(xmc.ref.mem, 2)]
+            mr_dst = similar(mr_src)
+            mr_ddst = similar(mr_src)
+            @test autodiff(Reverse, gm_memref_const_loss, Active, Duplicated(mr_dst, mr_ddst), Const(mr_src), Active(7.0))[1][3] ≈ 2.0
+            @test xmc == [1.0, 2.0]
+            @test autodiff(Forward, gm_memref_const_loss, Duplicated(mr_dst, mr_ddst), Const(mr_src), Duplicated(7.0, 1.0))[1] ≈ 2.0
+
+            # Union{Ptr{Float64}, Nothing} and Union{Ptr{Float64}, Float64}
+            xp = [2.0]
+            dxp = [0.0]
+            autodiff(Reverse, gm_union_ptr_copy_loss, Active, Duplicated(xp, dxp))
+            @test dxp == [3.0]
+            @test autodiff(Forward, gm_union_ptr_copy_loss, Duplicated(xp, [1.0]))[1] ≈ 3.0
+
+            xp2 = [2.0]
+            dxp2 = [0.0]
+            _, dy = autodiff(Reverse, gm_union_ptr_float_copy_loss, Active, Duplicated(xp2, dxp2), Active(4.0))[1]
+            @test dxp2 == [3.0]
+            @test dy ≈ 5.0
+            @test autodiff(Forward, gm_union_ptr_float_copy_loss, Duplicated(xp2, [1.0]), Duplicated(4.0, 1.0))[1] ≈ 8.0
+
+            # Overlapping shift of Union containing raw Ptr + tag change
+            xo, yo, zo = [2.0], [3.0], [4.0]
+            dxo, dyo, dzo = [0.0], [0.0], [0.0]
+            autodiff(Reverse, gm_union_ptr_overlap_shift, Active, Duplicated(xo, dxo), Duplicated(yo, dyo), Duplicated(zo, dzo))
+            @test dxo == [5.0] && dyo == [5.0] && dzo == [0.0]
         end
     end
 end
