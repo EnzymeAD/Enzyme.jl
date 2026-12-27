@@ -477,6 +477,32 @@ end
     @test autodiff(Reverse, c2, Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Const(c2), Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Duplicated(c2, RWClos2([2.7])), Active(3.0))[1][1] ≈ 1.0
+
+    # Readonly callable / closure capturing an immutable struct with multiple pointer fields
+    # (stores each extracted field into a local stack alloca without mutating `func`).
+    struct TwoFieldClos
+        a::Vector{Float64}
+        b::Vector{Float64}
+    end
+    (c::TwoFieldClos)(x) = c.a[1] * x[1] + c.b[1] * x[1]^2
+
+    tf = TwoFieldClos([2.0], [3.0])
+    x = [4.0]
+    dx = zero(x)
+    autodiff(Reverse, tf, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0 + 6.0 * 4.0]
+
+    tf_clos = v -> tf(v)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tf_clos, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0 + 6.0 * 4.0]
+
+    @test autodiff(Forward, tf_clos, Duplicated, Duplicated(x, [1.0]))[1] ≈ 2.0 + 6.0 * 4.0
+
+    # Writing through one of the fields of a multi-field struct must still be rejected.
+    tf_mut = v -> (tf.a[1] *= v[1]; tf.a[1] + tf.b[1])
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, tf_mut, Active, Duplicated(x, zero(x)))
+    @test tf.a == [2.0]
 end
 
 

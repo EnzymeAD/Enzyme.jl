@@ -6682,6 +6682,15 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
     return entries
 end
 
+function strip_to_base_ptr(val::LLVM.Value)
+    while isa(val, LLVM.BitCastInst) ||
+            isa(val, LLVM.AddrSpaceCastInst) ||
+            isa(val, LLVM.GetElementPtrInst)
+        val = val.operands[1]
+    end
+    return val
+end
+
 function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     @assert output == :llvm
 
@@ -7328,19 +7337,16 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     end
 
                     if isa(user, LLVM.StoreInst)
-                        # we are capturing the variable
-                        if user.operands[1] == cur
-                            base = user.operands[2]
-                            while isa(base, LLVM.BitCastInst) ||
-                                    isa(base, LLVM.AddrSpaceCastInst) ||
-                                    isa(base, LLVM.GetElementPtrInst)
-                                base = base.operands[1]
-                            end
-                            if isa(base, LLVM.AllocaInst)
-                                push!(doneInst, user)
+                        base = strip_to_base_ptr(user.operands[2])
+                        # Storing into a local stack slot does not mutate caller-owned
+                        # `func` memory; if the stored value comes from `func`, track the
+                        # slot so later loads/calls through it are still checked.
+                        if isa(base, LLVM.AllocaInst)
+                            push!(doneInst, user)
+                            if user.operands[1] == cur
                                 push!(todo, base)
-                                continue
                             end
+                            continue
                         end
                         # we are storing into the variable
                         if user.operands[2] == cur
@@ -7362,6 +7368,24 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 if cur != user.operands[1]
                                     continue
                                 end
+                                if isa(strip_to_base_ptr(user.operands[1]), LLVM.AllocaInst)
+                                    push!(doneInst, user)
+                                    continue
+                                end
+                            elseif intr == LLVM.Intrinsic("llvm.memcpy") ||
+                                    intr == LLVM.Intrinsic("llvm.memmove")
+                                base = strip_to_base_ptr(user.operands[1])
+                                if isa(base, LLVM.AllocaInst)
+                                    push!(doneInst, user)
+                                    if user.operands[2] == cur
+                                        push!(todo, base)
+                                    end
+                                    continue
+                                end
+                            elseif intr == LLVM.Intrinsic("llvm.lifetime.start") ||
+                                    intr == LLVM.Intrinsic("llvm.lifetime.end")
+                                push!(doneInst, user)
+                                continue
                             end
 
                             nm = called.name
