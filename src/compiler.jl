@@ -8448,7 +8448,7 @@ const DumpLLVMCall = Ref(false)
                 API.EnzymeDumpModuleRef(mod.ref)
             end
 
-            ir = string(mod)
+            ir = convert(Vector{UInt8}, mod)
             fn = llvm_f.name
             (ir, fn, combinedReturn)
         end
