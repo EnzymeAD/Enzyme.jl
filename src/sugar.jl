@@ -113,7 +113,7 @@ end
                 Compiler.use_gcstack_arg!(llvm_f, pgcstack)
                 Compiler.JIT.prepare!(mod)
 
-                string(mod)
+                convert(Vector{UInt8}, mod)
             end
         end
     end
