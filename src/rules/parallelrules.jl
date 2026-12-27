@@ -252,30 +252,11 @@ end
 
     llvmfn = orig.called_operand
     mi = nothing
-    fwdmodenm = nothing
-    augfwdnm = nothing
-    adjointnm = nothing
-    TapeType = nothing
-    attributes = llvmfn.function_attributes
-    for fattr in collect(attributes)
-        if isa(fattr, LLVM.StringAttribute)
-            if fattr.kind == "enzymejl_mi"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                mi = Base.unsafe_pointer_to_objref(ptr)
-            end
-            if fattr.kind == "enzymejl_tapetype"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                TapeType = Base.unsafe_pointer_to_objref(ptr)
-            end
-            if fattr.kind == "enzymejl_forward"
-                fwdmodenm = fattr.value
-            end
-            if fattr.kind == "enzymejl_augforward"
-                augfwdnm = fattr.value
-            end
-            if fattr.kind == "enzymejl_adjoint"
-                adjointnm = fattr.value
-            end
+    for fattr in collect(llvmfn.function_attributes)
+        if isa(fattr, LLVM.StringAttribute) && fattr.kind == "enzymejl_mi"
+            ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+            mi = Base.unsafe_pointer_to_objref(ptr)
+            break
         end
     end
 
@@ -283,8 +264,6 @@ end
 
     # Since JuliaLang/julia#63184, `threading_run` does not specialize on the loop
     # body, so the body is passed boxed and its type is only known at the call site.
-    # One `threading_run` is then shared by every loop, so the derivatives compiled
-    # for this loop are recorded on the call rather than on the function.
     boxed = funcT === Any
     if boxed
         legal, funcT, _ = abs_typeof(orig.operands[1], enzyme_ctx)
@@ -293,34 +272,16 @@ end
             # the body at runtime, see `threadsfor_dynamic`.
             return nothing
         end
-        fwdmodenm = nothing
-        augfwdnm = nothing
-        adjointnm = nothing
-        TapeType = nothing
-        attributes = orig.function_attributes
-        for fattr in collect(attributes)
-            if isa(fattr, LLVM.StringAttribute)
-                if fattr.kind == "enzymejl_tapetype"
-                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                    TapeType = Base.unsafe_pointer_to_objref(ptr)
-                end
-                if fattr.kind == "enzymejl_forward"
-                    fwdmodenm = fattr.value
-                end
-                if fattr.kind == "enzymejl_augforward"
-                    augfwdnm = fattr.value
-                end
-                if fattr.kind == "enzymejl_adjoint"
-                    adjointnm = fattr.value
-                end
-            end
-        end
     end
 
-
-    # TODO actually do modifiedBetween
     e_tt = Tuple{Const{Int}}
-    modifiedBetween = (mode != API.DEM_ForwardMode, false)
+    closure_mod = if mode == API.DEM_ForwardMode || isghostty(funcT)
+        false
+    else
+        uncacheable = get_uncacheable(gutils, orig)
+        uncacheable[1] != 0 || (!boxed && inline_roots_type(funcT) != 0 && uncacheable[2] != 0)
+    end
+    modifiedBetween = (closure_mod, false)
 
     world = enzyme_world()
 
@@ -347,6 +308,34 @@ end
     end
 
     pdupClosure = dupClosure
+
+    # Record compiled derivatives on the call site keyed by activity/caching flags so
+    # multiple call sites (or differentiations) sharing `threading_run` do not collide.
+    attr_key = "$(Int(dupClosure))_$(width)_$(Int(closure_mod))_$(Int(get_runtime_activity(gutils)))_$(Int(get_strong_zero(gutils)))"
+    tapetype_attr = "enzymejl_tapetype_" * attr_key
+    forward_attr = "enzymejl_forward_" * attr_key
+    augforward_attr = "enzymejl_augforward_" * attr_key
+    adjoint_attr = "enzymejl_adjoint_" * attr_key
+
+    fwdmodenm = nothing
+    augfwdnm = nothing
+    adjointnm = nothing
+    TapeType = nothing
+    attributes = orig.function_attributes
+    for fattr in collect(attributes)
+        if isa(fattr, LLVM.StringAttribute)
+            if fattr.kind == tapetype_attr
+                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+                TapeType = Base.unsafe_pointer_to_objref(ptr)
+            elseif fattr.kind == forward_attr
+                fwdmodenm = fattr.value
+            elseif fattr.kind == augforward_attr
+                augfwdnm = fattr.value
+            elseif fattr.kind == adjoint_attr
+                adjointnm = fattr.value
+            end
+        end
+    end
 
     subfunc = nothing
 
@@ -382,7 +371,7 @@ end
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             (fwdmodenm,) = _link_thunk_module!(mod, cmod, fwdmodenm)
 
-            push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
+            push!(attributes, StringAttribute(forward_attr, fwdmodenm))
             push!(
                 mod.functions[fwdmodenm].function_attributes,
                 EnumAttribute(:alwaysinline),
@@ -415,7 +404,6 @@ end
 
         if augfwdnm === nothing || adjointnm === nothing
             etarget = Compiler.EnzymeTarget()
-            # TODO modifiedBetween
             eparams = Compiler.EnzymeCompilerParams(
                 Tuple{dFT, e_tt.parameters...},
                 API.DEM_ReverseModePrimal,
@@ -443,14 +431,14 @@ end
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
             (augfwdnm, adjointnm) = _link_thunk_module!(mod, cmod, augfwdnm, adjointnm)
 
-            push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
+            push!(attributes, StringAttribute(augforward_attr, augfwdnm))
             push!(
                 mod.functions[augfwdnm].function_attributes,
                 EnumAttribute(:alwaysinline),
             )
             permit_inlining!(mod.functions[augfwdnm])
 
-            push!(attributes, StringAttribute("enzymejl_adjoint", adjointnm))
+            push!(attributes, StringAttribute(adjoint_attr, adjointnm))
             push!(
                 mod.functions[adjointnm].function_attributes,
                 EnumAttribute(:alwaysinline),
@@ -460,7 +448,7 @@ end
             push!(
                 attributes,
                 StringAttribute(
-                    "enzymejl_tapetype",
+                    tapetype_attr,
                     string(convert(UInt, unsafe_to_pointer(TapeType))),
                 ),
             )
