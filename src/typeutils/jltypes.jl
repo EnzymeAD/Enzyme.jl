@@ -568,7 +568,7 @@ function union_alloca_info(@nospecialize(UT::Type))::Tuple{Int, Int, Int, Bool}
     for jlrettype in members
         if !(Base.issingletontype(jlrettype) && isa(jlrettype, DataType))
             dt = jlrettype::DataType
-            nb1 = sizeof(dt)::Int
+            nb1 = Core.sizeof(dt)::Int
             n_roots = UNION_INLINE_ROOTS ? datatype_npointers(dt) : 0
             if nb1 != n_roots * sizeof(Ptr{Cvoid})
                 nbytes = max(nbytes, nb1)
@@ -710,7 +710,7 @@ import EnzymeCore: TypeEgal
         return true
     end
     if Base.isconcretetype(ty) && !ismutabletype(ty)
-        if sizeof(ty) == 0
+        if Core.sizeof(ty) == 0
             return true
         end
         # TODO consider struct_to_llvm ?

@@ -575,7 +575,7 @@ export my_methodinstance
             sum = 0
             idx = 1
             while idx < i
-                sum += sizeof(tys[idx])
+                sum += Core.sizeof(tys[idx])
                 idx += 1
             end
             return sum

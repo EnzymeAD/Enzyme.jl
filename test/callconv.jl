@@ -617,3 +617,71 @@ end
     @test only(autodiff(ForwardInline, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
     @test only(autodiff(Forward, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
 end
+
+@testset "InlineABI pgcstack in a package image" begin
+    # The AOT compiler partitions a package image and compiles the `InlineABI` llvmcall
+    # wrapper as a standalone function. Without `"gcstack"` on 1.13+ or a `julia.get_pgcstack`
+    # call in the entry block on < 1.13, GC lowering skips the function and leaves
+    # `julia.safepoint` unlowered, failing to link the image.
+    pkg_src = """
+    module EnzymeInlineABIGCStackAOT
+    using Enzyme
+
+    function iter_step(x::Float64, n::Int)
+        y = x
+        for _ in 1:n
+            y = y / (1.0 + y * y)
+        end
+        return y
+    end
+
+    d_iter(x::Float64, n::Int) = Enzyme.autodiff(set_abi(Forward, InlineABI), iter_step, Duplicated(x, 1.0), Const(n))[1]
+
+    # Force compilation during precompilation so the package image compiles the wrapper AOT.
+    const AT_BUILD = d_iter(0.5, 3)
+    end
+    """
+    build_relevant(arg::AbstractString) = !(
+        startswith(arg, "--check-bounds") || startswith(arg, "--code-coverage") ||
+            startswith(arg, "--track-allocation") || startswith(arg, "--inline") ||
+            startswith(arg, "--pkgimages") || startswith(arg, "--depwarn")
+    )
+    exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
+    push!(exec, "--pkgimages=yes")
+    mktempdir() do load_path
+        try
+            write(joinpath(load_path, "EnzymeInlineABIGCStackAOT.jl"), pkg_src)
+            code = """
+            using Enzyme, EnzymeInlineABIGCStackAOT
+            print(EnzymeInlineABIGCStackAOT.d_iter(0.5, 4))
+            """
+            expected = begin
+                y = 0.5
+                dy = 1.0
+                for _ in 1:4
+                    denom = 1.0 + y * y
+                    dy = dy * (1.0 - y * y) / (denom * denom)
+                    y = y / denom
+                end
+                dy
+            end
+            for _ in 1:2
+                out = IOBuffer()
+                err = IOBuffer()
+                cmd = addenv(
+                    `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
+                    "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
+                )
+                ok = success(pipeline(cmd; stdout = out, stderr = err))
+                ok || println(stderr, "InlineABI pgcstack pkgimage child failed:\n", String(take!(err)))
+                @test ok
+                ok && @test parse(Float64, String(take!(out))) ≈ expected
+            end
+        finally
+            try
+                rm(load_path; recursive = true, force = true)
+            catch
+            end
+        end
+    end
+end
