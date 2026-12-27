@@ -30,6 +30,191 @@ SafeAtomicToRegularStorePass() = FunctionPass("safe_atomic_to_regular_store", sa
 Addr13NoAliasPass() = ModulePass("addr13_noalias", addr13NoAlias)
 RemoveAlwaysInlineRootsPass() = ModulePass("remove_alwaysinline_roots", remove_alwaysinline_roots!)
 
+function is_acyclic_cfg(f::LLVM.Function)::Bool
+    # Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = done)
+    color = Dict{LLVM.BasicBlock, UInt8}()
+    for bb in f.blocks
+        get(color, bb, UInt8(0)) == 0 || continue
+        stack = Tuple{LLVM.BasicBlock, Int}[(bb, 1)]
+        color[bb] = 1
+        while !isempty(stack)
+            cur, idx = stack[end]
+            term = cur.terminator
+            succs = term === nothing ? LLVM.BasicBlock[] : collect(LLVM.successors(term))
+            if idx <= length(succs)
+                stack[end] = (cur, idx + 1)
+                nxt = succs[idx]
+                c = get(color, nxt, UInt8(0))
+                if c == 1
+                    return false
+                elseif c == 0
+                    color[nxt] = 1
+                    push!(stack, (nxt, 1))
+                end
+            else
+                color[cur] = 2
+                pop!(stack)
+            end
+        end
+    end
+    return true
+end
+
+function is_safepoint_call(inst::LLVM.Instruction)::Bool
+    inst isa LLVM.CallInst || return false
+    callee = get_callee(inst)
+    return callee isa LLVM.Function && callee.name == "julia.safepoint"
+end
+
+"""
+    inline_small_void_checks!(mod::LLVM.Module) -> Bool
+
+Mark tiny, acyclic, non-allocating `internal`/`private` `void` functions (such
+as math routines whose return value was stripped by `removeDeadArgs!`, leaving
+only a domain check like `isinf(x) && throw(...)`) as `alwaysinline` and drop
+their redundant prologue `julia.safepoint`. Because the function is acyclic,
+performs no allocations, and is inlined into a caller that already has a
+prologue safepoint, removing its entry safepoint is GC-safe while allowing the
+caller to avoid per-iteration function calls, safepoint fences, and register
+spills. Cold `noreturn` throw callees keep their own safepoints.
+"""
+function inline_small_void_checks!(mod::LLVM.Module)::Bool
+    changed = false
+    for f in mod.functions
+        isempty(f.blocks) && continue
+        isempty(f.uses) && continue
+        f.linkage in (LLVM.Linkage.Internal, LLVM.Linkage.Private) || continue
+        f.function_type.return_type == LLVM.VoidType() || continue
+        fattrs = f.function_attributes
+        (
+            haskey(fattrs, :noinline) || haskey(fattrs, :optnone) ||
+                haskey(fattrs, :returns_twice) || haskey(fattrs, :alwaysinline)
+        ) && continue
+
+        # Only direct, non-recursive calls without call-site `noinline`
+        direct_only = true
+        for u in f.uses
+            usr = u.user
+            if !(
+                    usr isa LLVM.CallInst && LLVM.called_operand(usr) == f &&
+                        usr.parent.parent != f && !haskey(usr.function_attributes, :noinline)
+                )
+                direct_only = false
+                break
+            end
+        end
+        direct_only || continue
+
+        length(f.blocks) <= 4 || continue
+        is_acyclic_cfg(f) || continue
+
+        ninst = 0
+        to_erase = LLVM.Instruction[]
+        safepoint_loads = LLVM.LoadInst[]
+        ok = true
+        for bb in f.blocks
+            term = bb.terminator
+            if !(
+                    term isa LLVM.BrInst || term isa LLVM.SwitchInst ||
+                        term isa LLVM.RetInst || term isa LLVM.UnreachableInst
+                )
+                ok = false
+                break
+            end
+            for inst in bb.instructions
+                if inst isa LLVM.CallInst
+                    callee = get_callee(inst)
+                    if callee isa LLVM.Function && LLVM.isintrinsic(callee)
+                        nm = callee.name
+                        if startswith(nm, "llvm.dbg.") || startswith(nm, "llvm.experimental.noalias") ||
+                                startswith(nm, "llvm.lifetime.")
+                            continue
+                        end
+                        if startswith(nm, "llvm.julia.") || !is_readonly(callee)
+                            ok = false
+                            break
+                        end
+                    elseif callee isa LLVM.Function && callee.name == "julia.safepoint"
+                        push!(to_erase, inst)
+                        if length(inst.operands) >= 1 && inst.operands[1] isa LLVM.LoadInst
+                            push!(safepoint_loads, inst.operands[1])
+                        end
+                        continue
+                    elseif callee isa LLVM.Function && callee.name == "julia.get_pgcstack"
+                        continue
+                    elseif (
+                            haskey(inst.function_attributes, :noreturn) ||
+                                (callee isa LLVM.Function && haskey(callee.function_attributes, :noreturn))
+                        ) &&
+                            isa(bb.terminator, LLVM.UnreachableInst)
+                        # Cold throw path (keeps its own safepoint inside the throw helper)
+                    else
+                        ok = false
+                        break
+                    end
+                elseif inst isa LLVM.FenceInst
+                    p = LLVM.prev(inst)
+                    n = LLVM.next(inst)
+                    if LLVM.API.LLVMIsAtomicSingleThread(inst) != 0 &&
+                            (
+                            (p !== nothing && is_safepoint_call(p)) ||
+                                (n !== nothing && is_safepoint_call(n))
+                        )
+                        push!(to_erase, inst)
+                        continue
+                    end
+                    ok = false
+                    break
+                elseif inst isa LLVM.LoadInst
+                    if LLVM.API.LLVMGetVolatile(inst) != 0
+                        ok = false
+                        break
+                    end
+                    if LLVM.isatomic(inst)
+                        all_sp = true
+                        for u in inst.uses
+                            if !is_safepoint_call(u.user)
+                                all_sp = false
+                                break
+                            end
+                        end
+                        if !all_sp
+                            ok = false
+                            break
+                        end
+                        continue
+                    end
+                elseif inst isa LLVM.AllocaInst || inst isa LLVM.StoreInst ||
+                        inst isa LLVM.AtomicRMWInst || inst isa LLVM.AtomicCmpXchgInst
+                    ok = false
+                    break
+                end
+                ninst += 1
+                if ninst > 25
+                    ok = false
+                    break
+                end
+            end
+            ok || break
+        end
+        ok || continue
+
+        for inst in to_erase
+            erase!(inst)
+        end
+        for ld in safepoint_loads
+            if isempty(ld.uses)
+                erase!(ld)
+            end
+        end
+        push!(fattrs, EnumAttribute(:alwaysinline))
+        changed = true
+    end
+    return changed
+end
+
+InlineSmallVoidChecksPass() = ModulePass("inline_small_void_checks", inline_small_void_checks!)
+
 """
     run_alwaysinliner!(mod)
 
@@ -299,8 +484,11 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
     end
     add!(mpm, RemoveAlwaysInlineRootsPass())
     add!(mpm, AlwaysInlinerPass())
+    add!(mpm, CGSCCPassManager()) do cgpm
+        add!(cgpm, PostOrderFunctionAttrsPass())
+    end
 
-    return add!(mpm, FunctionPassManager()) do fpm
+    add!(mpm, FunctionPassManager()) do fpm
         # Running `memcpyopt` between this and `sroa` seems to give `sroa` a hard time
         # merging the `alloca` for the unboxed data and the `alloca` created by the `alloc_opt`
         # pass.
@@ -389,6 +577,20 @@ function addOptimizationPasses!(mpm::LLVM.PassManager)
         end
         add!(fpm, InstCombinePass())
         add!(fpm, JLInstSimplifyPass())
+        add!(fpm, ADCEPass())
+        add!(fpm, SimplifyCFGPass())
+    end
+
+    add!(mpm, InlineSmallVoidChecksPass())
+    add!(mpm, RemoveAlwaysInlineRootsPass())
+    add!(mpm, AlwaysInlinerPass())
+    add!(mpm, GlobalDCEPass())
+
+    return add!(mpm, FunctionPassManager()) do fpm
+        add!(fpm, DCEPass())
+        add!(fpm, InstCombinePass())
+        add!(fpm, JLInstSimplifyPass())
+        add!(fpm, SimplifyCFGPass())
 
         # Vectorization, following Julia's `buildVectorPipeline`.
         add!(fpm, InjectTLIMappings())
@@ -763,6 +965,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
+        register!(pb, InlineSmallVoidChecksPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
