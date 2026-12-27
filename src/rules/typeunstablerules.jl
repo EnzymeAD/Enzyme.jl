@@ -1,129 +1,147 @@
-@generated function create_shadow_ret(::Val{atup}, ::Val{aref}, primarg::PT, batchshadowarg::BSA, ::Val{RuntimeActivity}) where {atup, aref, PT, BSA, RuntimeActivity}
+@inline function runtime_zero_inactive(x::T) where {T <: Tuple}
+    aref = active_reg_nothrow(T)
+    if aref == AnyState || aref == DupState
+        return x
+    elseif aref == ActiveState
+        return Enzyme.make_zero(x)
+    else
+        return ntuple(Val(length(x))) do i
+            Base.@_inline_meta
+            runtime_zero_inactive(x[i])
+        end
+    end
+end
+
+@inline function runtime_zero_inactive(x::NamedTuple{names, TT}) where {names, TT}
+    aref = active_reg_nothrow(NamedTuple{names, TT})
+    if aref == AnyState || aref == DupState
+        return x
+    elseif aref == ActiveState
+        return Enzyme.make_zero(x)
+    else
+        return NamedTuple{names, TT}(runtime_zero_inactive(Tuple(x)))
+    end
+end
+
+@inline function runtime_zero_inactive(x::T) where {T}
+    aref = active_reg_nothrow(T)
+    if aref == AnyState || aref == DupState
+        return x
+    elseif aref == ActiveState
+        return Enzyme.make_zero(x)
+    else
+        @assert !ismutabletype(T)
+        nf = fieldcount(T)
+        if nf == 0
+            return x
+        end
+        all_def = T.name.n_uninitialized == 0 || all(
+            ntuple(Val(nf)) do i
+                Base.@_inline_meta
+                isdefined(x, i)
+            end
+        )
+        if all_def
+            return splatnew(
+                T,
+                ntuple(Val(nf)) do i
+                    Base.@_inline_meta
+                    runtime_zero_inactive(getfield(x, i))
+                end,
+            )
+        else
+            flds = Vector{Any}(undef, nf)
+            for i in 1:nf
+                if isdefined(x, i)
+                    flds[i] = runtime_zero_inactive(getfield(x, i))
+                else
+                    nf = i - 1
+                    break
+                end
+            end
+            return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
+        end
+    end
+end
+
+function _normal_as_shadow!(B, gutils, orig, width)
+    normal = new_from_original(gutils, orig)
+    if width == 1
+        return normal
+    end
+    shadowres = UndefValue(
+        LLVM.LLVMType(API.EnzymeGetShadowType(width, normal.value_type)),
+    )
+    for idx in 1:width
+        shadowres = insert_value!(B, shadowres, normal, idx - 1)
+        if idx == 1
+            API.moveBefore(normal, shadowres, B)
+        end
+    end
+    return shadowres
+end
+
+@generated function create_shadow_ret(
+        ::Val{fwd},
+        ::Val{atup},
+        ::Val{aref},
+        primarg::PT,
+        batchshadowarg::BSA,
+        ::Val{RuntimeActivity},
+    ) where {fwd, atup, aref, PT, BSA, RuntimeActivity}
     if aref == AnyState
         return quote
             Base.@_inline_meta
             primarg
         end
-    else
-        if !atup
-            if (aref == DupState || aref == MixedState) &&
-                    if RuntimeActivity
-                    return quote
-                        Base.@_inline_meta
-                        primarg
-                    end
-                else
-                    return quote
-                        Base.@_inline_meta
-                        throw(
-                            EnzymeRuntimeActivityError{String, Nothing, Nothing}(
-                                "Error cannot store inactive but differentiable variable " * string(primarg) * " into active tuple",
-                                nothing,
-                                nothing
-                            )
-                        )
-                    end
-                end
-            end
-        end
-        if aref == DupState
-
-            if batchshadowarg === Nothing && primarg !== Nothing
-                # in this case the arg is inactive [as we passed nothing for the shadow].
-                # However, we still have to return a duplicated value, as it is required by type.
-                if RuntimeActivity
-                    return quote
-                        Base.@_inline_meta
-                        primarg
-                    end
-                else
-                    return quote
-                        Base.@_inline_meta
-                        throw(
-                            EnzymeRuntimeActivityError{String, Nothing, Nothing}(
-                                "Error cannot store inactive but differentiable variable " * string(primarg) * " into active tuple",
-                                nothing,
-                                nothing
-                            )
-                        )
-                    end
-                end
-            else
-                return quote
-                    Base.@_inline_meta
-                    batchshadowarg
-                end
-            end
-        else
-            if batchshadowarg === Nothing && primarg !== Nothing
-                # in this case the arg is inactive [as we passed nothing for the shadow].
-                # However, we still have to return a duplicated value, as it is required by type.
-                if aref == ActiveState
-                    return quote
-                        Enzyme.make_zero(primarg)
-                    end
-                else
-                    return quote
-                        Base.@_inline_meta
-                        throw(
-                            EnzymeRuntimeActivityError{String, Nothing, Nothing}(
-                                "Error cannot store inactive but differentiable variable " * string(primarg) * " into active tuple",
-                                nothing,
-                                nothing
-                            )
-                        )
-                    end
-                end
-            else
-                return quote
-                    Base.@_inline_meta
-                    batchshadowarg[]
-                end
-            end
-        end
     end
-
-    if atup && aref != AnyState
-        @assert PT !== DataType
-        if aref == ActiveState
-            return quote
-                Base.@_inline_meta
-                Active(primarg)
-            end
-        elseif aref == MixedState
-            if Width == 1
-                return quote
-                    Base.@_inline_meta
-                    MixedDuplicated(primarg, shadowarg)
-                end
-            else
-                return quote
-                    Base.@_inline_meta
-                    BatchMixedDuplicated(primarg, shadowarg)
-                end
-            end
-        else
-            if Width == 1
-                return quote
-                    Base.@_inline_meta
-                    Duplicated(primarg, shadowarg)
-                end
-            else
-                return quote
-                    Base.@_inline_meta
-                    BatchDuplicated(primarg, shadowarg)
-                end
-            end
+    err_expr = quote
+        Base.@_inline_meta
+        throw(
+            EnzymeRuntimeActivityError{String, Nothing, Nothing}(
+                "Error cannot store inactive but differentiable variable " * string(primarg) * " into active tuple",
+                nothing,
+                nothing,
+            ),
+        )
+    end
+    inactive_expr = if aref == ActiveState
+        quote
+            Base.@_inline_meta
+            Enzyme.make_zero(primarg)
         end
-    else
+    elseif aref == DupState
+        RuntimeActivity ? quote
+                Base.@_inline_meta
+                primarg
+            end : err_expr
+    else # MixedState
+        RuntimeActivity ? quote
+                Base.@_inline_meta
+                runtime_zero_inactive(primarg)
+            end : err_expr
+    end
+    if !atup || (BSA === Nothing && PT !== Nothing)
+        return inactive_expr
+    elseif fwd || aref == DupState
         return quote
             Base.@_inline_meta
-            Const(primarg)
+            batchshadowarg
         end
+    elseif BSA <: Base.RefValue
+        return quote
+            Base.@_inline_meta
+            batchshadowarg[]
+        end
+    elseif RuntimeActivity
+        return inactive_expr
+    else
+        return err_expr
     end
 end
 
-function body_construct_augfwd(
+function body_construct_shadow(
+        fwd::Bool,
         N,
         RuntimeActivity,
         Width,
@@ -134,8 +152,21 @@ function body_construct_augfwd(
         tuple,
         @nospecialize(NewType::Union{Nothing, Type})
     )
+    early_check = if RuntimeActivity && (tuple || !ismutabletype(NewType))
+        early_ret = Width == 1 ? :(return nothing) :
+            :(return ReturnType($(Expr(:tuple, fill(:nothing, Width)...))))
+        quote
+            if !any(ActivityTup)
+                $early_ret
+            end
+        end
+    else
+        quote end
+    end
+
     shadow_rets = Vector{Expr}[]
     results = Expr[
+        early_check,
         quote
             $(active_refs...)
         end,
@@ -148,8 +179,16 @@ function body_construct_augfwd(
         shadow_rets_i = Expr[]
         aref = Symbol("active_ref_$i")
         for w in 1:Width
-            sref = Symbol("sub_shadow_" * string(i) * "_" * string(w))
-            expr = Expr(:call, create_shadow_ret, :(Val(ActivityTup[$i])), :(Val($aref)), primargs[i], batchshadowargs[i][w], Val(RuntimeActivity))
+            expr = Expr(
+                :call,
+                create_shadow_ret,
+                Val(fwd),
+                :(Val(ActivityTup[$i])),
+                :(Val($aref)),
+                primargs[i],
+                batchshadowargs[i][w],
+                Val(RuntimeActivity),
+            )
             push!(shadow_rets_i, expr)
         end
         push!(shadow_rets, shadow_rets_i)
@@ -159,10 +198,7 @@ function body_construct_augfwd(
     res_syms = Symbol[]
     for w in 1:Width
         sres = Symbol("result_$w")
-        combined = Expr[]
-        for i in 1:N
-            push!(combined, shadow_rets[i][w])
-        end
+        combined = Expr[shadow_rets[i][w] for i in 1:N]
         if tuple
             push!(results, Expr(:(=), sres, Expr(:tuple, combined...)))
         else
@@ -172,40 +208,41 @@ function body_construct_augfwd(
         push!(res_syms, sres)
     end
 
-    # Mutable structs are DupState overall: their shadow must be a plain shadow
-    # object, not a MixedState-style RefValue, to match what downstream consumers
-    # derive from active_reg_nothrow of the result type.
-    wrapcond = :any_mixed
-    if !tuple && ismutabletype(NewType)
-        wrapcond = false
-    end
-
-    if Width == 1
-        push!(
-            results,
-            quote
-                if $wrapcond
-                    $(ref_syms[1])
-                else
-                    $(res_syms[1])
-                end
-            end
-        )
+    if fwd
+        ret_expr = Width == 1 ? :(return $(res_syms[1])) : :(return ReturnType(($(res_syms...),)))
+        push!(results, ret_expr)
     else
-        push!(
-            results, quote
-                if $wrapcond
-                    ReturnType(($(ref_syms...),))
-                else
-                    ReturnType(($(res_syms...),))
-                end
-            end
-        )
+        # Mutable structs are DupState overall: their shadow must be a plain shadow
+        # object, not a MixedState-style RefValue, to match what downstream consumers
+        # derive from active_reg_nothrow of the result type.
+        wrapcond = (!tuple && ismutabletype(NewType)) ? false : :any_mixed
+        if Width == 1
+            push!(
+                results,
+                quote
+                    if $wrapcond
+                        $(ref_syms[1])
+                    else
+                        $(res_syms[1])
+                    end
+                end,
+            )
+        else
+            push!(
+                results,
+                quote
+                    if $wrapcond
+                        ReturnType(($(ref_syms...),))
+                    else
+                        ReturnType(($(res_syms...),))
+                    end
+                end,
+            )
+        end
     end
 
     return Expr(:block, results...)
 end
-
 
 function body_construct_rev(
         N,
@@ -232,12 +269,12 @@ function body_construct_rev(
 
             out = :(
                 # Inactive argument, don't need to update anything
-                if !($shad === nothing && $prim !== nothing)
+                if ActivityTup[$i] && !($shad === nothing && $prim !== nothing) && !($tsym === nothing)
                     if $(Symbol("active_ref_$i")) == MixedState ||
                             $(Symbol("active_ref_$i")) == ActiveState
                         if $shad isa Base.RefValue
                             $shad[] = recursive_add($shad[], $expr, identity, guaranteed_nonactive)
-                        else
+                        elseif !($shad === $prim && $prim !== nothing)
                             throw(EnzymeNonScalarReturnException($shad, ""))
                         end
                     end
@@ -251,7 +288,7 @@ function body_construct_rev(
     @inbounds tapes[1] = if !tuple && ismutabletype(NewType)
         :(tval_1 = tape)
     else
-        :(tval_1 = tape[])
+        :(tval_1 = tape isa Base.RefValue ? tape[] : tape)
     end
     for w in 2:Width
         sym = Symbol("tval_$w")
@@ -259,11 +296,14 @@ function body_construct_rev(
         @inbounds tapes[w] = if !tuple && ismutabletype(NewType)
             :($sym = $df)
         else
-            :($sym = $df[])
+            :($sym = $df isa Base.RefValue ? $df[] : $df)
         end
     end
 
     return quote
+        if !any(ActivityTup) || tape === nothing
+            return nothing
+        end
         $(active_refs...)
 
         if any_mixed
@@ -274,35 +314,19 @@ function body_construct_rev(
     end
 end
 
-
-function body_runtime_tuple_rev(N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns)
-    return body_construct_rev(N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns, true, nothing)
-end
-
-function body_runtime_newstruct_rev(
-        N,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        dfns,
-        @nospecialize(NewType::Union{Nothing, Type})
+@generated function runtime_tuple_fwd(
+        activity::Type{Val{ActivityTup}},
+        rta::Val{RuntimeActivity},
+        width::Val{Width},
+        RT::Val{ReturnType},
+        allargs...,
+    ) where {ActivityTup, RuntimeActivity, Width, ReturnType}
+    N = div(length(allargs), Width + 1)
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, _ =
+        setup_macro_wraps(true, N, Width, :allargs; func = false, mixed_or_active = true)
+    return body_construct_shadow(
+        true, N, RuntimeActivity, Width, primtypes, active_refs, primargs, batchshadowargs, true, nothing
     )
-    return body_construct_rev(N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns, false, NewType)
-end
-
-
-function body_runtime_tuple_augfwd(
-        N,
-        RuntimeActivity::Bool,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-    )
-    return body_construct_augfwd(N, RuntimeActivity, Width, primtypes, active_refs, primargs, batchshadowargs, true, nothing)
 end
 
 @generated function runtime_tuple_augfwd(
@@ -314,37 +338,11 @@ end
         allargs...,
     )::ReturnType where {ActivityTup, MB, RuntimeActivity, Width, ReturnType}
     N = div(length(allargs), Width + 1)
-    primargs, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, _ =
         setup_macro_wraps(false, N, Width, :allargs; func = false, mixed_or_active = true)
-    return body_runtime_tuple_augfwd(
-        N,
-        RuntimeActivity,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
+    return body_construct_shadow(
+        false, N, RuntimeActivity, Width, primtypes, active_refs, primargs, batchshadowargs, true, nothing
     )
-end
-
-
-function func_runtime_tuple_rev(N, Width)
-    primargs, _, primtypes, allargs, typeargs, wrapped, batchshadowargs, _, active_refs, dfns =
-        setup_macro_wraps(false, N, Width; mixed_or_active = true)
-    body =
-        body_runtime_tuple_rev(N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns)
-
-    return quote
-        function runtime_tuple_rev(
-                activity::Type{Val{ActivityTup}},
-                width::Val{$Width},
-                ModifiedBetween::Val{MB},
-                tape::TapeType,
-                $(allargs...),
-            ) where {ActivityTup, MB, TapeType, $(typeargs...)}
-            $body
-        end
-    end
 end
 
 @generated function runtime_tuple_rev(
@@ -355,40 +353,26 @@ end
         allargs...,
     ) where {ActivityTup, MB, Width, TapeType}
     N = div(length(allargs), Width + 1)
-    primargs, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs; mixed_or_active = true)
-    return body_runtime_tuple_rev(
-        N,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        dfns
+    return body_construct_rev(
+        N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns, true, nothing
     )
 end
 
-
-function body_runtime_newstruct_augfwd(
-        N,
-        RuntimeActivity,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        @nospecialize(NewType::Type)
-    )
-    return body_construct_augfwd(
-        N,
-        RuntimeActivity,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        false,
-        NewType
+@generated function runtime_newstruct_fwd(
+        activity::Type{Val{ActivityTup}},
+        rta::Val{RuntimeActivity},
+        width::Val{Width},
+        ::Type{NewType},
+        RT::Val{ReturnType},
+        allargs...,
+    ) where {ActivityTup, RuntimeActivity, Width, ReturnType, NewType}
+    N = div(length(allargs), Width + 1)
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, _ =
+        setup_macro_wraps(true, N, Width, :allargs; func = false, mixed_or_active = true)
+    return body_construct_shadow(
+        true, N, RuntimeActivity, Width, primtypes, active_refs, primargs, batchshadowargs, false, NewType
     )
 end
 
@@ -402,17 +386,10 @@ end
         allargs...,
     )::ReturnType where {ActivityTup, MB, RuntimeActivity, Width, ReturnType, NewType}
     N = div(length(allargs), Width + 1)
-    primargs, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
-        setup_macro_wraps(false, N, Width, :allargs; mixed_or_active = true)
-    return body_runtime_newstruct_augfwd(
-        N,
-        RuntimeActivity,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        NewType
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, _ =
+        setup_macro_wraps(false, N, Width, :allargs; func = false, mixed_or_active = true)
+    return body_construct_shadow(
+        false, N, RuntimeActivity, Width, primtypes, active_refs, primargs, batchshadowargs, false, NewType
     )
 end
 
@@ -425,81 +402,199 @@ end
         allargs...,
     ) where {ActivityTup, MB, Width, NewStruct, TapeType}
     N = div(length(allargs), Width + 1)
-    primargs, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
+    primargs, _, primtypes, _, _, _, batchshadowargs, _, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs; mixed_or_active = true)
-    return body_runtime_newstruct_rev(
-        N,
-        Width,
-        primtypes,
-        active_refs,
-        primargs,
-        batchshadowargs,
-        dfns,
-        NewStruct
+    return body_construct_rev(
+        N, Width, primtypes, active_refs, primargs, batchshadowargs, dfns, false, NewStruct
     )
 end
 
+function body_runtime_newstructt(fwd::Bool, RuntimeActivity::Bool, Width, @nospecialize(NewType::Type))
+    _, _, _, _, _, _, batchshadowargs, _, active_refs, _ =
+        setup_macro_wraps(fwd, 1, Width, :allargs; func = false, mixed_or_active = true)
+    primtup = :(allargs[1])
+    aref = Symbol("active_ref_1")
+    immut = !ismutabletype(NewType)
+    early_check = if RuntimeActivity && immut
+        early_ret = Width == 1 ? :(return nothing) :
+            :(return ReturnType($(Expr(:tuple, fill(:nothing, Width)...))))
+        quote
+            if !ActivityTup[1]
+                $early_ret
+            end
+        end
+    else
+        quote end
+    end
+    setup = if fwd
+        quote
+            $(active_refs...)
+        end
+    else
+        quote
+            $(active_refs...)
+            areg_new = active_reg_nothrow(NewType)
+            wrap_ref = $(immut) && (areg_new == ActiveState || areg_new == MixedState)
+        end
+    end
+    results = Expr[early_check, setup]
+    res_syms = Symbol[]
+    for w in 1:Width
+        sres = Symbol("result_$w")
+        shad_w = batchshadowargs[1][w]
+        create_expr = Expr(
+            :call,
+            create_shadow_ret,
+            Val(fwd),
+            :(Val(ActivityTup[1])),
+            :(Val($aref)),
+            primtup,
+            shad_w,
+            Val(RuntimeActivity),
+        )
+        raw_expr = if fwd
+            :(ccall(:jl_new_structt, Any, (Any, Any), NewType, $create_expr))
+        else
+            quote
+                raw_v = ccall(:jl_new_structt, Any, (Any, Any), NewType, $create_expr)
+                wrap_ref ? Ref(raw_v) : raw_v
+            end
+        end
+        push!(results, Expr(:(=), sres, raw_expr))
+        push!(res_syms, sres)
+    end
+    ret_expr = Width == 1 ? :(return $(res_syms[1])) : :(return ReturnType(($(res_syms...),)))
+    push!(results, ret_expr)
+    return Expr(:block, results...)
+end
+
+@generated function runtime_newstructt_fwd(
+        activity::Type{Val{ActivityTup}},
+        rta::Val{RuntimeActivity},
+        width::Val{Width},
+        ::Type{NewType},
+        RT::Val{ReturnType},
+        allargs...,
+    ) where {ActivityTup, RuntimeActivity, Width, ReturnType, NewType}
+    return body_runtime_newstructt(true, RuntimeActivity, Width, NewType)
+end
+
+@generated function runtime_newstructt_augfwd(
+        activity::Type{Val{ActivityTup}},
+        rta::Val{RuntimeActivity},
+        width::Val{Width},
+        ModifiedBetween::Val{MB},
+        ::Type{NewType},
+        RT::Val{ReturnType},
+        allargs...,
+    )::ReturnType where {ActivityTup, MB, RuntimeActivity, Width, ReturnType, NewType}
+    return body_runtime_newstructt(false, RuntimeActivity, Width, NewType)
+end
+
+set_fn_max_args(runtime_newstruct_fwd)
 set_fn_max_args(runtime_newstruct_augfwd)
 set_fn_max_args(runtime_newstruct_rev)
+set_fn_max_args(runtime_newstructt_fwd)
+set_fn_max_args(runtime_newstructt_augfwd)
+set_fn_max_args(runtime_tuple_fwd)
 set_fn_max_args(runtime_tuple_augfwd)
 set_fn_max_args(runtime_tuple_rev)
 
+function unpack_batch_tape!(B, tape, width)
+    if width == 1
+        return tape
+    end
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    AT = LLVM.ArrayType(T_prjlvalue, Int(width))
+    llty = convert(LLVMType, AnyArray(Int(width)))
+    cal = LLVM.addrspacecast!(B, tape, LLVM.PointerType(T_jlvalue, Derived))
+    cal = LLVM.pointercast!(B, cal, LLVM.PointerType(llty, Derived))
+    res = LLVM.Value[]
+    for i in 1:width
+        gep = LLVM.inbounds_gep!(
+            B,
+            AT,
+            cal,
+            [LLVM.ConstantInt(0), LLVM.ConstantInt(i - 1)],
+        )
+        push!(res, LLVM.load!(B, T_prjlvalue, gep))
+    end
+    return res
+end
+
+function unpack_newstruct_shadow!(B, gutils, orig, sret, width)
+    rta = get_runtime_activity(gutils)
+    null_jl = rta ? unsafe_to_llvm(B, nothing) : nothing
+    newval = rta ? new_from_original(gutils, orig) : nothing
+    if width == 1
+        shadow = sret
+        if rta
+            is_inactive = icmp!(B, LLVM.IntPredicate.EQ, shadow, null_jl)
+            shadow = select!(B, is_inactive, newval, shadow)
+            API.moveBefore(newval, shadow, B)
+        end
+        return shadow
+    end
+    lanes = unpack_batch_tape!(B, sret, width)
+    ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
+    shadow = LLVM.UndefValue(ST)
+    for (i, ld) in enumerate(lanes)
+        if rta
+            is_inactive = icmp!(B, LLVM.IntPredicate.EQ, ld, null_jl)
+            ld = select!(B, is_inactive, newval, ld)
+            if i == 1
+                API.moveBefore(newval, ld, B)
+            end
+        end
+        shadow = insert_value!(B, shadow, ld, i - 1)
+    end
+    return shadow
+end
 
 # returns if legal and completed
-function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx::EnzymeContext)
+function newstruct_common(fwd, is_tuple, run, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx::EnzymeContext)
     width = get_width(gutils)
-
     world = enzyme_world()
 
     @assert is_constant_value(gutils, orig.operands[offset])
     ops = @view orig.arguments[(offset + 1):end]
-    icvs = [is_constant_value(gutils, v) for v in ops]
-    abs_partial = [abs_typeof(v, enzyme_ctx, true) for v in ops]
-    abs = [abs_typeof(v, enzyme_ctx) for v in ops]
-    legalRT, structRT = abs_typeof(orig, enzyme_ctx)
+    icvs = Bool[]
+    known_immut = false
 
-    @assert length(icvs) == length(abs)
-    for (icv, (found_partial, typ_partial, byref_partial), (found, typ, byref), idx) in
-        zip(icvs, abs_partial, abs, 1:length(ops))
-        if !fwd
-            # Constants not handled unless known inactive from type
+    if !isempty(ops)
+        icvs = [is_constant_value(gutils, v) for v in ops]
+        abs_partial = [abs_typeof(v, enzyme_ctx, true) for v in ops]
+        legalRT, structRT = abs_typeof(orig, enzyme_ctx)
+
+        known_immut = is_tuple || (legalRT && ((Base.isconcretetype(structRT) && !ismutabletype(structRT)) || structRT <: Tuple || structRT <: NamedTuple))
+        known_mut = !is_tuple && legalRT && Base.isconcretetype(structRT) && ismutabletype(structRT)
+
+        if !fwd && !is_tuple && (!legalRT || (!known_mut && !guaranteed_nonactive(structRT, world; AbstractIsMixed = true)))
+            return false
+        end
+        if !fwd && is_tuple && legalRT && !guaranteed_nonactive(structRT, world; AbstractIsMixed = true)
+            return false
+        end
+
+        if get_runtime_activity(gutils) && !known_immut && !known_mut
+            return false
+        end
+
+        for (icv, (found_partial, typ_partial, _)) in zip(icvs, abs_partial)
+            if !found_partial
+                return false
+            end
             if icv
-                if !found_partial
-                    return false
-                end
                 if !get_runtime_activity(gutils)
                     if !guaranteed_const_nongen(typ_partial, world)
                         return false
                     end
-                else
-                    # In the special case of runtime activity if the argument is constant,
-                    # we still support that, storing the constant value into the struct, so
-                    # long as the struct element we are storing itself contains no direct
-                    # active data [aka is pure duplicated, or const], since we will then
-                    # still preserve the primal === shadow pointer relationships for anything
-                    # stored.
-                    if !guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true)
-                        bypass = false
-                        if legalRT
-                            desc = Base.DataTypeFieldDesc(structRT)
-                            if desc[idx].isptr
-                                bypass = true
-                            end
-                        end
-                        if !bypass
-                            return false
-                        end
-                    end
-                end
-            else
-                # if any active [e.g. ActiveState / MixedState] data could exist
-                # err
-                if !found_partial
+                elseif !guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true)
                     return false
                 end
-                if !guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true)
-                    return false
-                end
+            elseif (!fwd || get_runtime_activity(gutils)) && !guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true)
+                return false
             end
         end
     end
@@ -508,7 +603,15 @@ function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, e
         return true
     end
 
+    rta_immut = !isempty(ops) && get_runtime_activity(gutils) && known_immut
+    if rta_immut && all(icvs)
+        shadowres = _normal_as_shadow!(B, gutils, orig, width)
+        unsafe_store!(shadowR, shadowres.ref)
+        return true
+    end
+
     shadowsin = LLVM.Value[invert_pointer(gutils, o, B) for o in @view orig.arguments[offset:end]]
+    ops_base = offset != 1 ? 2 : 1
     if width == 1
         if offset != 1
             pushfirst!(shadowsin, orig.operands[1])
@@ -516,9 +619,22 @@ function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, e
 
         shadowres = LLVM.call!(B, orig.called_type, orig.called_operand, shadowsin)
         shadowres.callconv = orig.callconv
+        if rta_immut
+            any_act = LLVM.ConstantInt(LLVM.Int1Type(), 0)
+            for (k, op) in enumerate(ops)
+                if !icvs[k]
+                    sh_k = shadowsin[ops_base + k]
+                    any_act = or!(B, any_act, icmp!(B, LLVM.IntPredicate.NE, new_from_original(gutils, op), sh_k))
+                end
+            end
+            newval = new_from_original(gutils, orig)
+            shadowres = select!(B, any_act, shadowres, newval)
+            API.moveBefore(newval, shadowres, B)
+        end
     else
         shadowres =
             UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
+        newval = rta_immut ? new_from_original(gutils, orig) : nothing
         for idx in 1:width
             args = LLVM.Value[extract_value!(B, s, idx - 1) for s in shadowsin]
             if offset != 1
@@ -526,19 +642,32 @@ function newstruct_common(fwd, run, offset, B, orig, gutils, normalR, shadowR, e
             end
             tmp = LLVM.call!(B, orig.called_type, orig.called_operand, args)
             tmp.callconv = orig.callconv
+            if rta_immut
+                any_act = LLVM.ConstantInt(LLVM.Int1Type(), 0)
+                for (k, op) in enumerate(ops)
+                    if !icvs[k]
+                        sh_k = args[ops_base + k]
+                        any_act = or!(B, any_act, icmp!(B, LLVM.IntPredicate.NE, new_from_original(gutils, op), sh_k))
+                    end
+                end
+                tmp = select!(B, any_act, tmp, newval)
+                if idx == 1
+                    API.moveBefore(newval, tmp, B)
+                end
+            end
             shadowres = insert_value!(B, shadowres, tmp, idx - 1)
         end
     end
+
     unsafe_store!(shadowR, shadowres.ref)
     return true
 end
 
-
-function common_newstructv_fwd(offset, B, orig, gutils, normalR, shadowR)
+function common_construct_fwd(is_tuple::Bool, offset, B, orig, gutils, normalR, shadowR)
     enzyme_ctx = enzyme_context()
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
+    API.EnzymeGradientUtilsGetReturnDiffeType(
         gutils,
         orig,
         needsPrimalP,
@@ -551,290 +680,126 @@ function common_newstructv_fwd(offset, B, orig, gutils, normalR, shadowR)
         return true
     end
 
-    if !newstruct_common(true, true, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx) #=run=#
-        origops = orig.arguments
-        ops = origops[(offset + 1):end]
-        abs_partial = [abs_typeof(v, enzyme_ctx, true) for v in ops]
-        icvs = [is_constant_value(gutils, v) for v in ops]
-        emit_error(
-            B,
+    if !newstruct_common(true, is_tuple, true, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx)
+        width = get_width(gutils)
+        sret = generic_setup(
             orig,
-            "Enzyme: Not yet implemented, mixed activity for jl_new_struct constants=" *
-                string(icvs) *
-                " " *
-                string(orig) *
-                " " *
-                string(abs_partial) *
-                " " *
-                string([v for v in origops[(offset + 1):end]]),
+            is_tuple ? runtime_tuple_fwd : runtime_newstruct_fwd,
+            width == 1 ? Any : AnyArray(Int(width)),
+            gutils,
+            is_tuple ? offset + 1 : offset,
+            B,
+            false,
+            enzyme_ctx;
+            firstconst = !is_tuple,
+            endcast = false,
+            firstconst_after_tape = true,
+            runtime_activity = true,
+            strong_zero = false,
+        )
+        shadow = unpack_newstruct_shadow!(B, gutils, orig, sret, width)
+        unsafe_store!(shadowR, shadow.ref)
+    end
+
+    return false
+end
+
+function common_construct_augfwd(is_tuple::Bool, offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool
+    enzyme_ctx = enzyme_context()
+    needsShadowP = Ref{UInt8}(0)
+    needsPrimalP = Ref{UInt8}(0)
+    API.EnzymeGradientUtilsGetReturnDiffeType(
+        gutils,
+        orig,
+        needsPrimalP,
+        needsShadowP,
+        get_mode(gutils),
+    )
+
+    if (is_constant_value(gutils, orig) || needsShadowP[] == 0) &&
+            (is_tuple || is_constant_inst(gutils, orig))
+        return true
+    end
+
+    if !newstruct_common(false, is_tuple, true, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx)
+        width = get_width(gutils)
+        sret = generic_setup(
+            orig,
+            is_tuple ? runtime_tuple_augfwd : runtime_newstruct_augfwd,
+            width == 1 ? Any : AnyArray(Int(width)),
+            gutils,
+            is_tuple ? offset + 1 : offset,
+            B,
+            false,
+            enzyme_ctx;
+            firstconst = !is_tuple,
+            endcast = false,
+            firstconst_after_tape = true,
+            runtime_activity = true,
+            strong_zero = false,
+        )
+        shadow = unpack_newstruct_shadow!(B, gutils, orig, sret, width)
+        unsafe_store!(shadowR, shadow.ref)
+        unsafe_store!(tapeR, sret.ref)
+    end
+
+    return false
+end
+
+function common_construct_rev(is_tuple::Bool, offset, B, orig, gutils, tape)
+    enzyme_ctx = enzyme_context()
+    if is_constant_value(gutils, orig)
+        return nothing
+    end
+    needsShadowP = Ref{UInt8}(0)
+    needsPrimalP = Ref{UInt8}(0)
+    API.EnzymeGradientUtilsGetReturnDiffeType(
+        gutils,
+        orig,
+        needsPrimalP,
+        needsShadowP,
+        API.DEM_ReverseModePrimal,
+    )
+    if needsShadowP[] == 0
+        return nothing
+    end
+
+    if !newstruct_common(false, is_tuple, false, offset, B, orig, gutils, nothing, nothing, enzyme_ctx)
+        @assert tape !== C_NULL
+        tape2 = unpack_batch_tape!(B, tape, get_width(gutils))
+        generic_setup(
+            orig,
+            is_tuple ? runtime_tuple_rev : runtime_newstruct_rev,
+            Nothing,
+            gutils,
+            is_tuple ? offset + 1 : offset,
+            B,
+            true,
+            enzyme_ctx;
+            firstconst = !is_tuple,
+            tape = tape2,
+            firstconst_after_tape = true,
+            runtime_activity = false,
+            strong_zero = false,
         )
     end
 
-    return false
-end
-
-function common_newstructv_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool
-    enzyme_ctx = enzyme_context()
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        get_mode(gutils),
-    )
-
-    if (is_constant_value(gutils, orig) || needsShadowP[] == 0) &&
-            is_constant_inst(gutils, orig)
-        return true
-    end
-
-    if !newstruct_common(false, true, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx) #=run=#
-        normal =
-            (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) :
-            nothing
-        shadow =
-            (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) :
-            nothing
-
-        T_jlvalue = LLVM.StructType(LLVMType[])
-        T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-
-
-        width = get_width(gutils)
-
-        sret = generic_setup(
-            orig,
-            runtime_newstruct_augfwd,
-            width == 1 ? Any : AnyArray(Int(width)),
-            gutils,
-            offset,
-            B,
-            false, enzyme_ctx;
-            firstconst = true,
-            endcast = false,
-            firstconst_after_tape = true,
-            runtime_activity = true,
-            strong_zero = false
-        ) #=start=#
-
-        if width == 1
-            shadow = sret
-        else
-            AT = LLVM.ArrayType(T_prjlvalue, Int(width))
-            llty = convert(LLVMType, AnyArray(Int(width)))
-            cal = sret
-            cal = LLVM.addrspacecast!(B, cal, LLVM.PointerType(T_jlvalue, Derived))
-            cal = LLVM.pointercast!(B, cal, LLVM.PointerType(llty, Derived))
-            ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
-            shadow = LLVM.UndefValue(ST)
-            for i in 1:width
-                gep = LLVM.inbounds_gep!(
-                    B,
-                    AT,
-                    cal,
-                    [LLVM.ConstantInt(0), LLVM.ConstantInt(i - 1)],
-                )
-                ld = LLVM.load!(B, T_prjlvalue, gep)
-                shadow = insert_value!(B, shadow, ld, i - 1)
-            end
-        end
-        unsafe_store!(shadowR, shadow.ref)
-
-        unsafe_store!(tapeR, sret.ref)
-        return false
-    end
-
-    return false
-end
-
-function common_newstructv_rev(offset, B, orig, gutils, tape)
-    enzyme_ctx = enzyme_context()
-    if is_constant_value(gutils, orig)
-        return true
-    end
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        API.DEM_ReverseModePrimal,
-    )
-    needsPrimal = needsPrimalP[] != 0
-    needsShadow = needsShadowP[] != 0
-
-    if !needsShadow
-        return
-    end
-
-    if !newstruct_common(false, false, offset, B, orig, gutils, nothing, nothing, enzyme_ctx) #=shadowR=#
-        @assert tape !== C_NULL
-        width = get_width(gutils)
-        generic_setup(
-            orig,
-            runtime_newstruct_rev,
-            Nothing,
-            gutils,
-            offset,
-            B,
-            true, enzyme_ctx;
-            firstconst = true,
-            tape,
-            firstconst_after_tape = true,
-            runtime_activity = false,
-            strong_zero = false
-        ) #=start=#
-    end
-
     return nothing
 end
 
-function common_f_tuple_fwd(offset, B, orig, gutils, normalR, shadowR)
-    return common_newstructv_fwd(offset, B, orig, gutils, normalR, shadowR)
-end
+common_newstructv_fwd(offset, B, orig, gutils, normalR, shadowR) =
+    common_construct_fwd(false, offset, B, orig, gutils, normalR, shadowR)
+common_newstructv_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool =
+    common_construct_augfwd(false, offset, B, orig, gutils, normalR, shadowR, tapeR)
+common_newstructv_rev(offset, B, orig, gutils, tape) =
+    common_construct_rev(false, offset, B, orig, gutils, tape)
 
-function common_f_tuple_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool
-    enzyme_ctx = enzyme_context()
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        get_mode(gutils),
-    )
-
-    if is_constant_value(gutils, orig) || needsShadowP[] == 0
-        return true
-    end
-
-    if !newstruct_common(false, true, offset, B, orig, gutils, normalR, shadowR, enzyme_ctx) #=run=#
-        normal =
-            (unsafe_load(normalR) != C_NULL) ? LLVM.Instruction(unsafe_load(normalR)) :
-            nothing
-        shadow =
-            (unsafe_load(shadowR) != C_NULL) ? LLVM.Instruction(unsafe_load(shadowR)) :
-            nothing
-
-        T_jlvalue = LLVM.StructType(LLVMType[])
-        T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-
-
-        width = get_width(gutils)
-
-        sret = generic_setup(
-            orig,
-            runtime_tuple_augfwd,
-            width == 1 ? Any : AnyArray(Int(width)),
-            gutils,
-            offset + 1,
-            B,
-            false, enzyme_ctx;
-            endcast = false,
-            runtime_activity = true,
-            strong_zero = false
-        ) #=start=#
-
-        if width == 1
-            shadow = sret
-        else
-            AT = LLVM.ArrayType(T_prjlvalue, Int(width))
-            llty = convert(LLVMType, AnyArray(Int(width)))
-            cal = sret
-            cal = LLVM.addrspacecast!(B, cal, LLVM.PointerType(T_jlvalue, Derived))
-            cal = LLVM.pointercast!(B, cal, LLVM.PointerType(llty, Derived))
-            ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
-            shadow = LLVM.UndefValue(ST)
-            for i in 1:width
-                gep = LLVM.inbounds_gep!(
-                    B,
-                    AT,
-                    cal,
-                    [LLVM.ConstantInt(0), LLVM.ConstantInt(i - 1)],
-                )
-                ld = LLVM.load!(B, T_prjlvalue, gep)
-                shadow = insert_value!(B, shadow, ld, i - 1)
-            end
-        end
-        unsafe_store!(shadowR, shadow.ref)
-
-        unsafe_store!(tapeR, sret.ref)
-
-    end
-    return false
-end
-
-function common_f_tuple_rev(offset, B, orig, gutils, tape)
-    enzyme_ctx = enzyme_context()
-    needsShadowP = Ref{UInt8}(0)
-    needsPrimalP = Ref{UInt8}(0)
-    activep = API.EnzymeGradientUtilsGetReturnDiffeType(
-        gutils,
-        orig,
-        needsPrimalP,
-        needsShadowP,
-        API.DEM_ReverseModePrimal,
-    )
-    needsPrimal = needsPrimalP[] != 0
-    needsShadow = needsShadowP[] != 0
-
-    if !needsShadow
-        return
-    end
-
-    if is_constant_value(gutils, orig)
-        return true
-    end
-
-    if !newstruct_common(false, false, offset, B, orig, gutils, nothing, nothing, enzyme_ctx) #=shadowR=#
-        @assert tape !== C_NULL
-        width = get_width(gutils)
-        tape2 = if width != 1
-            res = LLVM.Value[]
-
-            T_jlvalue = LLVM.StructType(LLVMType[])
-            T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
-
-            AT = LLVM.ArrayType(T_prjlvalue, Int(width))
-            llty = convert(LLVMType, AnyArray(Int(width)))
-            cal = tape
-            cal = LLVM.addrspacecast!(B, cal, LLVM.PointerType(T_jlvalue, Derived))
-            cal = LLVM.pointercast!(B, cal, LLVM.PointerType(llty, Derived))
-            ST = LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type))
-
-            for i in 1:width
-                gep = LLVM.inbounds_gep!(
-                    B,
-                    AT,
-                    cal,
-                    [LLVM.ConstantInt(0), LLVM.ConstantInt(i - 1)],
-                )
-                ld = LLVM.load!(B, T_prjlvalue, gep)
-                push!(res, ld)
-            end
-            res
-        else
-            tape
-        end
-        generic_setup(
-            orig,
-            runtime_tuple_rev,
-            Nothing,
-            gutils,
-            offset + 1,
-            B,
-            true, enzyme_ctx;
-            tape = tape2,
-            runtime_activity = false,
-            strong_zero = false
-        ) #=start=#
-    end
-    return nothing
-end
+common_f_tuple_fwd(offset, B, orig, gutils, normalR, shadowR) =
+    common_construct_fwd(true, offset, B, orig, gutils, normalR, shadowR)
+common_f_tuple_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)::Bool =
+    common_construct_augfwd(true, offset, B, orig, gutils, normalR, shadowR, tapeR)
+common_f_tuple_rev(offset, B, orig, gutils, tape) =
+    common_construct_rev(true, offset, B, orig, gutils, tape)
 
 
 @register_fwd function f_tuple_fwd(B, orig, gutils, normalR, shadowR)
@@ -864,6 +829,7 @@ end
 end
 
 @register_fwd function new_structt_fwd(B, orig, gutils, normalR, shadowR)
+    enzyme_ctx = enzyme_context()
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
     activep = API.EnzymeGradientUtilsGetReturnDiffeType(
@@ -882,13 +848,25 @@ end
     width = get_width(gutils)
 
     @assert is_constant_value(gutils, orig.operands[1])
-    if is_constant_value(gutils, orig.operands[2])
-        emit_error(
-            B,
+    if is_constant_value(gutils, orig.operands[2]) || get_runtime_activity(gutils)
+        sret = generic_setup(
             orig,
-            "Enzyme: Not yet implemented, mixed activity for jl_new_struct_t" *
-                string(orig),
+            runtime_newstructt_fwd,
+            width == 1 ? Any : AnyArray(Int(width)),
+            gutils,
+            1,
+            B,
+            false,
+            enzyme_ctx;
+            firstconst = true,
+            endcast = false,
+            firstconst_after_tape = true,
+            runtime_activity = true,
+            strong_zero = false,
         )
+        shadowres = unpack_newstruct_shadow!(B, gutils, orig, sret, width)
+        unsafe_store!(shadowR, shadowres.ref)
+        return false
     end
 
     shadowsin = invert_pointer(gutils, orig.operands[2], B)
@@ -933,44 +911,50 @@ end
     width = get_width(gutils)
 
     @assert is_constant_value(gutils, orig.operands[1])
-    if is_constant_value(gutils, orig.operands[2])
-        emit_error(
-            B,
+    if is_constant_value(gutils, orig.operands[2]) || get_runtime_activity(gutils)
+        sret = generic_setup(
             orig,
-            "Enzyme: Not yet implemented, mixed activity for jl_new_struct_t" *
-                string(orig),
+            runtime_newstructt_augfwd,
+            width == 1 ? Any : AnyArray(Int(width)),
+            gutils,
+            1,
+            B,
+            false,
+            enzyme_ctx;
+            firstconst = true,
+            endcast = false,
+            firstconst_after_tape = true,
+            runtime_activity = true,
+            strong_zero = false,
         )
-    end
-
-    shadowsin = invert_pointer(gutils, orig.operands[2], B)
-    if width == 1
-        vals = [new_from_original(gutils, orig.operands[1]), val_from_byref_if_mixed(B, gutils, orig.operands[2], shadowsin, enzyme_ctx)]
-        shadowres = LLVM.call!(B, orig.called_type, orig.called_operand, vals)
-        shadowres.callconv = orig.callconv
-        shadowres = byref_from_val_if_mixed(B, shadowres, enzyme_ctx)
+        shadowres = unpack_newstruct_shadow!(B, gutils, orig, sret, width)
     else
-        shadowres =
-            UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
-        for idx in 1:width
-            vals = [
-                new_from_original(gutils, orig.operands[1]),
-                val_from_byref_if_mixed(B, gutils, orig.operands[2], extract_value!(B, shadowsin, idx - 1), enzyme_ctx),
-            ]
-            tmp = LLVM.call!(B, orig.called_type, orig.called_operand, vals)
-            tmp.callconv = orig.callconv
-            tmp = byref_from_val_if_mixed(B, tmp, enzyme_ctx)
-            shadowres = insert_value!(B, shadowres, tmp, idx - 1)
+        shadowsin = invert_pointer(gutils, orig.operands[2], B)
+        if width == 1
+            vals = [new_from_original(gutils, orig.operands[1]), val_from_byref_if_mixed(B, gutils, orig.operands[2], shadowsin, enzyme_ctx)]
+            shadowres = LLVM.call!(B, orig.called_type, orig.called_operand, vals)
+            shadowres.callconv = orig.callconv
+            shadowres = byref_from_val_if_mixed(B, shadowres, enzyme_ctx)
+        else
+            shadowres =
+                UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
+            for idx in 1:width
+                vals = [
+                    new_from_original(gutils, orig.operands[1]),
+                    val_from_byref_if_mixed(B, gutils, orig.operands[2], extract_value!(B, shadowsin, idx - 1), enzyme_ctx),
+                ]
+                tmp = LLVM.call!(B, orig.called_type, orig.called_operand, vals)
+                tmp.callconv = orig.callconv
+                tmp = byref_from_val_if_mixed(B, tmp, enzyme_ctx)
+                shadowres = insert_value!(B, shadowres, tmp, idx - 1)
+            end
         end
     end
     unsafe_store!(shadowR, shadowres.ref)
 
-    legal, TT, _ = abs_typeof(orig, enzyme_ctx)
-    if !legal
-        unsafe_store!(tapeR, shadowres.ref)
-    else
-        @assert legal
-        world = enzyme_world()
-        if !guaranteed_nonactive(TT, world)
+    if !is_constant_value(gutils, orig.operands[2])
+        legal, TT, _ = abs_typeof(orig, enzyme_ctx)
+        if !legal || !guaranteed_nonactive(TT, enzyme_world())
             unsafe_store!(tapeR, shadowres.ref)
         end
     end
@@ -993,67 +977,67 @@ end
     end
 end
 
-@generated function runtime_newstructt_rev(::Val{Width}, origres::Type{OR}, revres0::RR0, revarg0::RA0, args::Vararg{Any, N}) where {Width, OR, RR0, RA0, N}
+@generated function runtime_newstructt_rev(::Val{RuntimeActivity}, ::Val{Width}, origres::Type{OR}, revres0::RR0, revarg0::RA0, args::Vararg{Any, N}) where {RuntimeActivity, Width, OR, RR0, RA0, N}
     exprs = Expr[]
     for i in 1:Width
-        dres = if i == 1
-            :revres0
-        else
-            :(args[$(2 * (i - 2) + 1)])
+        dres = i == 1 ? :revres0 : :(args[$(2 * (i - 2) + 1)])
+        darg = i == 1 ? :revarg0 : :(args[$(2 * (i - 2) + 2)])
+        if OR <: Base.RefValue
+            continue
         end
-        darg = if i == 1
-            :revarg0
-        else
-            :(args[$(2 * (i - 2) + 1 + 1)])
+        accum_or_err = quote
+            if $darg isa Base.RefValue
+                tmparg = $darg[]
+                tmpres = $dres[]
+                $darg[] = recursive_tuple(Val(length(tmparg)), tmparg, tmpres)
+            else
+                error(
+                    "Enzyme Mutability Error: Cannot accumulate in place to immutable value " *
+                        string($darg),
+                )
+            end
         end
-        if OR == Nothing
+        if RuntimeActivity
             push!(
-                exprs, quote
-                    @assert $dres isa Base.RefValue
-                    if $darg isa Base.RefValue
+                exprs,
+                quote
+                    if $dres isa Base.RefValue && $darg isa Base.RefValue
                         tmparg = $darg[]
                         tmpres = $dres[]
                         $darg[] = recursive_tuple(Val(length(tmparg)), tmparg, tmpres)
-                    else
-                        error(
-                            "Enzyme Mutability Error: Cannot accumulate in place to immutable value " *
-                                string($darg),
-                        )
                     end
-                end
+                end,
             )
-        elseif OR <: Base.RefValue
+        elseif OR == Nothing
+            push!(
+                exprs,
+                quote
+                    @assert $dres isa Base.RefValue
+                    $accum_or_err
+                end,
+            )
         else
             push!(
-                exprs, quote
+                exprs,
+                quote
                     if $dres isa Base.RefValue
-                        if $darg isa Base.RefValue
-                            tmparg = $darg[]
-                            tmpres = $dres[]
-                            $darg[] = recursive_tuple(Val(length(tmparg)), tmparg, tmpres)
-                        else
-                            error(
-                                "Enzyme Mutability Error: Cannot accumulate in place to immutable value " *
-                                    string($darg),
-                            )
-                        end
+                        $accum_or_err
                     end
-                end
+                end,
             )
         end
     end
-    expr = quote
+    return quote
         Base.@_inline_meta
         $(exprs...)
         return nothing
     end
-    return expr
 end
 
 @register_rev function new_structt_rev(B, orig, gutils, tape)
     enzyme_ctx = enzyme_context()
-    if is_constant_value(gutils, orig)
-        return true
+    if is_constant_value(gutils, orig) || is_constant_value(gutils, orig.operands[2])
+        return nothing
     end
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
@@ -1064,7 +1048,6 @@ end
         needsShadowP,
         API.DEM_ReverseModePrimal,
     )
-    needsPrimal = needsPrimalP[] != 0
     needsShadow = needsShadowP[] != 0
 
     if !needsShadow
@@ -1074,18 +1057,12 @@ end
     width = get_width(gutils)
 
     legal, TT, _ = abs_typeof(orig, enzyme_ctx)
-    torun = false
-    if legal
-        @assert legal
-        world = enzyme_world()
-        torun = !guaranteed_nonactive(TT, world)
-    else
-        torun = true
-    end
+    torun = !legal || !guaranteed_nonactive(TT, enzyme_world())
 
     if torun
         vals = LLVM.Value[
             unsafe_to_llvm(B, runtime_newstructt_rev),
+            unsafe_to_llvm(B, Val(get_runtime_activity(gutils))),
             unsafe_to_llvm(B, Val(Int(width))),
         ]
 
@@ -1096,13 +1073,18 @@ end
         end
 
         shadowsin = lookup_value(gutils, invert_pointer(gutils, orig.operands[2], B), B)
+        prim_tup = get_runtime_activity(gutils) ? lookup_value(gutils, new_from_original(gutils, orig.operands[2]), B) : nothing
+        null_jl = get_runtime_activity(gutils) ? unsafe_to_llvm(B, nothing) : nothing
         if width == 1
             push!(vals, tape)
-            push!(vals, shadowsin)
+            darg = get_runtime_activity(gutils) ? select!(B, icmp!(B, LLVM.IntPredicate.EQ, shadowsin, prim_tup), null_jl, shadowsin) : shadowsin
+            push!(vals, darg)
         else
             for i in 1:width
                 push!(vals, extract_value!(B, tape, i - 1))
-                push!(vals, extract_value!(B, shadowsin, i - 1))
+                sh_i = extract_value!(B, shadowsin, i - 1)
+                darg = get_runtime_activity(gutils) ? select!(B, icmp!(B, LLVM.IntPredicate.EQ, sh_i, prim_tup), null_jl, sh_i) : sh_i
+                push!(vals, darg)
             end
         end
         emit_apply_generic!(B, vals)
