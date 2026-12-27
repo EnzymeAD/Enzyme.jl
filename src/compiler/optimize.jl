@@ -27,6 +27,7 @@ EnzymeAttributorPass() = ModulePass("enzyme_attributor", enzyme_attributor_pass!
 ReinsertGCMarkerPass() = FunctionPass("reinsert_gcmarker", reinsert_gcmarker_pass!; required = true)
 RestoreAllocaType() = FunctionPass("restore_alloca_type", restore_alloca_type!)
 SafeAtomicToRegularStorePass() = FunctionPass("safe_atomic_to_regular_store", safe_atomic_to_regular_store!)
+SplitByRefAllocaArgsPass() = FunctionPass("split_byref_alloca_args", split_byref_alloca_args!)
 Addr13NoAliasPass() = ModulePass("addr13_noalias", addr13NoAlias)
 RemoveAlwaysInlineRootsPass() = ModulePass("remove_alwaysinline_roots", remove_alwaysinline_roots!)
 
@@ -74,6 +75,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         register!(pb, Addr13NoAliasPass())
         register!(pb, RestoreAllocaType())
         register!(pb, RemoveAlwaysInlineRootsPass())
+        register!(pb, SplitByRefAllocaArgsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -89,6 +91,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             end
             add!(mpm, CPUFeaturesPass())
             add!(mpm, FunctionPassManager()) do fpm
+                add!(fpm, SplitByRefAllocaArgsPass())
                 add!(fpm, SROAPass())
                 add!(fpm, MemCpyOptPass())
             end
@@ -137,6 +140,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             registerEnzymeAndPassPipeline!(pb)
             register!(pb, RestoreAllocaType())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
+            register!(pb, SplitByRefAllocaArgsPass())
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
                 add!(aam, TypeBasedAA())
@@ -149,6 +153,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     add!(fpm, InstCombinePass())
                     add!(fpm, JLInstSimplifyPass())
                     add!(fpm, SimplifyCFGPass())
+                    add!(fpm, SplitByRefAllocaArgsPass())
                     add!(fpm, SROAPass())
                     add!(fpm, InstCombinePass())
                     add!(fpm, JLInstSimplifyPass())
