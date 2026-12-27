@@ -567,11 +567,14 @@ function declare_ntuple_type!(mod::LLVM.Module)
     T_size = convert(LLVMType, Int)
     FT = LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_size])
     # The result depends only on the arguments and is interned, so the call can be
-    # treated as readnone, which also lets LLVM CSE it and hoist it out of loops.
+    # treated as readnone + willreturn + nosync, which lets LLVM DCE unused calls,
+    # CSE duplicates, and hoist calls out of loops.
     fn, _ = get_function!(
         mod, "julia.enzyme.ntuple_type", FT,
         LLVM.Attribute[
             EnumAttribute(:nounwind),
+            EnumAttribute(:willreturn),
+            EnumAttribute(:nosync),
             StringAttribute("enzyme_inactive"),
             StringAttribute("enzyme_no_escaping_allocation"),
         ];
@@ -599,6 +602,20 @@ function define_ntuple_type!(mod::LLVM.Module)
     haskey(mod.functions, "julia.enzyme.ntuple_type") || return
     fn = mod.functions["julia.enzyme.ntuple_type"]
     isempty(fn.blocks) || return
+
+    # Drop any calls whose result is already unused (e.g. in reverse passes whose
+    # tape allocation was replaced or removed) before giving the function a body
+    # containing runtime calls.
+    for u in collect(fn.uses)
+        ci = u.user
+        if ci isa LLVM.CallInst && LLVM.called_operand(ci) == fn && isempty(ci.uses)
+            erase!(ci)
+        end
+    end
+    if isempty(fn.uses)
+        eraseInst(mod, fn)
+        return
+    end
 
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
