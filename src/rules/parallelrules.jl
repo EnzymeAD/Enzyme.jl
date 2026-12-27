@@ -506,7 +506,11 @@ end
     position!(alloctx, LLVM.at_end(LLVM.BasicBlock(API.EnzymeGradientUtilsAllocationBlock(gutils))))
     ll_th = convert(LLVMType, thunkTy)
     al = alloca!(alloctx, ll_th)
-    al = addrspacecast!(B, al, LLVM.PointerType(ll_th, Tracked))
+    # The thunk is on the stack, and no object of the GC: its address must not be a tracked
+    # pointer on the way. Julia's GC lowering roots a tracked pointer that is live across a
+    # call, and the GC then reads the stack as an object. Optimization folds two casts into
+    # one, but Julia compiles the thunks of the `InlineABI` without it at `-O0`, and always
+    # while it generates an image.
     al = addrspacecast!(B, al, LLVM.PointerType(ll_th, Derived))
     push!(vals, al)
     @assert inline_roots_type(thunkTy) == 0
