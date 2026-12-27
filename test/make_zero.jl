@@ -973,6 +973,19 @@ mutable struct MutHolderLateMakeZero
     v::Vector{Float64}
 end
 
+struct LateInactiveImmutStruct
+    x::Float64
+end
+
+struct LateInactiveImmutField
+    x::Float64
+end
+
+struct ImmutWithLateField
+    f::LateInactiveImmutField
+    y::Float64
+end
+
 mutable struct CustomIdSetVector
     data::Vector{Float64}
     calls::Int
@@ -1319,6 +1332,67 @@ end
 
         mhz2 = Base.invokelatest(Enzyme.make_zero, mh)
         @test mhz2 !== mh && mhz2.f === f && mhz2.v == [0.0] && mhz2.v !== mh.v
+    end
+end
+
+@testset "generated make_zero_immutable! zero allocations and backedges" begin
+    @testset "zero allocations through make_zero!" begin
+        mw = MutableWrapper(BitsMakeZeroStruct(3.5, 42, 1.0 + 2.0im))
+        @test _allocs_of(Enzyme.make_zero!, mw) == 0
+        mw.x = BitsMakeZeroStruct(5.0, 99, 2.0 + 3.0im)
+        Enzyme.make_zero!(mw)
+        @test mw.x === BitsMakeZeroStruct(0.0, 99, 0.0 + 0.0im)
+
+        v = [1.0, 2.0]
+        mdw = MutableWrapper(DualWrapper(3.0, v))
+        @test _allocs_of(Enzyme.make_zero!, mdw) == 0
+        mdw.x = DualWrapper(4.0, v)
+        v .= 5.0
+        Enzyme.make_zero!(mdw)
+        @test mdw.x.x == 0.0 && mdw.x.y === v && v == [0.0, 0.0]
+
+        mnt = MutableWrapper((a = 2.0, b = v, c = "abc"))
+        @test _allocs_of(Enzyme.make_zero!, mnt) == 0
+        mnt.x = (a = 3.0, b = v, c = "abc")
+        v .= 6.0
+        Enzyme.make_zero!(mnt)
+        @test mnt.x.a == 0.0 && mnt.x.b === v && v == [0.0, 0.0] && mnt.x.c == "abc"
+
+        vs = [BitsMakeZeroStruct(1.0, i, 2.0im) for i in 1:8]
+        @test _allocs_of(Enzyme.make_zero!, vs) == 0
+        vs[1] = BitsMakeZeroStruct(3.0, 1, 4.0im)
+        Enzyme.make_zero!(vs)
+        @test all(i -> vs[i] === BitsMakeZeroStruct(0.0, i, 0.0im), 1:8)
+
+        # Incomplete immutable struct with trailing #undef inside mutable wrapper
+        inc_v = [1.0, 2.0]
+        minc = MutableWrapper(Incomplete("a", 2.0, inc_v))
+        minc.x = Incomplete("a", 3.0, inc_v)
+        inc_v .= 4.0
+        Enzyme.make_zero!(minc)
+        @test minc.x == Incomplete("a", 0.0, [0.0, 0.0]) && minc.x.w === inc_v
+        @test !isdefined(minc.x, :z)
+    end
+
+    @testset "world-age invalidation of make_zero_immutable! activity backedges" begin
+        ms = MutableWrapper(LateInactiveImmutStruct(3.0))
+        Enzyme.make_zero!(ms)
+        @test ms.x.x == 0.0
+
+        mf = MutableWrapper(ImmutWithLateField(LateInactiveImmutField(2.0), 4.0))
+        Enzyme.make_zero!(mf)
+        @test mf.x.f.x == 0.0 && mf.x.y == 0.0
+
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveImmutStruct}) = true
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveImmutField}) = true
+
+        ms.x = LateInactiveImmutStruct(5.0)
+        Base.invokelatest(Enzyme.make_zero!, ms)
+        @test ms.x.x == 5.0
+
+        mf.x = ImmutWithLateField(LateInactiveImmutField(6.0), 7.0)
+        Base.invokelatest(Enzyme.make_zero!, mf)
+        @test mf.x.f.x == 6.0 && mf.x.y == 0.0
     end
 end
 
