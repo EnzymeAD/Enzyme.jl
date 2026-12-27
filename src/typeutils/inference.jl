@@ -17,6 +17,44 @@ function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodI
     return Enzyme._invoke_current_world(_return_type_impl, interp, mi)::Type
 end
 
+function _infer_dynamic_sig(
+        interp::Core.Compiler.AbstractInterpreter,
+        @nospecialize(sig::DataType),
+    )::Union{Nothing, DataType}
+    mt = Core.Compiler.method_table(interp)
+    limit = Core.Compiler.InferenceParams(interp).max_methods
+    result = Core.Compiler.findall(sig, mt; limit)
+    (result === nothing || result === missing) && return nothing
+    matches = @static isdefined(Core.Compiler, :MethodMatchResult) ? result.matches : result
+    matches.valid_worlds.max_world == typemax(UInt) || return nothing
+    rt = Union{}
+    for m in matches.matches
+        match = m::Core.MethodMatch
+        mi = Core.Compiler.specialize_method(match.method, match.spec_types, match.sparams)::Core.MethodInstance
+        ty = _return_type_impl(interp, mi)
+        ty === Union{} && continue
+        if !(ty isa DataType && Base.isconcretetype(ty)) || (rt !== Union{} && rt !== ty)
+            return nothing
+        end
+        rt = ty
+    end
+    return (rt isa DataType && Base.isconcretetype(rt)) ? rt : nothing
+end
+
+"""
+    infer_dynamic_sig(interp, sig) -> Union{Nothing, DataType}
+
+If `sig` matches at most `InferenceParams(interp).max_methods` methods in `interp`'s
+method table (and the match set is still current), and every non-throwing match infers
+to the same concrete `DataType`, return that type; otherwise return `nothing`.
+"""
+function infer_dynamic_sig(
+        interp::Core.Compiler.AbstractInterpreter,
+        @nospecialize(sig::DataType),
+    )::Union{Nothing, DataType}
+    return Enzyme._invoke_current_world(_infer_dynamic_sig, interp, sig)::Union{Nothing, DataType}
+end
+
 function primal_interp_world(
         @nospecialize(::ReverseMode),
         world::UInt

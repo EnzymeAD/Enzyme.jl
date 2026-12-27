@@ -1272,3 +1272,183 @@ end
     @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(1.5)), Active(3.0)) == ((nothing, 3.0),)
     @test autodiff(Forward, absint_dynamic_typeof_any, Const(Ref{Any}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
 end
+
+struct AbsintBigSrc
+    head::NTuple{64, Float64}
+    tail_vec::Vector{Float64}
+    tail_int::Int
+end
+
+function absint_apply_template(src, template)
+    if template isa UnitRange{Int}
+        return collect(src.head[template])
+    elseif template isa Val{:vec}
+        return src.tail_vec .+ src.tail_int
+    else
+        throw(MethodError(absint_apply_template, (src, template)))
+    end
+end
+
+function absint_bigsrc_loss(t)
+    src = AbsintBigSrc(Tuple(t[1] .* collect(1:64)), [2.0 * t[1]], length(t))
+    return sum(mapreduce(Base.Fix1(absint_apply_template, src), vcat, (1:4, Val(:vec))))
+end
+
+function absint_bigsrc_direct_loss(t)
+    src = AbsintBigSrc(Tuple(t[1] .* collect(1:64)), [2.0 * t[1]], length(t))
+    return src.head[1] + src.head[4] + src.tail_vec[1] + src.tail_int
+end
+
+# Exceeds Julia's default `max_methods` (3), so Julia infers `Any` for `Any` input.
+absint_many_f64(x::Int) = Float64(x)
+absint_many_f64(x::Float64) = x
+absint_many_f64(x::Float32) = Float64(x)
+absint_many_f64(x::Int32) = Float64(x)
+absint_many_f64(x::UInt8) = Float64(x)
+
+absint_one_f64(x) = Float64(x)::Float64
+@inline absint_hide_callee(x) = Base.inferencebarrier(x)
+
+function absint_dyn_setindex_float64(z::Vector{Float64}, out::Vector{Float32})
+    @inbounds out[1] = Float64(Base.inferencebarrier(z[1]))
+    return nothing
+end
+
+function absint_dyn_setindex_many(z::Vector{Float64}, out::Vector{Float32})
+    @inbounds out[1] = absint_many_f64(Base.inferencebarrier(z[1]))
+    return nothing
+end
+
+function absint_dyn_setindex_hidden(z::Vector{Float64}, out::Vector{Float32})
+    f = absint_hide_callee(absint_one_f64)
+    @inbounds out[1] = f(z[1])
+    return nothing
+end
+
+@noinline function absint_dyn_store_f32!(out::Vector{Float32}, @nospecialize(y))
+    @inbounds out[1] = y
+    return nothing
+end
+
+function absint_dyn_interproc_arg(z::Vector{Float64}, out::Vector{Float32})
+    f = absint_hide_callee(absint_one_f64)
+    absint_dyn_store_f32!(out, f(z[1]))
+    return nothing
+end
+
+@noinline function absint_dyn_return_any(x::Float64)
+    f = absint_hide_callee(absint_one_f64)
+    return f(x)
+end
+
+function absint_dyn_interproc_ret(z::Vector{Float64}, out::Vector{Float32})
+    @inbounds out[1] = absint_dyn_return_any(z[1])
+    return nothing
+end
+
+absint_dyn_inval_fn(x) = 1
+@noinline absint_dyn_add_out!(out::Vector{Float64}, y) = (@inbounds out[1] += y; nothing)
+function absint_dyn_inval_caller(z::Vector{Float64}, out::Vector{Float64})
+    f = absint_hide_callee(absint_dyn_inval_fn)
+    absint_dyn_add_out!(out, f(z[1]))
+    return nothing
+end
+
+@testset "Absint return type of dynamic calls with a constant callee" begin
+    # `AbsintBigSrc(...)` is dispatched dynamically since `Tuple(...)` has no
+    # inferable length; inference proves its concrete return type so fields past
+    # `MaxTypeOffset` (such as `tail_int` at offset 520) are typed from its layout.
+    @test Enzyme.gradient(set_runtime_activity(Reverse), Const(absint_bigsrc_loss), [0.5])[1] ≈ [12.0]
+    @test Enzyme.gradient(set_runtime_activity(Forward), Const(absint_bigsrc_direct_loss), [0.5])[1] ≈ [7.0]
+    @test Enzyme.gradient(set_runtime_activity(Reverse), Const(absint_bigsrc_direct_loss), [0.5])[1] ≈ [7.0]
+
+    # Dynamic calls whose result is wider in Julia's own IR (`> max_methods`,
+    # LLVM-only constant callee, or `Any`-typed interprocedural call/return)
+    # must not be over-typed into contradicting dead union-split paths.
+    for fn in (
+            absint_dyn_setindex_float64,
+            absint_dyn_setindex_many,
+            absint_dyn_setindex_hidden,
+            absint_dyn_interproc_arg,
+            absint_dyn_interproc_ret,
+        )
+        z = [2.0]
+        dz = [0.0]
+        out = Float32[0]
+        dout = Float32[1]
+        autodiff(Reverse, fn, Const, Duplicated(z, dz), Duplicated(out, dout))
+        @test dz ≈ [1.0]
+    end
+
+    # Adding a new method must invalidate a thunk that relied on inferring a
+    # dynamic call's concrete return type.
+    let z = [3.0], dz = [0.0], out = [0.0], dout = [1.0]
+        autodiff(set_runtime_activity(Reverse), absint_dyn_inval_caller, Const, Duplicated(z, dz), Duplicated(out, dout))
+        @test out == [1.0]
+        @test dz == [0.0]
+    end
+    @eval absint_dyn_inval_fn(x::Float64) = 2.0 * x
+    let z = [3.0], dz = [0.0], out = [0.0], dout = [1.0]
+        autodiff(set_runtime_activity(Reverse), absint_dyn_inval_caller, Const, Duplicated(z, dz), Duplicated(out, dout))
+        @test out == [6.0]
+        @test dz ≈ [2.0]
+    end
+
+    # Direct unit checks on `abs_typeof` for `julia.call` and `callconv == 37`.
+    LLVM.Context() do ctx
+        mod = LLVM.Module("dyn_call_rt_test")
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_fnptr = LLVM.PointerType(LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]; vararg = true))
+        julia_call = LLVM.Function(mod, "julia.call", LLVM.FunctionType(T_prjlvalue, [T_fnptr, T_prjlvalue]; vararg = true))
+        apply_generic = LLVM.Function(mod, "ijl_apply_generic", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]; vararg = true))
+        jl_typeof = LLVM.Function(mod, "julia.typeof", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue]))
+        f = LLVM.Function(mod, "entry", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue]))
+        unknown = only(f.parameters)
+        bb = LLVM.BasicBlock(f, "entry")
+
+        world = Base.get_world_counter()
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+        enzyme_ctx.interp = Enzyme.Compiler.primal_interp_world(Reverse, world)
+
+        function add_inserted(idx, val)
+            gv = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_inserted\$$idx", 10)
+            enzyme_ctx.inserted_values["inserted\$$idx"] = val
+            return gv
+        end
+
+        gv_bigsrc = add_inserted(1, AbsintBigSrc)
+        gv_f64 = add_inserted(2, Float64)
+        gv_len = add_inserted(3, length)
+        gv_typeof = add_inserted(4, typeof)
+        gv_one = add_inserted(5, absint_one_f64)
+
+        jc_ft = LLVM.function_type(julia_call)
+        ag_ft = LLVM.function_type(apply_generic)
+        to_ft = LLVM.function_type(jl_typeof)
+
+        calls = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(bb))
+            c_bigsrc = LLVM.call!(B, jc_ft, julia_call, [apply_generic, gv_bigsrc, unknown, unknown, unknown])
+            c_cc37 = LLVM.call!(B, ag_ft, apply_generic, [gv_bigsrc, unknown, unknown, unknown])
+            c_cc37.callconv = 37
+            c_f64 = LLVM.call!(B, jc_ft, julia_call, [apply_generic, gv_f64, unknown])
+            c_len = LLVM.call!(B, jc_ft, julia_call, [apply_generic, gv_len, unknown])
+            c_typeof = LLVM.call!(B, jc_ft, julia_call, [apply_generic, gv_typeof, unknown])
+            c_checked = LLVM.call!(B, jc_ft, julia_call, [apply_generic, gv_one, unknown])
+            LLVM.call!(B, to_ft, jl_typeof, [c_checked])
+            LLVM.ret!(B)
+            (; c_bigsrc, c_cc37, c_f64, c_len, c_typeof, c_checked)
+        end
+
+        @test Enzyme.Compiler.abs_typeof(calls.c_bigsrc, enzyme_ctx) == (true, AbsintBigSrc, GPUCompiler.MUT_REF)
+        @test Enzyme.Compiler.abs_typeof(calls.c_cc37, enzyme_ctx) == (true, AbsintBigSrc, GPUCompiler.MUT_REF)
+        @test Enzyme.Compiler.abs_typeof(calls.c_f64, enzyme_ctx) == (false, nothing, nothing)
+        @test Enzyme.Compiler.abs_typeof(calls.c_len, enzyme_ctx) == (false, nothing, nothing)
+        @test Enzyme.Compiler.abs_typeof(calls.c_typeof, enzyme_ctx) == (false, nothing, nothing)
+        @test Enzyme.Compiler.abs_typeof(calls.c_checked, enzyme_ctx) == (false, nothing, nothing)
+        @test !isempty(enzyme_ctx.edges)
+
+        LLVM.dispose(mod)
+    end
+end

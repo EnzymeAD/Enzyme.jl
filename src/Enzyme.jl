@@ -179,6 +179,11 @@ mutable struct EnzymeContext
     # `@cfunction` callbacks so they stay in the compiler's world (e.g. a `FrozenWorld` or
     # a generator's `primary_world`) rather than jumping to the latest world.
     compiler_world::UInt
+    # The compilation's interpreter, bound once early optimization finishes so `abs_typeof`
+    # can infer concrete return types of constant-callee dynamic calls using the job's
+    # mode, world, and method table; results are memoized by `(Core.Typeof(F), nargs)`.
+    interp::Union{Nothing, Core.Compiler.AbstractInterpreter}
+    dynamic_call_rt::IdDict{Any, Dict{Int, Union{Nothing, DataType}}}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -192,7 +197,9 @@ mutable struct EnzymeContext
         Any[],
         true,
         Base.IdSet{Any}(),
-        ccall(:jl_get_tls_world_age, UInt, ())
+        ccall(:jl_get_tls_world_age, UInt, ()),
+        nothing,
+        IdDict{Any, Dict{Int, Union{Nothing, DataType}}}(),
     )
 end
 
