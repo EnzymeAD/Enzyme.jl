@@ -1918,8 +1918,8 @@ end
         tag_offset::Int    # -1 for top-level Memory{Union{...}}, >= 0 for inline union field
         saved_slot::Int    # 0 if no src tag needed in rev, else 1-based slot in saved_tag_offsets
         restore_slot::Int  # 1-based slot in restore_tag_offsets (for restoring d_dest tags in rev)
-        # (tag_byte, branch_floats, sub_unions)
-        branches::Vector{Tuple{UInt8, Vector{Tuple{Int, DataType}}, Vector{GMUnionGroup}}}
+        # (tag_byte, branch_floats, branch_raw_ptrs, sub_unions)
+        branches::Vector{Tuple{UInt8, Vector{Tuple{Int, DataType}}, Vector{Int}, Vector{GMUnionGroup}}}
     end
 
     struct GenericMemoryElemLayout
@@ -1927,6 +1927,8 @@ end
         is_boxed::Bool
         is_outer_union::Bool
         ptr_offsets::Vector{Int}
+        raw_ptr_offsets::Vector{Int}
+        memref_offsets::Vector{Tuple{Int, Int}}
         static_floats::Vector{Tuple{Int, DataType}}
         unions::Vector{GMUnionGroup}
         saved_tag_offsets::Vector{Int}
@@ -1952,7 +1954,13 @@ end
     end
 
     gm_group_has_floats(grp::GMUnionGroup) =
-        any(b -> !isempty(b[2]) || any(gm_group_has_floats, b[3]), grp.branches)
+        any(b -> !isempty(b[2]) || any(gm_group_has_floats, b[4]), grp.branches)
+
+    gm_group_has_raw_ptrs(grp::GMUnionGroup) =
+        any(b -> !isempty(b[3]) || any(gm_group_has_raw_ptrs, b[4]), grp.branches)
+
+    gm_has_inline_ptrs(layout::GenericMemoryElemLayout) =
+        !isempty(layout.ptr_offsets) || !isempty(layout.raw_ptr_offsets) || !isempty(layout.memref_offsets)
 
     gm_has_rev_floats(layout::GenericMemoryElemLayout) =
         !isempty(layout.static_floats) || !isempty(layout.saved_tag_offsets)
@@ -1973,12 +1981,19 @@ end
             outer_elsz::Int,
             floats::Vector{Tuple{Int, DataType}},
             ptrs::Vector{Int},
+            raw_ptrs::Vector{Int},
+            memrefs::Vector{Tuple{Int, Int}},
             unions::Vector{GMUnionGroup},
             saved_tag_offsets::Vector{Int},
             restore_tag_offsets::Vector{Int},
         )
         if gm_is_ieee_float(T)
             push!(floats, (base_offset, T::DataType))
+            return nothing
+        end
+
+        if T <: Ptr || T <: Core.LLVMPtr
+            push!(raw_ptrs, base_offset)
             return nothing
         end
 
@@ -1989,23 +2004,30 @@ end
             members = Base.uniontypes(T)
 
             branch_floats = Vector{Vector{Tuple{Int, DataType}}}(undef, length(members))
+            branch_raw_ptrs = Vector{Vector{Int}}(undef, length(members))
             branch_unions = Vector{Vector{GMUnionGroup}}(undef, length(members))
             for (idx, Tm) in enumerate(members)
                 mf = Tuple{Int, DataType}[]
-                mp = Int[] # always empty for isbitsunion members
+                mp = Int[]
+                mrp = Int[]
+                mmr = Tuple{Int, Int}[]
                 mu = GMUnionGroup[]
                 gm_collect_type_layout!(
-                    Tm, base_offset, false, outer_elsz, mf, mp, mu,
+                    Tm, base_offset, false, outer_elsz, mf, mp, mrp, mmr, mu,
                     saved_tag_offsets, restore_tag_offsets,
                 )
                 sort!(mf; by = first)
                 unique!(mf)
+                sort!(mrp)
+                unique!(mrp)
                 branch_floats[idx] = mf
+                branch_raw_ptrs[idx] = mrp
                 branch_unions[idx] = mu
             end
 
             # A float is statically present regardless of variant iff every union member has it
-            # at the exact same offset with the exact same type.
+            # at the exact same offset with the exact same type. Raw pointers stay per-branch so
+            # union payload zeroing on variant change never clobbers an overlapping copy's source.
             common = Set{Tuple{Int, DataType}}(branch_floats[1])
             for idx in 2:length(members)
                 intersect!(common, branch_floats[idx])
@@ -2014,22 +2036,35 @@ end
                 f in common && push!(floats, f)
             end
 
-            branches = Tuple{UInt8, Vector{Tuple{Int, DataType}}, Vector{GMUnionGroup}}[]
+            branches = Tuple{UInt8, Vector{Tuple{Int, DataType}}, Vector{Int}, Vector{GMUnionGroup}}[]
             needs_rev_tag = false
             for idx in eachindex(members)
                 rem_f = Tuple{Int, DataType}[f for f in branch_floats[idx] if !(f in common)]
+                mrp = branch_raw_ptrs[idx]
                 sub_u = branch_unions[idx]
                 if !isempty(rem_f) || any(gm_group_has_floats, sub_u)
                     needs_rev_tag = true
                 end
-                if !isempty(rem_f) || !isempty(sub_u)
-                    push!(branches, (UInt8(idx - 1), rem_f, sub_u))
+                if !isempty(rem_f) || !isempty(mrp) || !isempty(sub_u)
+                    push!(branches, (UInt8(idx - 1), rem_f, mrp, sub_u))
                 end
             end
 
             saved_slot = needs_rev_tag ? gm_intern_tag_slot!(saved_tag_offsets, tag_off) : 0
             restore_slot = gm_intern_tag_slot!(restore_tag_offsets, tag_off)
             push!(unions, GMUnionGroup(base_offset, data_size, tag_off, saved_slot, restore_slot, branches))
+            return nothing
+        end
+
+        if isconcretetype(T) && T <: GenericMemoryRef
+            ptr_off = base_offset + Int(fieldoffset(T, 1))
+            mem_off = base_offset + Int(fieldoffset(T, 2))
+            if Enzyme.is_memory_ref_field2_an_offset(T)
+                push!(raw_ptrs, ptr_off)
+                push!(ptrs, mem_off)
+            else
+                push!(memrefs, (ptr_off, mem_off))
+            end
             return nothing
         end
 
@@ -2041,7 +2076,7 @@ end
                     push!(ptrs, fOff)
                 else
                     gm_collect_type_layout!(
-                        fT, fOff, false, outer_elsz, floats, ptrs, unions,
+                        fT, fOff, false, outer_elsz, floats, ptrs, raw_ptrs, memrefs, unions,
                         saved_tag_offsets, restore_tag_offsets,
                     )
                 end
@@ -2058,27 +2093,41 @@ end
         ae = Base.datatype_arrayelem(memty)
         if ae == 1
             return GenericMemoryElemLayout(
-                sizeof(Ptr{Cvoid}), true, false, Int[0], Tuple{Int, DataType}[],
-                GMUnionGroup[], Int[], Int[],
+                sizeof(Ptr{Cvoid}),
+                true,
+                false,
+                Int[0],
+                Int[],
+                Tuple{Int, Int}[],
+                Tuple{Int, DataType}[],
+                GMUnionGroup[],
+                Int[],
+                Int[],
             )
         end
         is_outer_union = ae == 2
         elsz = Int(datatype_layoutsize(memty))
         floats = Tuple{Int, DataType}[]
         ptrs = Int[]
+        raw_ptrs = Int[]
+        memrefs = Tuple{Int, Int}[]
         unions = GMUnionGroup[]
         saved_tag_offsets = Int[]
         restore_tag_offsets = Int[]
         gm_collect_type_layout!(
-            eltype(memty), 0, is_outer_union, elsz, floats, ptrs, unions,
+            eltype(memty), 0, is_outer_union, elsz, floats, ptrs, raw_ptrs, memrefs, unions,
             saved_tag_offsets, restore_tag_offsets,
         )
         sort!(floats; by = first)
         unique!(floats)
         sort!(ptrs)
         unique!(ptrs)
+        sort!(raw_ptrs)
+        unique!(raw_ptrs)
+        sort!(memrefs; by = first)
+        unique!(memrefs)
         return GenericMemoryElemLayout(
-            elsz, false, is_outer_union, ptrs, floats, unions,
+            elsz, false, is_outer_union, ptrs, raw_ptrs, memrefs, floats, unions,
             saved_tag_offsets, restore_tag_offsets,
         )
     end
@@ -2411,8 +2460,8 @@ end
         for grp in unions
             grp.saved_slot == 0 && continue
             tag_v = gm_load_saved_tag!(builder, tags_gc, grp.saved_slot - 1, elem_idx, n, sizeT)
-            active = [b for b in grp.branches if !isempty(b[2]) || any(gm_group_has_floats, b[3])]
-            gm_emit_union_switch!(builder, fn, tag_v, active, "gm_tag") do b, (_, bfloats, sub_u)
+            active = [b for b in grp.branches if !isempty(b[2]) || any(gm_group_has_floats, b[4])]
+            gm_emit_union_switch!(builder, fn, tag_v, active, "gm_tag") do b, (_, bfloats, _, sub_u)
                 if !isempty(bfloats)
                     gm_emit_float_op_for_elem!(b, fn, dst_elem, src_elem, bfloats, elsz, sizeT)
                 end
@@ -2424,18 +2473,39 @@ end
         return nothing
     end
 
+    function gm_emit_copy_raw_word!(
+            b::LLVM.IRBuilder,
+            dst_el::LLVM.Value,
+            src_el::LLVM.Value,
+            off::Int,
+            elsz::Int,
+            sizeT::LLVM.IntegerType,
+        )
+        al = max(1, min(sizeof(Ptr{Cvoid}), gcd(elsz, off == 0 ? elsz : off)))
+        sp = gm_cast_ptr!(b, gm_byte_gep!(b, src_el, off, sizeT), sizeT)
+        dp = gm_cast_ptr!(b, gm_byte_gep!(b, dst_el, off, sizeT), sizeT)
+        ld = LLVM.load!(b, sizeT, sp)
+        LLVM.alignment!(ld, al)
+        st = LLVM.store!(b, ld, dp)
+        LLVM.alignment!(st, al)
+        return nothing
+    end
+
     # Write union tags into `d_dest` for element `idx` using `read_tag_fn(b, grp)`.
     # Used for both syncing tags from `primal_src` (fwd/augfwd, optionally zeroing payload
-    # on tag change) and restoring pre-copyto `primal_dest` tags (rev).
+    # on tag change and copying union-branch raw pointers) and restoring `primal_dest` tags (rev).
     function gm_emit_write_unions_for_elem!(
             read_tag_fn,
             builder::LLVM.IRBuilder,
             fn::LLVM.Function,
             d_dest_el::Union{LLVM.Value, Nothing},
+            raw_src_el::Union{LLVM.Value, Nothing},
             d_outer_tags_gc::Union{LLVM.Value, Nothing},
             idx::LLVM.Value,
             unions::Vector{GMUnionGroup},
             zero_on_change::Bool,
+            copy_raw_ptrs::Bool,
+            elsz::Int,
             sizeT::LLVM.IntegerType,
             prefix::String,
         )
@@ -2466,12 +2536,19 @@ end
                 LLVM.store!(builder, new_tag, dp)
             end
 
-            sub_branches = [b for b in grp.branches if !isempty(b[3])]
-            gm_emit_union_switch!(builder, fn, new_tag, sub_branches, prefix) do b, (_, _, sub_u)
-                gm_emit_write_unions_for_elem!(
-                    read_tag_fn, b, fn, d_dest_el, nothing,
-                    idx, sub_u, zero_on_change, sizeT, prefix,
-                )
+            sub_branches = [b for b in grp.branches if (copy_raw_ptrs && !isempty(b[3])) || !isempty(b[4])]
+            gm_emit_union_switch!(builder, fn, new_tag, sub_branches, prefix) do b, (_, _, b_raw_ptrs, sub_u)
+                if copy_raw_ptrs && !isempty(b_raw_ptrs)
+                    for roff in b_raw_ptrs
+                        gm_emit_copy_raw_word!(b, d_dest_el, raw_src_el, roff, elsz, sizeT)
+                    end
+                end
+                if !isempty(sub_u)
+                    gm_emit_write_unions_for_elem!(
+                        read_tag_fn, b, fn, d_dest_el, raw_src_el, nothing,
+                        idx, sub_u, zero_on_change, copy_raw_ptrs, elsz, sizeT, prefix,
+                    )
+                end
             end
         end
         return nothing
@@ -2485,15 +2562,35 @@ end
             d_destdata::LLVM.Value,
             primal_src::LLVM.Value,
             primal_srcdata::LLVM.Value,
+            raw_src::LLVM.Value,
+            raw_srcdata::LLVM.Value,
+            raw_may_alias::Bool,
             n::LLVM.Value,
             layout::GenericMemoryElemLayout,
             zero_on_change::Bool,
+            copy_raw_ptrs::Bool,
             sizeT::LLVM.IntegerType,
         )
         i8 = LLVM.Int8Type()
-        has_sub_unions = any(g -> any(b -> !isempty(b[3]), g.branches), layout.unions)
-        need_d_data = layout.elsz > 0 && (zero_on_change || !layout.is_outer_union || has_sub_unions)
+        do_raw = copy_raw_ptrs && any(gm_group_has_raw_ptrs, layout.unions)
+        has_sub_unions = any(g -> any(b -> !isempty(b[4]), g.branches), layout.unions)
+        need_d_data = layout.elsz > 0 && (zero_on_change || do_raw || !layout.is_outer_union || has_sub_unions)
         need_s_data = layout.elsz > 0 && (!layout.is_outer_union || has_sub_unions)
+
+        d_raw = (need_d_data || (do_raw && raw_may_alias)) ?
+            gm_to_p8!(builder, gm_emit_data_ptr!(builder, d_dest, d_destdata, layout, sizeT)) : nothing
+        r_raw = (do_raw && layout.elsz > 0) ?
+            gm_to_p8!(builder, gm_emit_data_ptr!(builder, raw_src, raw_srcdata, layout, sizeT)) : nothing
+
+        after_all_bb = nothing
+        go_back = nothing
+        if do_raw && raw_may_alias && d_raw !== nothing && r_raw !== nothing
+            sync_bb = BasicBlock(fn, "gm_usync")
+            after_all_bb = BasicBlock(fn, "gm_usync_done")
+            LLVM.br!(builder, LLVM.icmp!(builder, LLVM.IntPredicate.EQ, d_raw, r_raw), after_all_bb, sync_bb)
+            position!(builder, LLVM.at_end(sync_bb))
+            go_back = LLVM.icmp!(builder, LLVM.IntPredicate.UGT, d_raw, r_raw)
+        end
 
         d_outer_tags_gc = layout.is_outer_union ?
             gm_emit_gcloaded!(builder, mod, d_dest, gm_emit_union_tag_ptr!(builder, d_dest, d_destdata, layout.elsz, sizeT)) :
@@ -2501,26 +2598,34 @@ end
         s_outer_tags_gc = layout.is_outer_union ?
             gm_emit_gcloaded!(builder, mod, primal_src, gm_emit_union_tag_ptr!(builder, primal_src, primal_srcdata, layout.elsz, sizeT)) :
             nothing
-        d_data_gc = need_d_data ?
-            gm_emit_gcloaded!(builder, mod, d_dest, gm_emit_data_ptr!(builder, d_dest, d_destdata, layout, sizeT)) :
-            nothing
+        d_data_gc = need_d_data ? gm_emit_gcloaded!(builder, mod, d_dest, d_raw) : nothing
         s_data_gc = need_s_data ?
             gm_emit_gcloaded!(builder, mod, primal_src, gm_emit_data_ptr!(builder, primal_src, primal_srcdata, layout, sizeT)) :
             nothing
+        r_data_gc = if r_raw !== nothing
+            (raw_src === primal_src && s_data_gc !== nothing) ? s_data_gc : gm_emit_gcloaded!(builder, mod, raw_src, r_raw)
+        else
+            nothing
+        end
 
-        # `primal_src` and `d_dest` never alias, so forward iteration is always overlap-safe.
-        gm_emit_elem_loop!(builder, fn, n, sizeT, nothing, "gm_utag") do b, idx
+        gm_emit_elem_loop!(builder, fn, n, sizeT, go_back, "gm_utag") do b, idx
             d_el = d_data_gc === nothing ? nothing : gm_elem_ptr!(b, d_data_gc, idx, layout.elsz, sizeT)
             s_el = s_data_gc === nothing ? nothing : gm_elem_ptr!(b, s_data_gc, idx, layout.elsz, sizeT)
+            r_el = r_data_gc === nothing ? nothing : gm_elem_ptr!(b, r_data_gc, idx, layout.elsz, sizeT)
             gm_emit_write_unions_for_elem!(
-                b, fn, d_el, d_outer_tags_gc, idx, layout.unions,
-                zero_on_change, sizeT, "gm_usub",
+                b, fn, d_el, r_el, d_outer_tags_gc, idx, layout.unions,
+                zero_on_change, do_raw, layout.elsz, sizeT, "gm_usub",
             ) do lb, grp
                 sp = grp.tag_offset == -1 ?
                     inbounds_gep!(lb, i8, s_outer_tags_gc, LLVM.Value[idx]) :
                     gm_byte_gep!(lb, s_el, grp.tag_offset, sizeT)
                 LLVM.load!(lb, i8, sp)
             end
+        end
+
+        if after_all_bb !== nothing
+            LLVM.br!(builder, after_all_bb)
+            position!(builder, LLVM.at_end(after_all_bb))
         end
         return nothing
     end
@@ -2540,9 +2645,10 @@ end
         return nothing
     end
 
-    # Emit overlap-safe forward copy of GC pointer fields (src -> d_dest).
-    # When `make_zero_src` is true, creates a fresh zero shadow via `gm_make_zero_boxed`.
-    function gm_emit_copy_ptr_fields!(
+    # Emit overlap-safe forward copy of GC pointers, raw pointers, and GenericMemoryRef pairs.
+    # When `make_zero_src` is true, creates a fresh zero shadow via `gm_make_zero_boxed` (and
+    # rebases GenericMemoryRef `ptr_or_offset` into the zeroed shadow memory).
+    function gm_emit_copy_ptr_and_ref_fields!(
             builder::LLVM.IRBuilder,
             fn::LLVM.Function,
             d_dest::LLVM.Value,
@@ -2551,8 +2657,7 @@ end
             src_gc::LLVM.Value,
             src_raw::LLVM.Value,
             n::LLVM.Value,
-            elsz::Int,
-            ptr_offsets::Vector{Int},
+            layout::GenericMemoryElemLayout,
             make_zero_src::Bool,
             sizeT::LLVM.IntegerType,
         )
@@ -2571,10 +2676,14 @@ end
 
         go_back = make_zero_src ? nothing : LLVM.icmp!(builder, LLVM.IntPredicate.UGT, dst_p8, src_p8)
         gm_emit_elem_loop!(builder, fn, n, sizeT, go_back, "gm_ptr") do b, idx
-            dst_el = gm_elem_ptr!(b, dst_gc, idx, elsz, sizeT)
-            src_el = gm_elem_ptr!(b, src_gc, idx, elsz, sizeT)
+            dst_el = gm_elem_ptr!(b, dst_gc, idx, layout.elsz, sizeT)
+            src_el = gm_elem_ptr!(b, src_gc, idx, layout.elsz, sizeT)
 
-            for poff in ptr_offsets
+            for roff in layout.raw_ptr_offsets
+                gm_emit_copy_raw_word!(b, dst_el, src_el, roff, layout.elsz, sizeT)
+            end
+
+            for poff in layout.ptr_offsets
                 sp = gm_cast_ptr!(b, gm_byte_gep!(b, src_el, poff, sizeT), T_prjlvalue)
                 dp = gm_cast_ptr!(b, gm_byte_gep!(b, dst_el, poff, sizeT), T_prjlvalue)
                 ld = LLVM.load!(b, T_prjlvalue, sp)
@@ -2594,6 +2703,46 @@ end
                 val_to_store = make_zero_src ?
                     emit_apply_generic!(b, LLVM.Value[unsafe_to_llvm(b, gm_make_zero_boxed), ld]) : ld
                 gm_emit_gc_ptr_store!(b, d_dest, dp, val_to_store, ptr_align, true)
+                LLVM.br!(b, after_bb)
+
+                position!(b, LLVM.at_end(after_bb))
+            end
+
+            for (ptr_off, mem_off) in layout.memref_offsets
+                sp_mem = gm_cast_ptr!(b, gm_byte_gep!(b, src_el, mem_off, sizeT), T_prjlvalue)
+                dp_mem = gm_cast_ptr!(b, gm_byte_gep!(b, dst_el, mem_off, sizeT), T_prjlvalue)
+                sp_ptr = gm_cast_ptr!(b, gm_byte_gep!(b, src_el, ptr_off, sizeT), sizeT)
+                dp_ptr = gm_cast_ptr!(b, gm_byte_gep!(b, dst_el, ptr_off, sizeT), sizeT)
+                ld_mem = LLVM.load!(b, T_prjlvalue, sp_mem)
+                LLVM.alignment!(ld_mem, ptr_align)
+                LLVM.ordering!(ld_mem, LLVM.API.LLVMAtomicOrderingUnordered)
+
+                null_bb = BasicBlock(fn, "gm_mr_null")
+                nonnull_bb = BasicBlock(fn, "gm_mr_nonnull")
+                after_bb = BasicBlock(fn, "gm_mr_after")
+                LLVM.br!(b, LLVM.icmp!(b, LLVM.IntPredicate.EQ, ld_mem, LLVM.null(T_prjlvalue)), null_bb, nonnull_bb)
+
+                position!(b, LLVM.at_end(null_bb))
+                st_null_p = LLVM.store!(b, LLVM.ConstantInt(sizeT, 0, false), dp_ptr)
+                LLVM.alignment!(st_null_p, ptr_align)
+                gm_emit_gc_ptr_store!(b, d_dest, dp_mem, LLVM.null(T_prjlvalue), ptr_align, false)
+                LLVM.br!(b, after_bb)
+
+                position!(b, LLVM.at_end(nonnull_bb))
+                ld_ptr = LLVM.load!(b, sizeT, sp_ptr)
+                LLVM.alignment!(ld_ptr, ptr_align)
+                if make_zero_src
+                    new_mem = emit_apply_generic!(b, LLVM.Value[unsafe_to_llvm(b, gm_make_zero_boxed), ld_mem])
+                    src_base = ptrtoint!(b, gm_to_p8!(b, get_memory_data(b, ld_mem)), sizeT)
+                    dst_base = ptrtoint!(b, gm_to_p8!(b, get_memory_data(b, new_mem)), sizeT)
+                    new_ptr = LLVM.add!(b, dst_base, LLVM.sub!(b, ld_ptr, src_base))
+                else
+                    new_mem = ld_mem
+                    new_ptr = ld_ptr
+                end
+                st_p = LLVM.store!(b, new_ptr, dp_ptr)
+                LLVM.alignment!(st_p, ptr_align)
+                gm_emit_gc_ptr_store!(b, d_dest, dp_mem, new_mem, ptr_align, true)
                 LLVM.br!(b, after_bb)
 
                 position!(b, LLVM.at_end(after_bb))
@@ -2700,7 +2849,7 @@ end
         ]
         dtag = isa(data_ty, LLVM.IntegerType) ? "i" : "p"
         fname = "enzyme_gm_copyto_fwd.$(objectid(memty)).$(Int(src_const)).$(Int(rt_act)).$(Int(is_augfwd_boxed)).$dtag.$(orig_callee_name)"
-        has_gc_ptrs = layout.is_boxed || !isempty(layout.ptr_offsets)
+        has_gc_ptrs = layout.is_boxed || !isempty(layout.ptr_offsets) || !isempty(layout.memref_offsets)
         can_alloc = has_gc_ptrs && (src_const || rt_act) && !(is_augfwd_boxed && rt_act)
 
         return gm_build_void_helper!(mod, fname, param_tys, sizeT; rt_act, can_alloc) do builder, fn, params, exit_bb
@@ -2716,9 +2865,9 @@ end
                     else
                         dst_gc = gm_emit_gcloaded!(b, mod, d_dest, d_destdata)
                         src_gc = gm_emit_gcloaded!(b, mod, primal_src, primal_srcdata)
-                        gm_emit_copy_ptr_fields!(
+                        gm_emit_copy_ptr_and_ref_fields!(
                             b, fn, d_dest, dst_gc, d_destdata, src_gc, primal_srcdata,
-                            n, layout.elsz, layout.ptr_offsets, true, sizeT,
+                            n, layout, true, sizeT,
                         )
                     end
                 else
@@ -2727,18 +2876,18 @@ end
                         d_gc = gm_emit_gcloaded!(b, mod, d_dest, d_raw)
                         total = LLVM.mul!(b, n, LLVM.ConstantInt(sizeT, layout.elsz, false))
                         LLVM.memset!(b, d_gc, LLVM.ConstantInt(i8, 0, false), total, 1)
-                        if !isempty(layout.ptr_offsets)
+                        if gm_has_inline_ptrs(layout)
                             s_gc = gm_emit_gcloaded!(b, mod, primal_src, primal_srcdata)
-                            gm_emit_copy_ptr_fields!(
+                            gm_emit_copy_ptr_and_ref_fields!(
                                 b, fn, d_dest, d_gc, d_raw, s_gc, primal_srcdata,
-                                n, layout.elsz, layout.ptr_offsets, true, sizeT,
+                                n, layout, true, sizeT,
                             )
                         end
                     end
                     if !isempty(layout.unions)
                         gm_emit_sync_all_unions!(
                             b, mod, fn, d_dest, d_destdata, primal_src, primal_srcdata,
-                            n, layout, false, sizeT,
+                            primal_src, primal_srcdata, false, n, layout, false, true, sizeT,
                         )
                     end
                 end
@@ -2749,7 +2898,7 @@ end
                 if !isempty(layout.unions)
                     gm_emit_sync_all_unions!(
                         b, mod, fn, d_dest, d_destdata, primal_src, primal_srcdata,
-                        n, layout, false, sizeT,
+                        d_src, d_srcdata, false, n, layout, false, false, sizeT,
                     )
                 end
             end
@@ -2777,8 +2926,8 @@ end
     end
 
     # Reverse-mode augfwd helper for inline elements: syncs union tags (zeroing payload only on
-    # variant changes) and copies inline GC pointers while preserving pre-existing float
-    # cotangents in `d_dest`.
+    # variant changes) and copies inline GC pointers, raw pointers, and MemoryRefs, while
+    # preserving pre-existing float cotangents in `d_dest`.
     function emit_gm_copyto_augfwd_inline_helper!(
             mod::LLVM.Module,
             @nospecialize(memty::Type{<:GenericMemory}),
@@ -2794,23 +2943,27 @@ end
         ]
         dtag = isa(data_ty, LLVM.IntegerType) ? "i" : "p"
         fname = "enzyme_gm_copyto_augfwd.$(objectid(memty)).$(Int(src_const)).$(Int(rt_act)).$dtag"
-        can_alloc = !isempty(layout.ptr_offsets) && src_const && !rt_act
+        has_gc_ptrs = !isempty(layout.ptr_offsets) || !isempty(layout.memref_offsets)
+        can_alloc = has_gc_ptrs && src_const && !rt_act
 
         return gm_build_void_helper!(mod, fname, param_tys, sizeT; rt_act, can_alloc, nounwind = true) do builder, fn, params, exit_bb
             d_dest, d_destdata, d_src, d_srcdata, _, primal_src, primal_srcdata, n = params
             if !isempty(layout.unions)
+                raw_src = src_const ? primal_src : d_src
+                raw_srcdata = src_const ? primal_srcdata : d_srcdata
                 gm_emit_sync_all_unions!(
                     builder, mod, fn, d_dest, d_destdata, primal_src, primal_srcdata,
-                    n, layout, true, sizeT,
+                    raw_src, raw_srcdata, !src_const, n, layout, true, true, sizeT,
                 )
             end
-            if !isempty(layout.ptr_offsets)
+
+            if gm_has_inline_ptrs(layout)
                 d_gc = gm_emit_gcloaded!(builder, mod, d_dest, d_destdata)
                 src_m, src_d, mk_zero = src_const ? (primal_src, primal_srcdata, !rt_act) : (d_src, d_srcdata, false)
                 s_gc = gm_emit_gcloaded!(builder, mod, src_m, src_d)
-                gm_emit_copy_ptr_fields!(
+                gm_emit_copy_ptr_and_ref_fields!(
                     builder, fn, d_dest, d_gc, d_destdata, s_gc, src_d,
-                    n, layout.elsz, layout.ptr_offsets, mk_zero, sizeT,
+                    n, layout, mk_zero, sizeT,
                 )
             end
             LLVM.br!(builder, exit_bb)
@@ -2888,8 +3041,8 @@ end
                     gm_emit_elem_loop!(b, fn, n, sizeT, nothing, "gm_rtag") do lb, idx
                         d_el = layout.elsz > 0 ? gm_elem_ptr!(lb, d_dest_gc, idx, layout.elsz, sizeT) : nothing
                         gm_emit_write_unions_for_elem!(
-                            lb, fn, d_el, d_outer_tags_gc, idx, layout.unions,
-                            false, sizeT, "gm_rsub",
+                            lb, fn, d_el, nothing, d_outer_tags_gc, idx, layout.unions,
+                            false, false, layout.elsz, sizeT, "gm_rsub",
                         ) do rb, grp
                             gm_load_saved_tag!(rb, tags_gc, n_src_slots + grp.restore_slot - 1, idx, n, sizeT)
                         end
@@ -3125,7 +3278,7 @@ end
             unsafe_store!(tapeR, tags_mem.ref)
         end
 
-        if !isempty(layout.unions) || !isempty(layout.ptr_offsets)
+        if !isempty(layout.unions) || gm_has_inline_ptrs(layout)
             a = gm_resolve_copyto_args(B, orig, gutils, layout, false)
             sizeT = a.n.value_type::LLVM.IntegerType
             helper_fn, helper_ft = emit_gm_copyto_augfwd_inline_helper!(
