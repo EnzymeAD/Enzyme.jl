@@ -1,6 +1,6 @@
 module API
 
-import ..ProcessOnce
+import ..ProcessOnce, ..has_codegen
 import LLVM.API: LLVMValueRef, LLVMModuleRef, LLVMTypeRef, LLVMContextRef
 using Enzyme_jll
 using EnzymeCore
@@ -1196,9 +1196,7 @@ function EnzymeHasCustomAllocatorSupport()
     return true
 end
 
-# Process-wide default flags of enzyme-core. Done on first use (either when the compiler
-# initializes or when a user modifies one of these defaults) rather than in `__init__`; see
-# `Compiler.ensure_compiler_init!`.
+# Process-wide default flags of enzyme-core.
 function init_defaults!()
     EnzymeSetCLBool(cglobal((:EnzymeJuliaAddrLoad, libEnzyme)), true)
     EnzymeSetCLBool(cglobal((:EnzymeZeroCache, libEnzyme)), true)
@@ -1208,8 +1206,16 @@ function init_defaults!()
     return nothing
 end
 
-const _init_once = ProcessOnce(init_defaults!)
-@inline ensure_init!() = _init_once()
+const init_defaults = ProcessOnce(init_defaults!)
+
+# `__init__` does not run while a system image is generated. Set the defaults before the
+# first use then: before the compiler runs, and before a user changes one of them.
+@inline ensure_init!() = init_defaults()
+
+function __init__()
+    has_codegen() && init_defaults()
+    return nothing
+end
 
 # libEnzyme's EnzymeMoveBefore moves `i1` before `i2`, first advancing the insertion point of
 # the builder `BR` if it is positioned at `i1`

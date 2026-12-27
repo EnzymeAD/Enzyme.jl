@@ -3267,17 +3267,15 @@ end
 # Compiler initialization
 ##
 
-# Everything the compiler needs set up in the process — the handlers enzyme-core calls back
-# into, the rule registrations, the ORC JIT, and the symbol tables of `FFI` — is initialized
-# lazily on first compilation (`ensure_compiler_init!`) rather than in `__init__`.
-# `__init__` methods are roots of a trimmed AOT image (`juliac --trim`), so keeping them out
-# of the compiler keeps the compiler (and its `@cfunction` callbacks) out of the image and
-# avoids paying compiler setup cost on `using Enzyme`.
+# The handlers enzyme-core calls back into, the rule registrations and the ORC JIT are set up
+# on the first compilation (`ensure_compiler_init!`) and not in an `__init__`: `__init__`
+# methods are roots of a program that `juliac` trims, and the handlers reach the compiler.
+# See `Enzyme.ProcessOnce`.
 
 @noinline function init_compiler!()
     API.ensure_init!()
+    FFI.ensure_init!()
     JIT.init!()
-    FFI.init!()
     API.EnzymeSetHandler(
         Enzyme.@callback_cfunction(
             julia_error,
@@ -3386,8 +3384,9 @@ const _compiler_init_once = Enzyme.ProcessOnce(init_compiler!)
     ensure_compiler_init!()
 
 Initialize the compiler in this process if that has not been done yet (see `init_compiler!`):
-register the handlers and rules with enzyme-core, set up the JIT, and fill the symbol tables
-of `FFI`. Called at the entry points of compilation. Cheap when already initialized.
+register the handlers and rules with enzyme-core and set up the JIT, after what the
+`__init__` of `API` and `FFI` sets up, in case they did not run. Called at the entry points of
+compilation. Cheap when already initialized.
 """
 @inline ensure_compiler_init!() = _compiler_init_once()
 
@@ -8675,8 +8674,8 @@ This is meant for the end of precompilation and not for a live session. It hands
 thunks the JIT compiled and unroots the objects their code refers to by address, so a thunk
 still held anywhere is left pointing at objects that may now be collected.
 
-What `init_compiler!` sets up (the JIT, the symbol tables of `FFI`) is left alone: each
-process sets it up again on first use (`ensure_compiler_init!`), whatever an image carries.
+What `init_compiler!` and the `__init__` of `FFI` set up (the JIT, the symbol tables of `FFI`)
+is left alone: each process sets it up again, whatever an image carries.
 """
 function clear_caches!()
     # Thunks, held as the addresses the JIT gave them, and the objects rooted because those

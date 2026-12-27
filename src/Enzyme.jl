@@ -123,34 +123,52 @@ export EnzymeRules
 # Independent code, must be loaded before "compiler.jl"
 include("pmap.jl")
 
-# Run `f()` once per process, resetting automatically when serialized into a package or
-# system image (Julia resets `Ptr{Cvoid}` fields to `C_NULL` on serialization). This avoids
-# `__init__` in compiler modules so `juliac --trim` does not root the compiler into trimmed
-# binaries.
-mutable struct ProcessOnce{F}
-    @atomic initialized::Ptr{Cvoid}
-    const lock::ReentrantLock
-    const f::F
-end
-ProcessOnce(f::F) where {F} = ProcessOnce{F}(C_NULL, ReentrantLock(), f)
-
-@inline function (once::ProcessOnce)()
-    (@atomic :acquire once.initialized) != C_NULL && return nothing
-    return _run_once!(once)
-end
-
-@noinline function _run_once!(once::ProcessOnce)
-    lock(once.lock)
-    try
-        if (@atomic :monotonic once.initialized) == C_NULL
-            once.f()
-            @atomic :release once.initialized = Ptr{Cvoid}(1)
-        end
-    finally
-        unlock(once.lock)
+# `ProcessOnce(f)()` runs `f()` once per process. An image never carries that it ran.
+#
+# `__init__` is how a module sets itself up, but it is a root of a program that `juliac` trims,
+# and it only runs when an image is loaded, not while a system image (which includes one that
+# `juliac` builds) is being generated, when the generated functions of Enzyme already compile.
+# So what an `__init__` cannot do there is set up when it is first used, like LLVM.jl does for
+# its libraries (`LLVM.ensure_libraries`):
+# - `API` and `Compiler.FFI` keep an `__init__`, which runs if Julia's code generator is
+#   loaded (like GPUCompiler's), and are also set up on first use, for when it did not run.
+# - `Compiler` and `Compiler.JIT` have none, since theirs would make the handlers the compiler
+#   registers, and with them the compiler, part of every trimmed program. They are only set up
+#   on first use (`Compiler.ensure_compiler_init!`).
+@static if isdefined(Base, :OncePerProcess)
+    const ProcessOnce = Base.OncePerProcess{Nothing}
+else
+    # Julia resets the `Ptr{Cvoid}` fields of a mutable struct to `C_NULL` when it serializes
+    # an image.
+    mutable struct ProcessOnce{F}
+        @atomic initialized::Ptr{Cvoid}
+        const lock::ReentrantLock
+        const f::F
     end
-    return nothing
+    ProcessOnce(f::F) where {F} = ProcessOnce{F}(C_NULL, ReentrantLock(), f)
+
+    @inline function (once::ProcessOnce)()
+        (@atomic :acquire once.initialized) != C_NULL && return nothing
+        return _run_once!(once)
+    end
+
+    @noinline function _run_once!(once::ProcessOnce)
+        lock(once.lock)
+        try
+            if (@atomic :monotonic once.initialized) == C_NULL
+                once.f()
+                @atomic :release once.initialized = Ptr{Cvoid}(1)
+            end
+        finally
+            unlock(once.lock)
+        end
+        return nothing
+    end
 end
+
+# Whether Julia's code generator is loaded. A program that `juliac` trims has none, and then
+# nothing can compile a derivative, so nothing needs the compiler set up.
+has_codegen() = Base.libllvm_path() !== nothing
 
 import LLVM
 using ScopedValues: ScopedValue, @with

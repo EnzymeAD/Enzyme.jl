@@ -4,6 +4,7 @@ using Libdl
 
 module FFI
     using LLVM
+    import ...ProcessOnce, ...has_codegen
     module BLASSupport
         # TODO: LAPACK handling
         using LinearAlgebra
@@ -29,7 +30,6 @@ module FFI
 
     const ptr_map = Dict{Ptr{Cvoid}, String}()
 
-    # Filled the first time the compiler is used, see `Compiler.ensure_compiler_init!`.
     function init!()
         BLASSupport.init!()
         empty!(ptr_map)
@@ -137,7 +137,18 @@ module FFI
                 ptr_map[ptr] = sym
             end
         end
-        return
+        return nothing
+    end
+
+    const init = ProcessOnce(init!)
+
+    # `__init__` does not run while a system image is generated: the compiler fills the
+    # tables on its first use then (`Compiler.ensure_compiler_init!`).
+    @inline ensure_init!() = init()
+
+    function __init__()
+        has_codegen() && init()
+        return nothing
     end
 
     function memoize!(ptr::Ptr{Cvoid}, fn::String)::String

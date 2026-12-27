@@ -1,18 +1,16 @@
 using Enzyme, Test
 
 @testset "lazy compiler initialization" begin
-    # None of the compiler/API/JIT/FFI modules may define `__init__`, so `using Enzyme`
-    # avoids eager compiler setup and `juliac --trim` does not root the compiler into
-    # trimmed binaries.
-    for mod in (
-            Enzyme.API,
-            Enzyme.Compiler,
-            Enzyme.Compiler.JIT,
-            Enzyme.Compiler.FFI,
-            Enzyme.Compiler.FFI.BLASSupport,
-        )
+    # The handlers that `Compiler` registers reach the compiler, so it and its JIT are set up
+    # on first use and have no `__init__`, which would be a root of a program that `juliac`
+    # trims. `API` and `FFI` keep one, which only runs if Julia's code generator is loaded.
+    for mod in (Enzyme.Compiler, Enzyme.Compiler.JIT)
         @test !isdefined(mod, :__init__)
     end
+    for mod in (Enzyme.API, Enzyme.Compiler.FFI)
+        @test isdefined(mod, :__init__)
+    end
+    @test Enzyme.has_codegen()
 
     # Setting libEnzyme CL flags before the first differentiation must not be clobbered when
     # lazy compiler initialization runs.
