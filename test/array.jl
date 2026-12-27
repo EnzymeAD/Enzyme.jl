@@ -462,9 +462,48 @@ end
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
 
+struct GMCmdA
+    x::Float64
+end
+
+struct GMCmdB
+    a::Float64
+    b::Float64
+end
+
 struct GMWithPtr
     x::Float64
     r::Vector{Float64}
+end
+
+struct GMNestedUnion
+    x::Float64
+    u::Union{Float64, Nothing}
+    y::Float64
+end
+
+struct GMUnalignedUnion
+    u::Union{Tuple{Float32, UInt8}, Float32}
+    y::Float64
+end
+
+struct GMWithPtrAndUnion
+    x::Float64
+    r::Vector{Float64}
+    u::Union{Float64, Nothing}
+end
+
+struct GMInnerConflict
+    u::Union{Float32, Float64}
+end
+
+struct GMOuterPlain
+    a::Float64
+    b::Float64
+end
+
+struct GMBig12
+    t::NTuple{12, Float64}
 end
 
 struct GMBig12WithPtr
@@ -472,9 +511,159 @@ struct GMBig12WithPtr
     r::Vector{Float64}
 end
 
+function gm_union_push_loss(x, y)
+    v = Union{GMCmdA, GMCmdB}[]
+    for i in 1:10
+        if isodd(i)
+            push!(v, GMCmdA(x * i))
+        else
+            push!(v, GMCmdB(x * i, y * i))
+        end
+    end
+    s = 0.0
+    for c in v
+        if c isa GMCmdA
+            s += c.x
+        else
+            s += c.a + c.b
+        end
+    end
+    return s
+end
+
+function gm_union_nothing_push_loss(x)
+    v = Union{Float64, Nothing}[]
+    for i in 1:6
+        push!(v, isodd(i) ? x * i : nothing)
+    end
+    s = 0.0
+    for c in v
+        if c isa Float64
+            s += c
+        end
+    end
+    return s
+end
+
 function gm_copyto_only!(dst, src)
     copyto!(dst, src)
     return nothing
+end
+
+function gm_union_copy_loss(src)
+    dst = similar(src)
+    copyto!(dst, src)
+    s = 0.0
+    for c in dst
+        if c isa GMCmdA
+            s += 2.0 * c.x
+        else
+            s += 3.0 * c.a + 5.0 * c.b
+        end
+    end
+    return s
+end
+
+function gm_union_base_copy_loss(src)
+    dst = copy(src)
+    s = 0.0
+    for c in dst
+        if c isa GMCmdA
+            s += 2.0 * c.x
+        else
+            s += 3.0 * c.a + 5.0 * c.b
+        end
+    end
+    return s
+end
+
+function gm_union_copy_const_loss(dst, src, a)
+    copyto!(dst, src)
+    s = 0.0
+    for c in dst
+        if c isa GMCmdA
+            s += c.x * a
+        else
+            s += (c.a + c.b) * a
+        end
+    end
+    return s
+end
+
+function gm_union_overwrite_loss(dst, src)
+    copyto!(dst, src)
+    return (dst[1]::Float64) + 2.0 * (dst[2]::Float64)
+end
+
+function gm_stale_nothing_scalar_loss(dst, x)
+    s_arr = Union{Float64, Nothing}[x, 2x]
+    s = s_arr[1]::Float64
+    s_arr[1] = nothing
+    copyto!(dst, s_arr)
+    return s + (dst[2]::Float64)
+end
+
+function gm_union_shift_left(v)
+    unsafe_copyto!(v, 1, v, 2, 3)
+    return (v[1]::GMCmdA).x + 2.0 * (v[2]::GMCmdB).a + 3.0 * (v[2]::GMCmdB).b + 4.0 * (v[3]::GMCmdA).x
+end
+
+function gm_union_shift_right(v)
+    unsafe_copyto!(v, 2, v, 1, 3)
+    return (v[2]::GMCmdA).x + 2.0 * (v[3]::GMCmdB).a + 3.0 * (v[3]::GMCmdB).b + 4.0 * (v[4]::GMCmdA).x
+end
+
+function gm_union_shift_identity(v)
+    unsafe_copyto!(v, 1, v, 1, 3)
+    return (v[1]::GMCmdA).x + 2.0 * (v[2]::GMCmdB).a + 3.0 * (v[3]::GMCmdA).x
+end
+
+function gm_union_shift_from_nothing(v)
+    unsafe_copyto!(v, 1, v, 2, 2)
+    return (v[1]::Float64) + 2.0 * (v[2]::Float64)
+end
+
+function gm_nested_union_copy_loss(src)
+    dst = similar(src)
+    copyto!(dst, src)
+    s = 0.0
+    for e in dst
+        s += 2.0 * e.x + 3.0 * e.y + (e.u isa Float64 ? 5.0 * e.u : 0.0)
+    end
+    return s
+end
+
+function gm_unaligned_union_copy_loss(src)
+    dst = similar(src)
+    copyto!(dst, src)
+    s = 0.0
+    for e in dst
+        u = e.u
+        s += 3.0 * e.y + (u isa Float32 ? Float64(u) * 2.0 : Float64(u[1]) * 5.0)
+    end
+    return s
+end
+
+function gm_withptr_union_copy_loss(src)
+    dst = similar(src)
+    copyto!(dst, src)
+    s = 0.0
+    for e in dst
+        s += 2.0 * e.x + 3.0 * e.r[1] + (e.u isa Float64 ? 5.0 * e.u : 0.0)
+    end
+    return s
+end
+
+function gm_read_then_overwrite_union(dst, src)
+    s = (dst[1]::GMCmdB).b
+    copyto!(dst, src)
+    return s + (dst[1]::GMCmdA).x
+end
+
+function gm_union_memref_offset_loss(src)
+    dst = Union{Float64, Nothing}[nothing, nothing]
+    unsafe_copyto!(memoryref(dst.ref.mem, 1), memoryref(src.ref.mem, 2), 2)
+    return (dst[1]::Float64) * 3.0 + (dst[2]::Float64) * 5.0
 end
 
 function gm_withptr_copy_loss(src)
@@ -655,6 +844,214 @@ end
             z_ddst = GMWithPtr[]
             autodiff(Reverse, gm_copyto_only!, Duplicated(z_dst, z_ddst), Duplicated(z_src, z_dsrc))
             @test isempty(z_dsrc)
+        end
+
+        @testset "isbits-Union push! growth" begin
+            for rta in (false, true)
+                dx, dy = autodiff(set_runtime_activity(Reverse, rta), gm_union_push_loss, Active, Active(0.3), Active(0.7))[1]
+                @test dx ≈ 55.0
+                @test dy ≈ 30.0
+                @test autodiff(set_runtime_activity(Forward, rta), gm_union_push_loss, Duplicated(0.3, 1.0), Duplicated(0.7, 0.0))[1] ≈ 55.0
+                @test autodiff(set_runtime_activity(Forward, rta), gm_union_push_loss, Duplicated(0.3, 0.0), Duplicated(0.7, 1.0))[1] ≈ 30.0
+
+                dn = autodiff(set_runtime_activity(Reverse, rta), gm_union_nothing_push_loss, Active, Active(0.4))[1][1]
+                @test dn ≈ 9.0
+                @test autodiff(set_runtime_activity(Forward, rta), gm_union_nothing_push_loss, Duplicated(0.4, 1.0))[1] ≈ 9.0
+            end
+        end
+
+        @testset "isbits-Union copy, copyto!, Const/RT-inactive src, stale bytes" begin
+            for rta in (false, true)
+                src = Union{GMCmdA, GMCmdB}[GMCmdA(2.0), GMCmdB(3.0, 4.0), GMCmdA(5.0)]
+                dsrc = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+                autodiff(set_runtime_activity(Reverse, rta), gm_union_copy_loss, Active, Duplicated(src, dsrc))
+                @test dsrc == Union{GMCmdA, GMCmdB}[GMCmdA(2.0), GMCmdB(3.0, 5.0), GMCmdA(2.0)]
+
+                @static if VERSION >= v"1.13-"
+                    dsrc_c = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+                    autodiff(set_runtime_activity(Reverse, rta), gm_union_base_copy_loss, Active, Duplicated(src, dsrc_c))
+                    @test dsrc_c == Union{GMCmdA, GMCmdB}[GMCmdA(2.0), GMCmdB(3.0, 5.0), GMCmdA(2.0)]
+                end
+
+                dsrc_fwd = Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(1.0, 1.0), GMCmdA(1.0)]
+                @test autodiff(set_runtime_activity(Forward, rta), gm_union_copy_loss, Duplicated(src, dsrc_fwd))[1] ≈ 12.0
+
+                # Const(src)
+                dst = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+                ddst = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+                da = autodiff(set_runtime_activity(Reverse, rta), gm_union_copy_const_loss, Active, Duplicated(dst, ddst), Const(src), Active(7.0))[1][3]
+                @test da ≈ 14.0
+                @test autodiff(set_runtime_activity(Forward, rta), gm_union_copy_const_loss, Duplicated(dst, ddst), Const(src), Duplicated(7.0, 1.0))[1] ≈ 14.0
+            end
+
+            # Runtime-inactive Duplicated(src, src)
+            src_rt = Union{GMCmdA, GMCmdB}[GMCmdA(2.0), GMCmdB(3.0, 4.0), GMCmdA(5.0)]
+            dst_rt = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+            ddst_rt = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+            @test autodiff(set_runtime_activity(Reverse), gm_union_copy_const_loss, Active, Duplicated(dst_rt, ddst_rt), Duplicated(src_rt, src_rt), Active(7.0))[1][3] ≈ 14.0
+            @test autodiff(set_runtime_activity(Forward), gm_union_copy_const_loss, Duplicated(dst_rt, ddst_rt), Duplicated(src_rt, src_rt), Duplicated(7.0, 1.0))[1] ≈ 14.0
+
+            # Pre-populated cotangent preservation when tags match
+            dst_p = Union{Float64, Nothing}[1.0, nothing]
+            ddst_p = Union{Float64, Nothing}[7.0, nothing]
+            src_p = Union{Float64, Nothing}[2.0, nothing]
+            dsrc_p = Union{Float64, Nothing}[0.0, nothing]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(dst_p, ddst_p), Duplicated(src_p, dsrc_p))
+            @test dsrc_p[1] ≈ 7.0
+            @test ddst_p[1] ≈ 0.0
+
+            # Read input dst[1]::GMCmdB, overwrite via copyto! with GMCmdA, read dst[1]::GMCmdA:
+            # reverse must restore ddst[1]'s pre-copyto GMCmdB tag so input gradient is readable
+            dst_ro = Union{GMCmdA, GMCmdB}[GMCmdB(2.0, 3.0)]
+            ddst_ro = Union{GMCmdA, GMCmdB}[GMCmdB(0.0, 0.0)]
+            src_ro = Union{GMCmdA, GMCmdB}[GMCmdA(4.0)]
+            dsrc_ro = Union{GMCmdA, GMCmdB}[GMCmdA(0.0)]
+            autodiff(Reverse, gm_read_then_overwrite_union, Active, Duplicated(dst_ro, ddst_ro), Duplicated(src_ro, dsrc_ro))
+            @test dsrc_ro == Union{GMCmdA, GMCmdB}[GMCmdA(1.0)]
+            @test ddst_ro == Union{GMCmdA, GMCmdB}[GMCmdB(0.0, 1.0)]
+
+            # Stale bytes in ddst when tag changes Nothing -> Float64 must be zeroed
+            dst_s = Union{Float64, Nothing}[nothing, nothing]
+            ddst_s = Union{Float64, Nothing}[999.0, 888.0]
+            ddst_s[1] = nothing
+            ddst_s[2] = nothing
+            src_s = Union{Float64, Nothing}[2.0, 3.0]
+            dsrc_s = Union{Float64, Nothing}[0.0, 0.0]
+            autodiff(Reverse, gm_union_overwrite_loss, Active, Duplicated(dst_s, ddst_s), Duplicated(src_s, dsrc_s))
+            @test dsrc_s[1] ≈ 1.0
+            @test dsrc_s[2] ≈ 2.0
+
+            # Stale bytes in ddst[nothing] must not leak into dsrc when src[1] is nothing
+            dst_sn = Union{Float64, Nothing}[nothing, nothing]
+            ddst_sn = Union{Float64, Nothing}[999.0, 888.0]
+            ddst_sn[1] = nothing
+            ddst_sn[2] = nothing
+            @test autodiff(Reverse, gm_stale_nothing_scalar_loss, Active, Duplicated(dst_sn, ddst_sn), Active(4.0))[1][2] ≈ 3.0
+        end
+
+        @testset "Conflicting unions and nested unions in split mode + GC" begin
+            for T in (Union{Float32, Float64}, Union{Float64, Int64})
+                src = T == Union{Float32, Float64} ? T[2.0f0, 3.0, 4.0f0] : T[2.0, 42, 3.0]
+                dsrc = T == Union{Float32, Float64} ? T[0.0f0, 0.0, 0.0f0] : T[0.0, 0, 0.0]
+                dst = copy(src)
+                ddst = T == Union{Float32, Float64} ? T[5.0f0, 7.0, 11.0f0] : T[5.0, 0, 7.0]
+                autodiff(Reverse, gm_copyto_only!, Duplicated(dst, ddst), Duplicated(src, dsrc))
+                @test dsrc == (T == Union{Float32, Float64} ? T[5.0f0, 7.0, 11.0f0] : T[5.0, 0, 7.0])
+                @test ddst == (T == Union{Float32, Float64} ? T[0.0f0, 0.0, 0.0f0] : T[0.0, 0, 0.0])
+            end
+
+            # Nested conflicting union inside outer union, in split mode with src tag mutation + GC
+            src6 = Union{GMInnerConflict, GMOuterPlain}[GMInnerConflict(2.0f0), GMInnerConflict(3.0), GMOuterPlain(4.0, 5.0)]
+            dsrc6 = Union{GMInnerConflict, GMOuterPlain}[GMInnerConflict(0.0f0), GMInnerConflict(0.0), GMOuterPlain(0.0, 0.0)]
+            dst6 = Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(0.0, 0.0), GMOuterPlain(0.0, 0.0), GMInnerConflict(0.0)]
+            ddst6 = Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(99.0, 88.0), GMOuterPlain(77.0, 66.0), GMInnerConflict(55.0)]
+            fwd, rev = autodiff_thunk(ReverseSplitNoPrimal, Const{typeof(gm_copyto_only!)}, Const, Duplicated{typeof(dst6)}, Duplicated{typeof(src6)})
+            tape, _, _ = fwd(Const(gm_copyto_only!), Duplicated(dst6, ddst6), Duplicated(src6, dsrc6))
+            @test ddst6 == Union{GMInnerConflict, GMOuterPlain}[GMInnerConflict(0.0f0), GMInnerConflict(0.0), GMOuterPlain(0.0, 0.0)]
+            ddst6[1] = GMInnerConflict(3.0f0)
+            ddst6[2] = GMInnerConflict(5.0)
+            ddst6[3] = GMOuterPlain(7.0, 11.0)
+            src6[1] = GMOuterPlain(0.0, 0.0)
+            src6[2] = GMOuterPlain(0.0, 0.0)
+            src6[3] = GMInnerConflict(0.0f0)
+            GC.gc(true)
+            rev(Const(gm_copyto_only!), Duplicated(dst6, ddst6), Duplicated(src6, dsrc6), tape)
+            @test dsrc6 == Union{GMInnerConflict, GMOuterPlain}[GMInnerConflict(3.0f0), GMInnerConflict(5.0), GMOuterPlain(7.0, 11.0)]
+            @test ddst6 == Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(0.0, 0.0), GMOuterPlain(0.0, 0.0), GMInnerConflict(0.0)]
+
+            # OuterPlain.b at byte 8 must not be corrupted by GMInnerConflict's inline tag at byte 8
+            src7 = Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(1.0, 2.0), GMOuterPlain(3.0, 4.0)]
+            dsrc7 = Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(0.0, 0.0), GMOuterPlain(0.0, 0.0)]
+            dst7 = copy(src7)
+            ddst7 = Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(1.5, 2.5), GMOuterPlain(3.5, 4.5)]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(dst7, ddst7), Duplicated(src7, dsrc7))
+            @test dsrc7 == Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(1.5, 2.5), GMOuterPlain(3.5, 4.5)]
+            @test ddst7 == Union{GMInnerConflict, GMOuterPlain}[GMOuterPlain(0.0, 0.0), GMOuterPlain(0.0, 0.0)]
+        end
+
+        @testset "Overlapping union shifts and nested inline unions" begin
+            v_l = Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdA(2.0), GMCmdB(3.0, 4.0), GMCmdA(5.0)]
+            dv_l = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+            autodiff(Reverse, gm_union_shift_left, Active, Duplicated(v_l, dv_l))
+            @test dv_l == Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdA(1.0), GMCmdB(2.0, 3.0), GMCmdA(4.0)]
+
+            v_r = Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 3.0), GMCmdA(4.0), GMCmdA(5.0)]
+            dv_r = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0), GMCmdA(0.0)]
+            autodiff(Reverse, gm_union_shift_right, Active, Duplicated(v_r, dv_r))
+            @test dv_r == Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 3.0), GMCmdA(4.0), GMCmdA(0.0)]
+
+            v_i = Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 3.0), GMCmdA(4.0)]
+            dv_i = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0), GMCmdA(0.0)]
+            autodiff(Reverse, gm_union_shift_identity, Active, Duplicated(v_i, dv_i))
+            @test dv_i == Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 0.0), GMCmdA(3.0)]
+
+            v_n = Union{Float64, Nothing}[nothing, 2.0, 3.0]
+            dv_n = Union{Float64, Nothing}[999.0, 0.0, 0.0]
+            dv_n[1] = nothing
+            autodiff(Reverse, gm_union_shift_from_nothing, Active, Duplicated(v_n, dv_n))
+            @test dv_n[1] === nothing
+            @test dv_n[2] ≈ 1.0
+            @test dv_n[3] ≈ 2.0
+
+            # Nested inline union (aligned, unaligned maxsz, and combined with GC pointer)
+            nu = [GMNestedUnion(1.0, 2.0, 3.0), GMNestedUnion(4.0, nothing, 5.0)]
+            dnu = [GMNestedUnion(0.0, 0.0, 0.0), GMNestedUnion(0.0, nothing, 0.0)]
+            autodiff(Reverse, gm_nested_union_copy_loss, Active, Duplicated(nu, dnu))
+            @test dnu[1].x ≈ 2.0 && dnu[1].u ≈ 5.0 && dnu[1].y ≈ 3.0
+            @test dnu[2].x ≈ 2.0 && dnu[2].u === nothing && dnu[2].y ≈ 3.0
+
+            uu = [GMUnalignedUnion(2.0f0, 3.0), GMUnalignedUnion((4.0f0, 0x01), 5.0)]
+            duu = [GMUnalignedUnion(0.0f0, 0.0), GMUnalignedUnion((0.0f0, 0x00), 0.0)]
+            autodiff(Reverse, gm_unaligned_union_copy_loss, Active, Duplicated(uu, duu))
+            @test duu[1] == GMUnalignedUnion(2.0f0, 3.0)
+            @test duu[2] == GMUnalignedUnion((5.0f0, 0x00), 3.0)
+
+            wpu = [GMWithPtrAndUnion(1.0, [2.0], 3.0), GMWithPtrAndUnion(4.0, [5.0], nothing)]
+            dwpu = [GMWithPtrAndUnion(0.0, [0.0], 0.0), GMWithPtrAndUnion(0.0, [0.0], nothing)]
+            autodiff(Reverse, gm_withptr_union_copy_loss, Active, Duplicated(wpu, dwpu))
+            @test dwpu[1].x ≈ 2.0 && dwpu[1].r == [3.0] && dwpu[1].u ≈ 5.0
+            @test dwpu[2].x ≈ 2.0 && dwpu[2].r == [3.0] && dwpu[2].u === nothing
+        end
+
+        @testset "Union batch mode, >8-float runs, zero-length, zero-size, and offset" begin
+            src_b = Union{GMCmdA, GMCmdB}[GMCmdA(2.0), GMCmdB(3.0, 4.0)]
+            dsrc_b1 = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0)]
+            dsrc_b2 = Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0)]
+            dst_b = copy(src_b)
+            ddst_b1 = Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 3.0)]
+            ddst_b2 = Union{GMCmdA, GMCmdB}[GMCmdA(10.0), GMCmdB(20.0, 30.0)]
+            autodiff(Reverse, gm_copyto_only!, BatchDuplicated(dst_b, (ddst_b1, ddst_b2)), BatchDuplicated(src_b, (dsrc_b1, dsrc_b2)))
+            @test dsrc_b1 == Union{GMCmdA, GMCmdB}[GMCmdA(1.0), GMCmdB(2.0, 3.0)]
+            @test dsrc_b2 == Union{GMCmdA, GMCmdB}[GMCmdA(10.0), GMCmdB(20.0, 30.0)]
+            @test ddst_b1 == Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0)]
+            @test ddst_b2 == Union{GMCmdA, GMCmdB}[GMCmdA(0.0), GMCmdB(0.0, 0.0)]
+
+            big_src = Union{GMBig12, Nothing}[GMBig12(ntuple(Float64, 12)), nothing]
+            big_dsrc = Union{GMBig12, Nothing}[GMBig12(ntuple(_ -> 0.0, 12)), nothing]
+            big_dst = copy(big_src)
+            big_ddst = Union{GMBig12, Nothing}[GMBig12(ntuple(i -> Float64(2i), 12)), nothing]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(big_dst, big_ddst), Duplicated(big_src, big_dsrc))
+            @test big_dsrc[1] == GMBig12(ntuple(i -> Float64(2i), 12))
+            @test big_ddst[1] == GMBig12(ntuple(_ -> 0.0, 12))
+
+            z_src = Union{GMCmdA, GMCmdB}[]
+            z_dsrc = Union{GMCmdA, GMCmdB}[]
+            z_dst = Union{GMCmdA, GMCmdB}[]
+            z_ddst = Union{GMCmdA, GMCmdB}[]
+            autodiff(Reverse, gm_copyto_only!, Duplicated(z_dst, z_ddst), Duplicated(z_src, z_dsrc))
+            @test isempty(z_dsrc)
+
+            zs_src = Union{Nothing, Missing}[nothing, missing, nothing]
+            zs_dsrc = copy(zs_src)
+            zs_dst = Union{Nothing, Missing}[missing, nothing, missing]
+            zs_ddst = copy(zs_dst)
+            autodiff(Reverse, gm_copyto_only!, Duplicated(zs_dst, zs_ddst), Duplicated(zs_src, zs_dsrc))
+            @test isequal(zs_dst, zs_src)
+
+            m_src = Union{Float64, Nothing}[nothing, 2.0, 4.0]
+            m_dsrc = Union{Float64, Nothing}[nothing, 0.0, 0.0]
+            autodiff(Reverse, gm_union_memref_offset_loss, Active, Duplicated(m_src, m_dsrc))
+            @test m_dsrc[1] === nothing && m_dsrc[2] ≈ 3.0 && m_dsrc[3] ≈ 5.0
         end
     end
 end

@@ -3272,6 +3272,7 @@ for (k, v) in (
     JuliaEnzymeNameMap[k] = v
 end
 @static if VERSION >= v"1.11-"
+    JuliaEnzymeNameMap["enz_memory_uint8"] = Memory{UInt8}
     JuliaEnzymeNameMap["enz_gm_make_zero_boxed"] = Enzyme.Compiler.gm_make_zero_boxed
 end
 
