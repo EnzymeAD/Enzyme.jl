@@ -347,17 +347,11 @@ end
 # `copy(::DataRef)`) updates only the primal count. The shadow array that the view makes
 # still gets the finalizer (see the rule for `Base.finalizer`), and that finalizer releases
 # the shadow buffer. Retain the shadow buffer too, else it is freed while still in use.
+# With runtime activity the shadow buffer of a constant is the buffer itself. The shadow
+# array is another array then too, with its own finalizer, so that needs a second `retain`.
 _retain_shadow(::Const) = nothing
-function _retain_shadow(rc::Duplicated)
-    rc.dval !== rc.val && GPUArrays.retain(rc.dval)
-    return nothing
-end
-function _retain_shadow(rc::BatchDuplicated)
-    for drc in rc.dval
-        drc !== rc.val && GPUArrays.retain(drc)
-    end
-    return nothing
-end
+_retain_shadow(rc::Duplicated) = GPUArrays.retain(rc.dval)
+_retain_shadow(rc::BatchDuplicated) = foreach(GPUArrays.retain, rc.dval)
 
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
