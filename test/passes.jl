@@ -1563,3 +1563,181 @@ end
         @test LLVM.MemoryEffects(ext_call.memory_effects) == LLVM.MemoryEffects(:read)
     end
 end
+
+@testset "inline_small_void_checks!" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("inline_small_void_checks_test")
+        T_void = LLVM.VoidType()
+        T_i8 = LLVM.Int8Type()
+        T_i64 = LLVM.Int64Type()
+        T_f64 = LLVM.DoubleType()
+        T_ptr = LLVM.PointerType(T_i8)
+        T_pptr = LLVM.PointerType(T_ptr)
+
+        get_pgcstack_ft = LLVM.FunctionType(T_pptr)
+        get_pgcstack = LLVM.Function(mod, "julia.get_pgcstack", get_pgcstack_ft)
+        safepoint_ft = LLVM.FunctionType(T_void, [T_ptr])
+        safepoint = LLVM.Function(mod, "julia.safepoint", safepoint_ft)
+        throw_ft = LLVM.FunctionType(T_void, [T_f64])
+        throw_fn = LLVM.Function(mod, "cold_domain_error", throw_ft)
+        push!(throw_fn.function_attributes, LLVM.EnumAttribute(:noreturn))
+        push!(throw_fn.function_attributes, LLVM.EnumAttribute(:noinline))
+        fabs_ft = LLVM.FunctionType(T_f64, [T_f64])
+        fabs_fn = LLVM.Function(mod, "llvm.fabs.f64", fabs_ft)
+        if LLVM.version() >= v"16"
+            fabs_fn.memory_effects = LLVM.MemoryEffects(:none)
+        else
+            push!(fabs_fn.function_attributes, LLVM.EnumAttribute(:readnone))
+        end
+
+        check_ft = LLVM.FunctionType(T_void, [T_f64])
+
+        # Eligible tiny acyclic void check with safepoint + bracketing singlethread fences
+        elig = LLVM.Function(mod, "tiny_void_check", check_ft)
+        elig.linkage = LLVM.Linkage.Private
+        LLVM.IRBuilder() do B
+            top = LLVM.BasicBlock(elig, "top")
+            retbb = LLVM.BasicBlock(elig, "ok")
+            errbb = LLVM.BasicBlock(elig, "err")
+            LLVM.position!(B, LLVM.at_end(top))
+            pgc = LLVM.call!(B, get_pgcstack_ft, get_pgcstack)
+            sp = LLVM.load!(B, T_ptr, pgc)
+            LLVM.ordering!(sp, LLVM.API.LLVMAtomicOrderingMonotonic)
+            f1 = LLVM.fence!(B, LLVM.API.LLVMAtomicOrderingSequentiallyConsistent, true)
+            LLVM.call!(B, safepoint_ft, safepoint, [sp])
+            f2 = LLVM.fence!(B, LLVM.API.LLVMAtomicOrderingSequentiallyConsistent, true)
+            _ = (f1, f2)
+            x = first(elig.parameters)
+            ax = LLVM.call!(B, fabs_ft, fabs_fn, [x])
+            cond = LLVM.fcmp!(B, LLVM.API.LLVMRealUNE, ax, LLVM.ConstantFP(T_f64, Inf))
+            LLVM.br!(B, cond, retbb, errbb)
+            LLVM.position!(B, LLVM.at_end(retbb))
+            LLVM.ret!(B)
+            LLVM.position!(B, LLVM.at_end(errbb))
+            c = LLVM.call!(B, throw_ft, throw_fn, [x])
+            push!(c.function_attributes, LLVM.EnumAttribute(:noreturn))
+            LLVM.unreachable!(B)
+        end
+
+        # Ineligible: contains a loop (cyclic CFG)
+        loopfn = LLVM.Function(mod, "cyclic_void_check", check_ft)
+        loopfn.linkage = LLVM.Linkage.Private
+        LLVM.IRBuilder() do B
+            top = LLVM.BasicBlock(loopfn, "top")
+            loop = LLVM.BasicBlock(loopfn, "loop")
+            exitbb = LLVM.BasicBlock(loopfn, "exit")
+            LLVM.position!(B, LLVM.at_end(top))
+            pgc = LLVM.call!(B, get_pgcstack_ft, get_pgcstack)
+            sp = LLVM.load!(B, T_ptr, pgc)
+            LLVM.br!(B, loop)
+            LLVM.position!(B, LLVM.at_end(loop))
+            LLVM.call!(B, safepoint_ft, safepoint, [sp])
+            cond = LLVM.fcmp!(B, LLVM.API.LLVMRealOGT, first(loopfn.parameters), LLVM.ConstantFP(T_f64, 0.0))
+            LLVM.br!(B, cond, loop, exitbb)
+            LLVM.position!(B, LLVM.at_end(exitbb))
+            LLVM.ret!(B)
+        end
+
+        # Ineligible: writes to memory
+        store_ft = LLVM.FunctionType(T_void, [LLVM.PointerType(T_i64)])
+        storefn = LLVM.Function(mod, "storing_void_fn", store_ft)
+        storefn.linkage = LLVM.Linkage.Private
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(storefn, "top")))
+            LLVM.store!(B, LLVM.ConstantInt(T_i64, 1), first(storefn.parameters))
+            LLVM.ret!(B)
+        end
+
+        # Ineligible: call-site noinline
+        noinl = LLVM.Function(mod, "callsite_noinline_check", check_ft)
+        noinl.linkage = LLVM.Linkage.Private
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(noinl, "top")))
+            LLVM.ret!(B)
+        end
+
+        caller_ft = LLVM.FunctionType(T_void, [T_f64, LLVM.PointerType(T_i64)])
+        caller = LLVM.Function(mod, "caller", caller_ft)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            x, p = collect(caller.parameters)
+            LLVM.call!(B, check_ft, elig, [x])
+            LLVM.call!(B, check_ft, loopfn, [x])
+            LLVM.call!(B, store_ft, storefn, [p])
+            cno = LLVM.call!(B, check_ft, noinl, [x])
+            push!(cno.function_attributes, LLVM.EnumAttribute(:noinline))
+            LLVM.ret!(B)
+        end
+
+        @test Enzyme.Compiler.inline_small_void_checks!(mod)
+        @test !Enzyme.Compiler.inline_small_void_checks!(mod)
+        LLVM.verify(mod)
+
+        @test haskey(elig.function_attributes, :alwaysinline)
+        @test !occursin("julia.safepoint", string(elig))
+        @test !occursin("fence", string(elig))
+        @test !occursin("load atomic", string(elig))
+
+        @test !haskey(loopfn.function_attributes, :alwaysinline)
+        @test occursin("julia.safepoint", string(loopfn))
+        @test !haskey(storefn.function_attributes, :alwaysinline)
+        @test !haskey(noinl.function_attributes, :alwaysinline)
+    end
+
+    # End-to-end: dead-return math checks (sin) are inlined without per-iteration
+    # calls or paynehanek, while still throwing DomainError on Inf.
+    function sin_sum_test(x)
+        s = zero(eltype(x))
+        @inbounds for i in eachindex(x)
+            s += sin(x[i])
+        end
+        return s
+    end
+
+    x64 = collect(range(0.1, 3.0, length = 64))
+    dx64 = zero(x64)
+    Enzyme.autodiff(Reverse, sin_sum_test, Active, Duplicated(x64, dx64))
+    @test dx64 ≈ cos.(x64)
+
+    v64 = ones(64)
+    (df64,) = Enzyme.autodiff(Forward, sin_sum_test, Duplicated, Duplicated(x64, v64))
+    @test df64 ≈ sum(cos, x64)
+
+    x32 = Float32.(x64)
+    dx32 = zero(x32)
+    Enzyme.autodiff(Reverse, sin_sum_test, Active, Duplicated(x32, dx32))
+    @test dx32 ≈ cos.(x32)
+
+    @test_throws DomainError Enzyme.autodiff(Reverse, sin_sum_test, Active, Duplicated([1.0, Inf], zeros(2)))
+    @test_throws DomainError Enzyme.autodiff(Forward, sin_sum_test, Duplicated, Duplicated([1.0, Inf], ones(2)))
+    @test_throws DomainError Enzyme.autodiff(Reverse, sin_sum_test, Active, Duplicated(Float32[1.0f0, Inf32], zeros(Float32, 2)))
+
+    # Julia < 1.12 (F64) and < 1.13 (F32) emit a prologue safepoint inside
+    # `paynehanek`, preventing DSE from deleting its unused sret call.
+    @static if VERSION >= v"1.12"
+        ir_fwd = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, sin_sum_test, Duplicated, Tuple{Duplicated{Vector{Float64}}};
+                dump_module = true, mode = Enzyme.API.DEM_ForwardMode,
+            )
+        end
+        @test !occursin(r"call [^\n]*@julia_sin_[0-9]+", ir_fwd)
+
+        ir_rev64 = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, sin_sum_test, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true,
+            )
+        end
+        @test !occursin(r"call [^\n]*@julia_sin_[0-9]+", ir_rev64)
+    end
+
+    @static if VERSION >= v"1.13"
+        ir_rev32 = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, sin_sum_test, Active, Tuple{Duplicated{Vector{Float32}}}; dump_module = true,
+            )
+        end
+        @test !occursin(r"call [^\n]*@julia_sin_[0-9]+", ir_rev32)
+        @test !occursin("paynehanek", ir_rev32)
+    end
+end
