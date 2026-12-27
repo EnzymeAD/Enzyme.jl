@@ -1,5 +1,5 @@
 using Enzyme, Test
-using LLVM
+using LLVM, LinearAlgebra, Libdl
 import GPUCompiler
 
 # How a Julia object referenced by generated code reaches Enzyme differs between GPUCompiler
@@ -235,5 +235,305 @@ end
             @test Enzyme.Compiler.absint(float_load, enzyme_ctx) == (true, 2.5)
         end
         LLVM.dispose(mod)
+    end
+end
+
+# An `InlineABI` thunk compiled while an image is generated (a package image, or the output of
+# `juliac`) can end up in the image, so its code must hold no address of the process that
+# compiled it. `prepare_aot_inline_values!` makes the code load each such address from a slot,
+# which the `llvmcall` of the thunk fills where the code runs: with a Julia value that Julia
+# relocates as an argument, or with what `cglobal` resolves.
+
+# The steps of that on modules built by hand.
+@testset "slots in place of the addresses of a process" begin
+    Compiler = Enzyme.Compiler
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_pjlvalue = LLVM.PointerType(T_jlvalue)
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, Compiler.Tracked)
+        T_i8 = LLVM.Int8Type()
+        T_i32 = LLVM.Int32Type()
+        T_word = LLVM.IntType(8 * sizeof(Int))
+        T_fn = LLVM.FunctionType(LLVM.VoidType())
+        # The address `ptr` written into the code, as a pointer to a `T`.
+        address(ptr, T) = LLVM.const_inttoptr(LLVM.ConstantInt(T_word, UInt(ptr)), LLVM.PointerType(T))
+        function entry_builder(fn)
+            B = LLVM.IRBuilder()
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            return B
+        end
+
+        # A global that stands for a Julia value, in an aggregate that a phi takes from two
+        # edges of one block and from another block.
+        mod = LLVM.Module("aggregate")
+        g = LLVM.GlobalVariable(mod, T_jlvalue, "ejl_value", Compiler.Tracked)
+        agg1 = LLVM.ConstantStruct(LLVM.Constant[g, LLVM.ConstantInt(T_i32, 1)])
+        agg2 = LLVM.ConstantStruct(LLVM.Constant[g, LLVM.ConstantInt(T_i32, 2)])
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(agg1.value_type, LLVM.LLVMType[T_i32]))
+        entry = LLVM.BasicBlock(fn, "entry")
+        other = LLVM.BasicBlock(fn, "other")
+        merge = LLVM.BasicBlock(fn, "merge")
+        B = LLVM.IRBuilder()
+        LLVM.position!(B, LLVM.at_end(entry))
+        sw = LLVM.switch!(B, fn.parameters[1], other, 2)
+        LLVM.API.LLVMAddCase(sw, LLVM.ConstantInt(T_i32, 0), merge)
+        LLVM.API.LLVMAddCase(sw, LLVM.ConstantInt(T_i32, 1), merge)
+        LLVM.position!(B, LLVM.at_end(other))
+        LLVM.br!(B, merge)
+        LLVM.position!(B, LLVM.at_end(merge))
+        phi = LLVM.phi!(B, agg1.value_type)
+        append!(phi.incoming, [(agg1, entry), (agg1, entry), (agg2, other)])
+        LLVM.ret!(B, phi)
+        LLVM.dispose(B)
+        Compiler.replace_global_with_slot!(g, LLVM.GlobalVariable(mod, T_pjlvalue, "slot"))
+        LLVM.verify(mod)
+        @test !haskey(mod.globals, "ejl_value")
+        # One load at the end of each block that the phi takes a value from.
+        @test count(inst -> inst isa LLVM.LoadInst, entry.instructions) == 1
+        @test count(inst -> inst isa LLVM.LoadInst, other.instructions) == 1
+        @test count(inst -> inst isa LLVM.InsertValueInst, entry.instructions) == 1
+        LLVM.dispose(mod)
+
+        # A Julia value by its address, which is what `unsafe_to_llvm` writes for a value
+        # without a name.
+        mod = LLVM.Module("value")
+        val = Ref(2.5)
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_prjlvalue))
+        B = entry_builder(fn)
+        LLVM.ret!(B, LLVM.const_addrspacecast(address(pointer_from_objref(val), T_jlvalue), T_prjlvalue))
+        LLVM.dispose(B)
+        slots = Compiler.AOTValueSlots(mod)
+        Compiler.relocate_baked_values!(slots)
+        LLVM.verify(mod)
+        @test length(slots.values) == 1 && slots.values[1] === val
+        @test haskey(mod.globals, Compiler.aot_value_slot_name(1))
+        Compiler.check_aot_inline_module(mod)
+        LLVM.dispose(mod)
+
+        # A call into a library, by the name of the library or by the address of that name:
+        # Julia gives the addresses 0 to 3 to the process and to its own libraries.
+        blasfunc = String(LinearAlgebra.BLAS.@blasfunc(dscal_))
+        blaslib = basename(Libdl.dlpath(Libdl.dlopen(LinearAlgebra.BLAS.libblastrampoline)))
+        mod = LLVM.Module("library")
+        fn = LLVM.Function(mod, "f", T_fn)
+        B = entry_builder(fn)
+        for name in ("ejlptr\$jl_gc_enable\$0", "ejlptr\$jl_gc_enable\$2", "ejlstr\$$blasfunc\$$blaslib")
+            LLVM.call!(B, T_fn, LLVM.Function(mod, name, T_fn))
+        end
+        LLVM.ret!(B)
+        LLVM.dispose(B)
+        slots = Compiler.AOTValueSlots(mod)
+        Compiler.relocate_library_symbols!(slots)
+        LLVM.verify(mod)
+        @test [(sym, lib) for (_, sym, lib) in Compiler.aot_symbol_slots(mod)] == [(:jl_gc_enable, ""), (Symbol(blasfunc), blaslib)]
+        @test all(f -> !startswith(f.name, "ejl"), collect(mod.functions))
+        LLVM.dispose(mod)
+
+        # A global of Julia's runtime by its name.
+        mod = LLVM.Module("global")
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_pjlvalue))
+        B = entry_builder(fn)
+        LLVM.ret!(B, LLVM.load!(B, T_pjlvalue, LLVM.GlobalVariable(mod, T_pjlvalue, "jl_nothing")))
+        LLVM.dispose(B)
+        slots = Compiler.AOTValueSlots(mod)
+        Compiler.relocate_c_globals!(slots)
+        LLVM.verify(mod)
+        @test !haskey(mod.globals, "jl_nothing")
+        @test [(sym, lib) for (_, sym, lib) in Compiler.aot_symbol_slots(mod)] == [(:jl_nothing, "")]
+        LLVM.dispose(mod)
+
+        # The addresses that Julia's code generator and `restore_lookups` write into the
+        # code: a function of Julia's runtime and one of another library, and a place in a
+        # global of the runtime, which only `dladdr` finds the symbol of.
+        gc_enable = cglobal(:jl_gc_enable)
+        blas = Libdl.dlsym(Libdl.dlopen(blaslib), blasfunc)
+        options = cglobal(:jl_options)
+        mod = LLVM.Module("address")
+        fn = LLVM.Function(mod, "f", T_fn)
+        B = entry_builder(fn)
+        LLVM.call!(B, T_fn, address(gc_enable, T_fn))
+        LLVM.call!(B, T_fn, address(blas, T_fn))
+        Sys.iswindows() || LLVM.load!(B, T_i8, address(options + 1, T_i8))
+        LLVM.ret!(B)
+        LLVM.dispose(B)
+        @test_throws "only the process compiling it has" Compiler.check_aot_inline_module(mod)
+        slots = Compiler.AOTValueSlots(mod)
+        Compiler.relocate_c_addresses!(slots)
+        LLVM.verify(mod)
+        Compiler.check_aot_inline_module(mod)
+        resolved = Set(Compiler.c_symbol_address(String(sym), lib) for (_, sym, lib) in Compiler.aot_symbol_slots(mod))
+        @test resolved == Set(Sys.iswindows() ? [gc_enable, blas] : [gc_enable, blas, options])
+        LLVM.dispose(mod)
+
+        # An address that is no symbol of a library stays, and the module is refused.
+        mod = LLVM.Module("unknown")
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_i8))
+        B = entry_builder(fn)
+        GC.@preserve val begin
+            LLVM.ret!(B, LLVM.load!(B, T_i8, address(pointer_from_objref(val), T_i8)))
+            LLVM.dispose(B)
+            slots = Compiler.AOTValueSlots(mod)
+            Compiler.relocate_c_addresses!(slots)
+            @test length(Compiler.baked_addresses(mod, false)) == 1
+            @test_throws "only the process compiling it has" Compiler.check_aot_inline_module(mod)
+        end
+        LLVM.dispose(mod)
+    end
+end
+
+# The thunks of a package that differentiates while it precompiles, in a process that loads
+# its image. Needs code that can go into an image from Julia's code generator, which wrote the
+# addresses of Julia values into the code before 1.11.
+@testset "InlineABI thunks in a package image" begin
+    if !(Enzyme.Compiler.HAS_GPUCOMPILER_2 && GPUCompiler.supports_relocatable_ir())
+        @info "InlineABI package image test skipped: Julia's code generator does not emit relocatable IR" VERSION
+    else
+        # Julia 1.14 before beta3 cannot differentiate tasks and locks (see `runtests.jl`).
+        with_tasks = !(v"1.14-" <= VERSION < v"1.14.0-beta3")
+        pkg_src = """
+        module EnzymeInlineABIAOT
+        using Enzyme, LinearAlgebra
+
+        const R = set_abi(Reverse, InlineABI)
+        const F = set_abi(Forward, InlineABI)
+
+        function gradient(f::F, x::Vector{Float64}) where {F}
+            g = zero(x)
+            Enzyme.autodiff(R, f, Active, Duplicated(x, g))
+            return g
+        end
+        derivative(f::F, x::Float64) where {F} = Enzyme.autodiff(R, f, Active(x))[1][1]
+
+        # An allocation and a tape: the type of the array is a Julia value.
+        function alloc_fn(x::Vector{Float64})
+            y = similar(x)
+            @inbounds for i in eachindex(x)
+                y[i] = sin(x[i]) * x[i]
+            end
+            s = 0.0
+            @inbounds for i in eachindex(y)
+                s += y[i] * y[i]
+            end
+            return s
+        end
+
+        # An error path that is not inlined.
+        harmonic(x) = sin(x) / x
+        d_harmonic(x::Float64) = Enzyme.autodiff(F, harmonic, Duplicated(x, 1.0))[1]
+
+        # A global, read by a function that is not inlined.
+        const SCALE = Ref(2.5)
+        @noinline _inner_scale(x) = SCALE[] * x
+        @noinline scaled(x) = _inner_scale(x) * x
+
+        # A `ccall` into a library (BLAS), and a call that the derivative rule of another one
+        # makes: the addresses of both differ in each process.
+        blas_dot(x::Vector{Float64}) = dot(x, x)
+        const A = [1.0 2.0; 3.0 4.0]
+        blas_gemv(x::Vector{Float64}) = sum(A * x)
+
+        # `nothing` in a constant aggregate.
+        function push_fn(x::Vector{Float64})
+            v = Float64[]
+            for xi in x
+                push!(v, xi * xi)
+            end
+            return sum(v)
+        end
+
+        # A call Julia cannot resolve statically: the rule for it passes Julia values (the
+        # runtime function, `Val`s, type tags) that have no name in the module.
+        const TABLE = Any[2.0, 3.0f0]
+        @noinline unstable(x, i) = x * TABLE[i]
+        unstable_sum(x) = (unstable(x, 1)::Float64) + (unstable(x, 2)::Float64)
+
+        # Globals of Julia's runtime, read through their addresses.
+        function lock_fn(x)
+            l = ReentrantLock()
+            lock(l)
+            y = x * x
+            unlock(l)
+            return y
+        end
+
+        # A derivative that the rule of `Threads.@threads` compiles on its own and links in.
+        # The collection runs in the middle of it.
+        function threads_fn(x::Vector{Float64})
+            y = zero(x)
+            Threads.@threads for i in eachindex(x)
+                GC.gc()
+                y[i] = x[i] * x[i]
+            end
+            return sum(y)
+        end
+
+        function results(x::Vector{Float64}, s::Float64)
+            res = Float64[]
+            append!(res, gradient(alloc_fn, x))
+            push!(res, d_harmonic(s))
+            push!(res, try
+                d_harmonic(Inf)
+                0.0
+            catch e
+                e isa DomainError ? 1.0 : 0.0
+            end)
+            push!(res, derivative(scaled, s))
+            append!(res, gradient(blas_dot, x))
+            append!(res, gradient(blas_gemv, x))
+            append!(res, gradient(push_fn, x))
+            push!(res, derivative(unstable_sum, s))
+            if $with_tasks
+                push!(res, derivative(lock_fn, s))
+                append!(res, gradient(threads_fn, x))
+            end
+            return res
+        end
+
+        # Compile every thunk while the image is generated.
+        const AT_BUILD = results([1.0, 2.0], 3.0)
+        end
+        """
+        build_relevant(arg::AbstractString) = !(
+            startswith(arg, "--check-bounds") || startswith(arg, "--code-coverage") ||
+                startswith(arg, "--track-allocation") || startswith(arg, "--inline") ||
+                startswith(arg, "--pkgimages") || startswith(arg, "--depwarn")
+        )
+        exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
+        push!(exec, "--pkgimages=yes")
+        code = """
+        using Enzyme, EnzymeInlineABIAOT
+        join(stdout, EnzymeInlineABIAOT.results([2.0, 3.0], 4.0), ' ')
+        """
+        expected = Float64[
+            (2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (2.0, 3.0))...,
+            (cos(4.0) * 4.0 - sin(4.0)) / 4.0^2,
+            1.0,
+            2 * 2.5 * 4.0,
+            4.0, 6.0,
+            4.0, 6.0,
+            4.0, 6.0,
+            5.0,
+        ]
+        with_tasks && append!(expected, [8.0, 4.0, 6.0])
+        mktempdir() do load_path
+            write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
+            # The first process generates the package image, the second one only loads it.
+            for _ in 1:2
+                out = IOBuffer()
+                err = IOBuffer()
+                cmd = addenv(
+                    `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
+                    "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
+                )
+                ok = success(pipeline(cmd; stdout = out, stderr = err))
+                ok || println(stderr, "InlineABI package image child failed:\n", String(take!(err)))
+                @test ok
+                if ok
+                    values = parse.(Float64, split(String(take!(out))))
+                    @test length(values) == length(expected)
+                    length(values) == length(expected) && @test values ≈ expected
+                end
+            end
+        end
     end
 end
