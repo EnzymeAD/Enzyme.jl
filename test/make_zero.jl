@@ -949,6 +949,30 @@ function Enzyme.EnzymeCore.make_zero!(
     return nothing
 end
 
+struct BitsMakeZeroStruct
+    x::Float64
+    n::Int
+    z::ComplexF64
+end
+
+mutable struct LateInactiveMakeZero
+    x::Float64
+end
+
+mutable struct LateInactiveMakeZeroField
+    x::Float64
+end
+
+struct ImmutHolderLateMakeZero
+    f::LateInactiveMakeZeroField
+    x::Float64
+end
+
+mutable struct MutHolderLateMakeZero
+    f::LateInactiveMakeZeroField
+    v::Vector{Float64}
+end
+
 mutable struct CustomIdSetVector
     data::Vector{Float64}
     calls::Int
@@ -1228,6 +1252,73 @@ _allocs_of2(f, x, s) = (f(x, s); @allocated f(x, s))
         t_lac[3][1] = 8.0
         Base.invokelatest(Enzyme.make_zero!, t_lac)
         @test lac.calls == 1 && lac.data == [0.0] && t_lac[3] == [0.0]
+    end
+end
+
+@testset "generated make_zero zero allocations and edge cases" begin
+    @testset "isbits and inactive zero allocations" begin
+        s = BitsMakeZeroStruct(3.5, 42, 1.0 + 2.0im)
+        @test _allocs_of(Enzyme.make_zero, s) == 0
+        @test Enzyme.make_zero(s) === BitsMakeZeroStruct(0.0, 42, 0.0 + 0.0im)
+
+        t = (1.5, 7, 2.0im)
+        @test _allocs_of(Enzyme.make_zero, t) == 0
+        @test Enzyme.make_zero(t) === (0.0, 7, 0.0im)
+
+        nt = (a = 1.5, b = 7, c = 2.0f0)
+        @test _allocs_of(Enzyme.make_zero, nt) == 0
+        @test Enzyme.make_zero(nt) === (a = 0.0, b = 7, c = 0.0f0)
+
+        t_type = (Int, 1.5)
+        @test _allocs_of(Enzyme.make_zero, t_type) == 0
+        @test Enzyme.make_zero(t_type) === (Int, 0.0)
+
+        imf = InactiveMutFields([1, 2], [3, 4], [5.0, 6.0])
+        imf_z = Enzyme.make_zero(imf)
+        @test imf_z.a === imf.a && imf_z.b === imf.b
+        @test imf_z.v == [0.0, 0.0] && imf_z.v !== imf.v
+
+        @test _allocs_of(Enzyme.make_zero, Empty()) == 0
+        @test _allocs_of2(Enzyme.make_zero, Empty(), Val(true)) == 0
+        @test Enzyme.make_zero("hello") === "hello"
+        @test Enzyme.make_zero(Int) === Int
+        @test Enzyme.make_zero(()) === ()
+    end
+
+    @testset "tuple copy_if_inactive topology" begin
+        a = [1.0]
+        tup = (a, inactivearr, inactivearr)
+        z = Enzyme.make_zero(tup, Val(true))
+        @test z[1] == [0.0] && z[1] !== a
+        @test z[2] === z[3]
+        @test z[2] !== inactivearr
+        @test z[2][1] !== inactivetup
+    end
+
+    @testset "world-age invalidation of make_zero activity backedges" begin
+        s = LateInactiveMakeZero(3.0)
+        sz = Enzyme.make_zero(s)
+        @test sz !== s && sz.x == 0.0
+
+        f = LateInactiveMakeZeroField(2.0)
+        ih = ImmutHolderLateMakeZero(f, 4.0)
+        ihz = Enzyme.make_zero(ih)
+        @test ihz.f !== f && ihz.f.x == 0.0 && ihz.x == 0.0
+
+        mh = MutHolderLateMakeZero(f, [5.0])
+        mhz = Enzyme.make_zero(mh)
+        @test mhz.f !== f && mhz.f.x == 0.0 && mhz.v == [0.0]
+
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveMakeZero}) = true
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveMakeZeroField}) = true
+
+        @test Base.invokelatest(Enzyme.make_zero, s) === s
+
+        ihz2 = Base.invokelatest(Enzyme.make_zero, ih)
+        @test ihz2.f === f && ihz2.x == 0.0
+
+        mhz2 = Base.invokelatest(Enzyme.make_zero, mh)
+        @test mhz2 !== mh && mhz2.f === f && mhz2.v == [0.0] && mhz2.v !== mh.v
     end
 end
 
