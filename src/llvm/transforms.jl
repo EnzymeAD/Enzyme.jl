@@ -936,7 +936,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                             src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
                         end
                         src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
-                        mark_load_dereferenceable!(src, source_typ, byref)
+                        mark_load_dereferenceable!(src, source_typ, byref, enzyme_ctx)
 
                         @static if VERSION < v"1.11-"
                         else
