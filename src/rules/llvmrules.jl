@@ -1892,69 +1892,498 @@ end
     return nothing
 end
 
-@register_fwd function genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
-    enzyme_ctx = enzyme_context()
-    if is_constant_inst(gutils, orig)
-        return true
-    end
-    width = get_width(gutils)
-
-    legal, dest_ty, _ = abs_typeof(first(orig.operands), enzyme_ctx)
-
-    if !legal
-        emit_error(B, orig, "Enzyme: could not deduce element type of value within generic_memory_copyto of " * string(first(orig.operands)) * " within " * string(orig))
-    else
-        dest_ty = Vector{Any}
-    end
-
-    ET = eltype(dest_ty)
-
-    fn = orig.parent.parent
-    world = enzyme_world()
-    if !guaranteed_nonactive(ET, world)
-        emit_error(B, orig, "Enzyme: element type $ET of generic_memory_copyto is potentially active ($reg) and not presently supported")
+@static if VERSION >= v"1.11-"
+    # Allocate a fresh, non-interned zero shadow box for `x` when populating a
+    # boxed pointer slot from a constant source. Calling `Enzyme.make_zero`
+    # generically on an `isbitstype` value like `Float64` can return Julia's
+    # globally interned `0.0` box, which reverse mode would then mutate in place.
+    function gm_make_zero_boxed(@nospecialize(x))
+        T = Core.Typeof(x)
+        if Base.isbitstype(T) && !guaranteed_const(T)
+            z = Ref{T}(Enzyme.make_zero(x))
+            return GC.@preserve z ccall(
+                :jl_new_bits,
+                Any,
+                (Any, Ptr{Cvoid}),
+                T,
+                Base.unsafe_convert(Ptr{Cvoid}, z),
+            )
+        end
+        return Enzyme.make_zero(x)
     end
 
-    args = LLVM.Value[]
-    for a in @view orig.operands[1:4]
-        v = invert_pointer(gutils, a, B)
-        push!(args, v)
-    end
-    push!(args, new_from_original(gutils, orig.operands[5]))
-    valTys = API.CValueType[
-        API.VT_Shadow,
-        API.VT_Shadow,
-        API.VT_Shadow,
-        API.VT_Shadow,
-        API.VT_Primal,
-    ]
-
-    if width == 1
-        vargs = args
-        cal = call_samefunc_with_inverted_bundles!(B, gutils, orig, vargs, valTys, false) #=lookup=#
-        debug_from_orig!(gutils, cal, orig)
-        cal.callconv = orig.callconv
-    else
-        shadowres =
-            UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
-        for idx in 1:width
-            vargs = LLVM.Value[]
-            for a in args[1:(end - 1)]
-                push!(vargs, extract_value!(B, a, idx - 1))
+    function gm_deduce_memory_type(orig::LLVM.CallInst, enzyme_ctx::EnzymeContext)
+        for op_idx in (1, 3)
+            legal, ty, _ = abs_typeof(orig.operands[op_idx], enzyme_ctx)
+            if legal && ty <: GenericMemory && isconcretetype(ty)
+                return true, ty
             end
-            push!(vargs, args[end])
-            cal =
-                call_samefunc_with_inverted_bundles!(B, gutils, orig, vargs, valTys, false) #=lookup=#
-            debug_from_orig!(gutils, cal, orig)
-            cal.callconv = orig.callconv
+        end
+        return false, nothing
+    end
+
+    function gm_callee_name(orig::LLVM.CallInst)
+        callee = orig.called_operand
+        while isa(callee, LLVM.ConstantExpr)
+            callee = callee.operands[1]
+        end
+        return (callee::LLVM.Function).name
+    end
+
+    @inline function gm_extract_lane(
+            B::LLVM.IRBuilder,
+            val::LLVM.Value,
+            is_const::Bool,
+            width::Integer,
+            idx::Integer,
+        )
+        return (width == 1 || is_const) ? val : extract_value!(B, val, idx - 1)
+    end
+
+    @inline function gm_to_p8!(b::LLVM.IRBuilder, v::LLVM.Value)
+        T_p8 = LLVM.PointerType(LLVM.Int8Type())
+        v.value_type == T_p8 && return v
+        isa(v.value_type, LLVM.IntegerType) && return inttoptr!(b, v, T_p8)
+        return bitcast!(b, v, T_p8)
+    end
+
+    @inline function gm_cast_ptr!(b::LLVM.IRBuilder, p::LLVM.Value, elem_ty::LLVM.LLVMType)
+        target = LLVM.PointerType(elem_ty, p.value_type.addrspace)
+        return p.value_type == target ? p : bitcast!(b, p, target)
+    end
+
+    @inline function gm_byte_gep!(b::LLVM.IRBuilder, ptr::LLVM.Value, off::Int, sizeT::LLVM.IntegerType)
+        return off == 0 ? ptr : inbounds_gep!(b, LLVM.Int8Type(), ptr, LLVM.Value[LLVM.ConstantInt(sizeT, off, false)])
+    end
+
+    @inline function gm_elem_ptr!(b::LLVM.IRBuilder, base::LLVM.Value, idx::LLVM.Value, elsz::Int, sizeT::LLVM.IntegerType)
+        byte_off = elsz == 1 ? idx : LLVM.mul!(b, idx, LLVM.ConstantInt(sizeT, elsz, false))
+        return inbounds_gep!(b, LLVM.Int8Type(), base, LLVM.Value[byte_off])
+    end
+
+    function gm_emit_gcloaded!(
+            builder::LLVM.IRBuilder,
+            mod::LLVM.Module,
+            owner::LLVM.Value,
+            raw_ptr::LLVM.Value,
+        )
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+        T_p8 = LLVM.PointerType(LLVM.Int8Type())
+        T_p8_13 = LLVM.PointerType(LLVM.Int8Type(), 13)
+        GTy = LLVM.FunctionType(T_p8_13, LLVM.LLVMType[T_prjlvalue, T_p8])
+        gcloaded, _ = get_function!(mod, "julia.gc_loaded", GTy)
+        owner_cast = owner.value_type == T_prjlvalue ? owner : bitcast!(builder, owner, T_prjlvalue)
+        return call!(builder, GTy, gcloaded, LLVM.Value[owner_cast, gm_to_p8!(builder, raw_ptr)])
+    end
+
+    # Emit an `n`-iteration loop (caller guarantees `n > 0`).
+    # `go_back`: `nothing` for forward `0..n-1`, or an `i1` LLVM.Value (`true` => `n-1` down to `0`).
+    function gm_emit_elem_loop!(
+            body_fn,
+            builder::LLVM.IRBuilder,
+            fn::LLVM.Function,
+            n::LLVM.Value,
+            sizeT::LLVM.IntegerType,
+            go_back::Union{LLVM.Value, Nothing},
+            prefix::String,
+        )
+        pre_bb = builder.insert_block
+        loop_bb = BasicBlock(fn, "$(prefix)_loop")
+        done_bb = BasicBlock(fn, "$(prefix)_done")
+
+        zero_v = LLVM.ConstantInt(sizeT, 0, false)
+        one_v = LLVM.ConstantInt(sizeT, 1, false)
+        if go_back !== nothing
+            n_m1 = LLVM.sub!(builder, n, one_v)
+            start_v = LLVM.select!(builder, go_back, n_m1, zero_v)
+            step_v = LLVM.select!(builder, go_back, LLVM.ConstantInt(sizeT, -1, true), one_v)
+        end
+        LLVM.br!(builder, loop_bb)
+
+        position!(builder, LLVM.at_end(loop_bb))
+        cnt = LLVM.phi!(builder, sizeT, "$(prefix)_cnt")
+        append!(cnt.incoming, [(zero_v, pre_bb)])
+        idx = if go_back === nothing
+            cnt
+        else
+            iv = LLVM.phi!(builder, sizeT, "$(prefix)_idx")
+            append!(iv.incoming, [(start_v, pre_bb)])
+            iv
+        end
+
+        body_fn(builder, idx)
+
+        latch_bb = builder.insert_block
+        cnt_next = LLVM.add!(builder, cnt, one_v)
+        append!(cnt.incoming, [(cnt_next, latch_bb)])
+        if go_back !== nothing
+            idx_next = LLVM.add!(builder, idx, step_v)
+            append!(idx.incoming, [(idx_next, latch_bb)])
+        end
+        LLVM.br!(builder, LLVM.icmp!(builder, LLVM.IntPredicate.EQ, cnt_next, n), done_bb, loop_bb)
+        position!(builder, LLVM.at_end(done_bb))
+        return nothing
+    end
+
+    # Shared boilerplate for internal void helpers with entry guard `n == 0 || (rt_act && d_dest == primal_dest)`.
+    function gm_build_void_helper!(
+            body_fn,
+            mod::LLVM.Module,
+            fname::String,
+            param_tys::Vector{LLVM.LLVMType},
+            sizeT::LLVM.IntegerType;
+            rt_act::Bool,
+            can_alloc::Bool,
+            nounwind::Bool = false,
+            n_idx::Int = length(param_tys),
+        )
+        FT = LLVM.FunctionType(LLVM.VoidType(), param_tys)
+        haskey(mod.functions, fname) && return mod.functions[fname], FT
+
+        fn = LLVM.Function(mod, fname, FT)
+        fn.linkage = LLVM.Linkage.Internal
+        if !can_alloc
+            push!(fn.function_attributes, EnumAttribute(:nofree))
+            push!(fn.function_attributes, EnumAttribute(:willreturn))
+            push!(fn.function_attributes, EnumAttribute(:mustprogress))
+            nounwind && push!(fn.function_attributes, EnumAttribute(:nounwind))
+        end
+
+        builder = IRBuilder()
+        entry = BasicBlock(fn, "entry")
+        body_bb = BasicBlock(fn, "body")
+        exit_bb = BasicBlock(fn, "exit")
+
+        position!(builder, LLVM.at_end(entry))
+        params = collect(fn.parameters)
+        d_dest, primal_dest, n = params[1], params[5], params[n_idx]
+        is_zero = LLVM.icmp!(builder, LLVM.IntPredicate.EQ, n, LLVM.ConstantInt(sizeT, 0, false))
+        skip = rt_act ? LLVM.or!(builder, is_zero, LLVM.icmp!(builder, LLVM.IntPredicate.EQ, d_dest, primal_dest)) : is_zero
+        LLVM.br!(builder, skip, exit_bb, body_bb)
+
+        position!(builder, LLVM.at_end(body_bb))
+        body_fn(builder, fn, params, exit_bb)
+
+        position!(builder, LLVM.at_end(exit_bb))
+        LLVM.ret!(builder)
+        dispose(builder)
+        return fn, FT
+    end
+
+    function gm_emit_gc_ptr_store!(
+            b::LLVM.IRBuilder,
+            d_dest::LLVM.Value,
+            dp::LLVM.Value,
+            val::LLVM.Value,
+            ptr_align::Int,
+            emit_wb::Bool,
+        )
+        st = LLVM.store!(b, val, dp)
+        LLVM.alignment!(st, ptr_align)
+        LLVM.ordering!(st, LLVM.API.LLVMAtomicOrderingUnordered)
+        emit_wb && emit_writebarrier!(b, LLVM.Value[d_dest, val])
+        return nothing
+    end
+
+    # Emit overlap-safe forward copy of GC pointer fields (src -> d_dest).
+    # When `make_zero_src` is true, creates a fresh zero shadow via `gm_make_zero_boxed`.
+    function gm_emit_copy_ptr_fields!(
+            builder::LLVM.IRBuilder,
+            fn::LLVM.Function,
+            d_dest::LLVM.Value,
+            dst_gc::LLVM.Value,
+            dst_raw::LLVM.Value,
+            src_gc::LLVM.Value,
+            src_raw::LLVM.Value,
+            n::LLVM.Value,
+            elsz::Int,
+            ptr_offsets::Vector{Int},
+            make_zero_src::Bool,
+            sizeT::LLVM.IntegerType,
+        )
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+        ptr_align = sizeof(Ptr{Cvoid})
+        dst_p8 = gm_to_p8!(builder, dst_raw)
+        src_p8 = gm_to_p8!(builder, src_raw)
+
+        after_all_bb = nothing
+        if !make_zero_src
+            copy_bb = BasicBlock(fn, "gm_ptr_copy")
+            after_all_bb = BasicBlock(fn, "gm_ptr_done")
+            LLVM.br!(builder, LLVM.icmp!(builder, LLVM.IntPredicate.EQ, dst_p8, src_p8), after_all_bb, copy_bb)
+            position!(builder, LLVM.at_end(copy_bb))
+        end
+
+        go_back = make_zero_src ? nothing : LLVM.icmp!(builder, LLVM.IntPredicate.UGT, dst_p8, src_p8)
+        gm_emit_elem_loop!(builder, fn, n, sizeT, go_back, "gm_ptr") do b, idx
+            dst_el = gm_elem_ptr!(b, dst_gc, idx, elsz, sizeT)
+            src_el = gm_elem_ptr!(b, src_gc, idx, elsz, sizeT)
+
+            for poff in ptr_offsets
+                sp = gm_cast_ptr!(b, gm_byte_gep!(b, src_el, poff, sizeT), T_prjlvalue)
+                dp = gm_cast_ptr!(b, gm_byte_gep!(b, dst_el, poff, sizeT), T_prjlvalue)
+                ld = LLVM.load!(b, T_prjlvalue, sp)
+                LLVM.alignment!(ld, ptr_align)
+                LLVM.ordering!(ld, LLVM.API.LLVMAtomicOrderingUnordered)
+
+                null_bb = BasicBlock(fn, "gm_ptr_null")
+                nonnull_bb = BasicBlock(fn, "gm_ptr_nonnull")
+                after_bb = BasicBlock(fn, "gm_ptr_after")
+                LLVM.br!(b, LLVM.icmp!(b, LLVM.IntPredicate.EQ, ld, LLVM.null(T_prjlvalue)), null_bb, nonnull_bb)
+
+                position!(b, LLVM.at_end(null_bb))
+                gm_emit_gc_ptr_store!(b, d_dest, dp, LLVM.null(T_prjlvalue), ptr_align, false)
+                LLVM.br!(b, after_bb)
+
+                position!(b, LLVM.at_end(nonnull_bb))
+                val_to_store = make_zero_src ?
+                    emit_apply_generic!(b, LLVM.Value[unsafe_to_llvm(b, gm_make_zero_boxed), ld]) : ld
+                gm_emit_gc_ptr_store!(b, d_dest, dp, val_to_store, ptr_align, true)
+                LLVM.br!(b, after_bb)
+
+                position!(b, LLVM.at_end(after_bb))
+            end
+        end
+
+        if after_all_bb !== nothing
+            LLVM.br!(builder, after_all_bb)
+            position!(builder, LLVM.at_end(after_all_bb))
+        end
+        return nothing
+    end
+
+    function emit_gm_copyto_boxed_helper!(
+            mod::LLVM.Module,
+            @nospecialize(memty::Type{<:GenericMemory}),
+            src_const::Bool,
+            rt_act::Bool,
+            is_augfwd::Bool,
+            orig_callee_name::String,
+            orig_ft::LLVM.FunctionType,
+            data_ty::LLVM.LLVMType,
+            sizeT::LLVM.IntegerType,
+        )
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+        param_tys = LLVM.LLVMType[
+            T_prjlvalue, data_ty, T_prjlvalue, data_ty, T_prjlvalue, T_prjlvalue, data_ty, sizeT,
+        ]
+        dtag = isa(data_ty, LLVM.IntegerType) ? "i" : "p"
+        fname = "enzyme_gm_copyto_boxed.$(objectid(memty)).$(Int(src_const)).$(Int(rt_act)).$(Int(is_augfwd)).$dtag.$(orig_callee_name)"
+        can_alloc = (src_const || rt_act) && !(is_augfwd && rt_act)
+
+        return gm_build_void_helper!(mod, fname, param_tys, sizeT; rt_act, can_alloc) do builder, fn, params, exit_bb
+            d_dest, d_destdata, d_src, d_srcdata, _, primal_src, primal_srcdata, n = params
+            callee_fn, _ = get_function!(mod, orig_callee_name, orig_ft)
+
+            emit_const_src_branch = function (b)
+                if is_augfwd && rt_act
+                    # Under runtime activity in augfwd, copying primal pointers keeps
+                    # d_dest[i] === dest[i] (runtime-inactive) with zero allocation.
+                    call!(b, orig_ft, callee_fn, LLVM.Value[d_dest, d_destdata, primal_src, primal_srcdata, n])
+                else
+                    dst_gc = gm_emit_gcloaded!(b, mod, d_dest, d_destdata)
+                    src_gc = gm_emit_gcloaded!(b, mod, primal_src, primal_srcdata)
+                    gm_emit_copy_ptr_fields!(
+                        b, fn, d_dest, dst_gc, d_destdata, src_gc, primal_srcdata,
+                        n, sizeof(Ptr{Cvoid}), Int[0], true, sizeT,
+                    )
+                end
+            end
+
+            emit_active_src_branch = function (b)
+                call!(b, orig_ft, callee_fn, LLVM.Value[d_dest, d_destdata, d_src, d_srcdata, n])
+            end
+
+            if src_const
+                emit_const_src_branch(builder)
+                LLVM.br!(builder, exit_bb)
+            elseif rt_act
+                const_src_bb = BasicBlock(fn, "rt_const_src")
+                act_src_bb = BasicBlock(fn, "rt_active_src")
+                LLVM.br!(builder, LLVM.icmp!(builder, LLVM.IntPredicate.EQ, d_src, primal_src), const_src_bb, act_src_bb)
+
+                position!(builder, LLVM.at_end(const_src_bb))
+                emit_const_src_branch(builder)
+                LLVM.br!(builder, exit_bb)
+
+                position!(builder, LLVM.at_end(act_src_bb))
+                emit_active_src_branch(builder)
+                LLVM.br!(builder, exit_bb)
+            else
+                emit_active_src_branch(builder)
+                LLVM.br!(builder, exit_bb)
+            end
         end
     end
 
-    return false
+    function gm_resolve_copyto_args(
+            B::LLVM.IRBuilder,
+            orig::LLVM.CallInst,
+            gutils::GradientUtils,
+            is_outer_union::Bool,
+            is_rev::Bool,
+        )
+        width = get_width(gutils)
+        rt_act = get_runtime_activity(gutils)
+        orig_dest, orig_destdata, orig_src, orig_srcdata, orig_n =
+            orig.operands[1], orig.operands[2], orig.operands[3], orig.operands[4], orig.operands[5]
+        src_const = is_constant_value(gutils, orig_src)
+        destdata_const = is_outer_union || is_constant_value(gutils, orig_destdata)
+        srcdata_const = src_const || is_outer_union || is_constant_value(gutils, orig_srcdata)
+
+        get_val = is_rev ? (v -> lookup_value(gutils, v, B)) : identity
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Tracked)
+        data_ty = orig_destdata.value_type
+
+        d_dest = get_val(invert_pointer(gutils, orig_dest, B))
+        d_destdata = get_val(destdata_const ? new_from_original(gutils, orig_destdata) : invert_pointer(gutils, orig_destdata, B))
+        primal_dest = (!is_rev || rt_act) ? get_val(new_from_original(gutils, orig_dest)) : LLVM.null(T_prjlvalue)
+        primal_src = (!is_rev || (rt_act && !src_const)) ? get_val(new_from_original(gutils, orig_src)) : LLVM.null(T_prjlvalue)
+        primal_srcdata = is_rev ? LLVM.null(data_ty) : new_from_original(gutils, orig_srcdata)
+        d_src = src_const ? primal_src : get_val(invert_pointer(gutils, orig_src, B))
+        d_srcdata = if is_rev && src_const
+            LLVM.null(data_ty)
+        else
+            get_val(srcdata_const ? new_from_original(gutils, orig_srcdata) : invert_pointer(gutils, orig_srcdata, B))
+        end
+        n = get_val(new_from_original(gutils, orig_n))
+        return (;
+            width, rt_act, src_const, destdata_const, srcdata_const, data_ty,
+            d_dest, d_destdata, d_src, d_srcdata, primal_dest, primal_src, primal_srcdata, n,
+        )
+    end
+
+    function gm_emit_direct_copyto!(
+            B::LLVM.IRBuilder,
+            gutils::GradientUtils,
+            orig::LLVM.CallInst,
+            a,
+        )
+        valTys = API.CValueType[
+            API.VT_Shadow,
+            a.destdata_const ? API.VT_Primal : API.VT_Shadow,
+            API.VT_Shadow,
+            a.srcdata_const ? API.VT_Primal : API.VT_Shadow,
+            API.VT_Primal,
+        ]
+        for idx in 1:a.width
+            vargs = LLVM.Value[
+                gm_extract_lane(B, a.d_dest, false, a.width, idx),
+                gm_extract_lane(B, a.d_destdata, a.destdata_const, a.width, idx),
+                gm_extract_lane(B, a.d_src, false, a.width, idx),
+                gm_extract_lane(B, a.d_srcdata, a.srcdata_const, a.width, idx),
+                a.n,
+            ]
+            cal = call_samefunc_with_inverted_bundles!(B, gutils, orig, vargs, valTys, false) #=lookup=#
+            debug_from_orig!(gutils, cal, orig)
+            cal.callconv = orig.callconv
+        end
+        return nothing
+    end
+
+    function gm_call_helper_lanes!(
+            B::LLVM.IRBuilder,
+            gutils::GradientUtils,
+            orig::LLVM.CallInst,
+            helper_ft::LLVM.FunctionType,
+            helper_fn::LLVM.Function,
+            a,
+            extra_args::Vector{LLVM.Value} = LLVM.Value[];
+            include_primal_srcdata::Bool = true,
+        )
+        for idx in 1:a.width
+            vargs = LLVM.Value[
+                gm_extract_lane(B, a.d_dest, false, a.width, idx),
+                gm_extract_lane(B, a.d_destdata, a.destdata_const, a.width, idx),
+                gm_extract_lane(B, a.d_src, a.src_const, a.width, idx),
+                gm_extract_lane(B, a.d_srcdata, a.srcdata_const, a.width, idx),
+                a.primal_dest,
+                a.primal_src,
+            ]
+            include_primal_srcdata && push!(vargs, a.primal_srcdata)
+            push!(vargs, a.n)
+            append!(vargs, extra_args)
+            cal = call!(B, helper_ft, helper_fn, vargs)
+            debug_from_orig!(gutils, cal, orig)
+        end
+        return nothing
+    end
 end
+
+@register_fwd function genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
+    @static if VERSION < v"1.11-"
+        return true
+    else
+        enzyme_ctx = enzyme_context()
+        if is_constant_inst(gutils, orig) || is_constant_value(gutils, orig.operands[1])
+            return true
+        end
+
+        legal, dest_ty = gm_deduce_memory_type(orig, enzyme_ctx)
+        if !legal
+            emit_error(
+                B,
+                orig,
+                "Enzyme: could not deduce element type of value within jl_genericmemory_copyto of " *
+                    string(orig.operands[1]) * " within " * string(orig),
+            )
+            return false
+        end
+
+        ae = Base.datatype_arrayelem(dest_ty)
+        a = gm_resolve_copyto_args(B, orig, gutils, ae == 2, false)
+        if ae != 1 || (!a.src_const && !a.rt_act)
+            gm_emit_direct_copyto!(B, gutils, orig, a)
+            return false
+        end
+
+        mod = orig.parent.parent.parent
+        sizeT = a.n.value_type::LLVM.IntegerType
+        helper_fn, helper_ft = emit_gm_copyto_boxed_helper!(
+            mod, dest_ty, a.src_const, a.rt_act, false, gm_callee_name(orig), orig.called_type, a.data_ty, sizeT,
+        )
+        gm_call_helper_lanes!(B, gutils, orig, helper_ft, helper_fn, a)
+        return false
+    end
+end
+
 @register_aug function genericmemory_copyto_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
-    genericmemory_copyto_fwd(B, orig, gutils, normalR, shadowR)
+    @static if VERSION < v"1.11-"
+        return true
+    else
+        enzyme_ctx = enzyme_context()
+        if is_constant_inst(gutils, orig) || is_constant_value(gutils, orig.operands[1])
+            return true
+        end
+
+        legal, dest_ty = gm_deduce_memory_type(orig, enzyme_ctx)
+        if !legal
+            emit_error(
+                B,
+                orig,
+                "Enzyme: could not deduce element type of value within jl_genericmemory_copyto of " *
+                    string(orig.operands[1]) * " within " * string(orig),
+            )
+            return false
+        end
+
+        ae = Base.datatype_arrayelem(dest_ty)
+        a = gm_resolve_copyto_args(B, orig, gutils, ae == 2, false)
+        if ae != 1 || (!a.src_const && !a.rt_act)
+            gm_emit_direct_copyto!(B, gutils, orig, a)
+            return false
+        end
+
+        mod = orig.parent.parent.parent
+        sizeT = a.n.value_type::LLVM.IntegerType
+        helper_fn, helper_ft = emit_gm_copyto_boxed_helper!(
+            mod, dest_ty, a.src_const, a.rt_act, true, gm_callee_name(orig), orig.called_type, a.data_ty, sizeT,
+        )
+        gm_call_helper_lanes!(B, gutils, orig, helper_ft, helper_fn, a)
+        return false
+    end
 end
+
 @register_rev function genericmemory_copyto_rev(B, orig, gutils, tape)
     return nothing
 end

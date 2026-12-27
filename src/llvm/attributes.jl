@@ -5,6 +5,7 @@ const nofreefns = Set{String}(
         "jl_f__compute_sparams",
         "ijl_f__compute_sparams",
         "jl_genericmemory_copyto",
+        "ijl_genericmemory_copyto",
         "jl_get_binding_value_seqcst",
         "ijl_get_binding_value_seqcst",
         "jl_eval_globalref",
