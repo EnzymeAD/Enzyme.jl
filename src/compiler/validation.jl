@@ -4,13 +4,16 @@ using Libdl
 
 module FFI
     using LLVM
+    import ...ProcessOnce, ...has_codegen
     module BLASSupport
         # TODO: LAPACK handling
         using LinearAlgebra
         using ObjectFile
         using Libdl
-        function __init__()
-            return global blas_handle = Libdl.dlopen(BLAS.libblastrampoline)
+        const blas_handle = Ref{Ptr{Cvoid}}(C_NULL)
+        function init!()
+            blas_handle[] = Libdl.dlopen(BLAS.libblastrampoline)
+            return nothing
         end
         function get_blas_symbols()
             symbols = BLAS.get_config().exported_symbols
@@ -21,13 +24,15 @@ module FFI
         end
 
         function lookup_blas_symbol(name::String)
-            return Libdl.dlsym(blas_handle::Ptr{Cvoid}, name; throw_error = false)
+            return Libdl.dlsym(blas_handle[], name; throw_error = false)
         end
     end
 
     const ptr_map = Dict{Ptr{Cvoid}, String}()
 
-    function __init__()
+    function init!()
+        BLASSupport.init!()
+        empty!(ptr_map)
         known_names = (
             "jl_alloc_array_1d",
             "jl_alloc_array_2d",
@@ -132,7 +137,18 @@ module FFI
                 ptr_map[ptr] = sym
             end
         end
-        return
+        return nothing
+    end
+
+    const init = ProcessOnce(init!)
+
+    # `__init__` does not run while a system image is generated: the compiler fills the
+    # tables on its first use then (`Compiler.ensure_compiler_init!`).
+    @inline ensure_init!() = init()
+
+    function __init__()
+        has_codegen() && init()
+        return nothing
     end
 
     function memoize!(ptr::Ptr{Cvoid}, fn::String)::String

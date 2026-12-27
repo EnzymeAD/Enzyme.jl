@@ -3272,10 +3272,19 @@ for (k, v) in (
     JuliaEnzymeNameMap[k] = v
 end
 
-function __init__()
-    API.memmove_warning!(false)
-    API.typeWarning!(false)
-    API.EnzymeNonPower2Cache!(false)
+##
+# Compiler initialization
+##
+
+# The handlers enzyme-core calls back into, the rule registrations and the ORC JIT are set up
+# on the first compilation (`ensure_compiler_init!`) and not in an `__init__`: `__init__`
+# methods are roots of a program that `juliac` trims, and the handlers reach the compiler.
+# See `Enzyme.ProcessOnce`.
+
+@noinline function init_compiler!()
+    API.ensure_init!()
+    FFI.ensure_init!()
+    JIT.init!()
     API.EnzymeSetHandler(
         Enzyme.@callback_cfunction(
             julia_error,
@@ -3374,8 +3383,21 @@ function __init__()
         )
     )
     register_alloc_rules()
-    return register_llvm_rules()
+    register_llvm_rules()
+    return nothing
 end
+
+const _compiler_init_once = Enzyme.ProcessOnce(init_compiler!)
+
+"""
+    ensure_compiler_init!()
+
+Initialize the compiler in this process if that has not been done yet (see `init_compiler!`):
+register the handlers and rules with enzyme-core and set up the JIT, after what the
+`__init__` of `API` and `FFI` sets up, in case they did not run. Called at the entry points of
+compilation. Cheap when already initialized.
+"""
+@inline ensure_compiler_init!() = _compiler_init_once()
 
 # FIXME: Use params.parent in more places where we rely on the behavior of the underlying
 function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::AbstractCompilerParams)
@@ -6466,6 +6488,7 @@ function safe_logstate()
 end
 
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    ensure_compiler_init!()
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
     # The job of an `autodiff_deferred` call is made when the call is first compiled, and
@@ -8196,6 +8219,7 @@ const DumpLLVMCall = Ref(false)
         i += 1
     end
 
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8683,8 +8707,8 @@ This is meant for the end of precompilation and not for a live session. It hands
 thunks the JIT compiled and unroots the objects their code refers to by address, so a thunk
 still held anywhere is left pointing at objects that may now be collected.
 
-Caches filled by `__init__` rather than by compiling are left alone: they are rebuilt per
-session and so never reach an image.
+What `init_compiler!` and the `__init__` of `FFI` set up (the JIT, the symbol tables of `FFI`)
+is left alone: each process sets it up again, whatever an image carries.
 """
 function clear_caches!()
     # Thunks, held as the addresses the JIT gave them, and the objects rooted because those
@@ -8764,6 +8788,7 @@ end
         edges::Union{Nothing, Vector{Any}},
         activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
+    ensure_compiler_init!()
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
@@ -8944,6 +8969,7 @@ end
         RuntimeActivity,
         StrongZero,
     }
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8999,6 +9025,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     add_edge!(edges, mi)
     activity_deps = Base.IdSet{Any}()
 
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
