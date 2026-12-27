@@ -658,6 +658,105 @@ function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Unio
     end
 end
 
+# Whether `arg` (a dynamic call whose callee always returns the concrete `RT`) has no
+# uses that expect a wider type (`Any` or a `Union`). If Julia's own inference did not
+# prove `RT` at the call site — e.g. because the callee only folded to a constant in LLVM
+# — the IR may still carry dead union-split branches (`julia.typeof`/`jl_isa`) or pass
+# `arg` to an `Any`-typed callee/return whose unbox loads would contradict `RT` under
+# path-insensitive type analysis.
+function dynamic_call_uses_compatible(arg::LLVM.CallInst, @nospecialize(RT::DataType))::Bool
+    todo = LLVM.Value[arg]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        v = pop!(todo)
+        v in seen && continue
+        push!(seen, v)
+        for u in v.uses
+            user = u.user
+            if isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.BitCastInst) ||
+                    isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
+                push!(todo, user)
+            elseif isa(user, LLVM.CallInst)
+                callee = user.called_operand
+                isa(callee, LLVM.Function) || continue
+                cnm = callee.name
+                if cnm == "julia.call" && !isempty(user.arguments)
+                    op1 = user.arguments[1]
+                    if isa(op1, LLVM.Function)
+                        cnm = op1.name
+                    end
+                end
+                if cnm == "julia.typeof" || cnm == "jl_typeof" || cnm == "ijl_typeof" ||
+                        cnm == "jl_isa" || cnm == "ijl_isa" ||
+                        cnm == "jl_f_isa" || cnm == "ijl_f_isa" ||
+                        cnm == "jl_f_typeassert" || cnm == "ijl_f_typeassert" ||
+                        cnm == "jl_type_intersection"
+                    return false
+                end
+                if !isempty(callee.blocks)
+                    args = user.arguments
+                    for i in 1:min(length(args), length(callee.parameters))
+                        args[i] == v || continue
+                        ptyp, _ = enzyme_extract_parm_type(callee, i, false)
+                        ptyp === RT || return false
+                    end
+                end
+            elseif isa(user, LLVM.RetInst)
+                _, fn_rt = enzyme_custom_extract_mi(user.parent.parent, false)
+                fn_rt === RT || return false
+            end
+        end
+    end
+    return true
+end
+
+"""
+    infer_dynamic_call_rt(arg, index, enzyme_ctx) -> Union{Nothing, DataType}
+
+If `arg` is a dynamic call `(i)jl_apply_generic(f, args...)` whose callee `f` (at
+1-based argument position `index`) is a known constant, infer its return type with
+all-`Any` arguments via `enzyme_ctx.interp`. Return that type when it is a concrete
+`DataType`, matches within `max_methods`, and has no uses expecting a wider type;
+otherwise return `nothing`.
+"""
+function infer_dynamic_call_rt(
+        arg::LLVM.CallInst, index::Int, enzyme_ctx::EnzymeContext
+    )::Union{Nothing, DataType}
+    interp = enzyme_ctx.interp
+    interp === nothing && return nothing
+    args = arg.arguments
+    index <= length(args) || return nothing
+    legal, F = absint(args[index], enzyme_ctx)
+    (!legal || F isa Core.Binding || F isa Core.Builtin) && return nothing
+    if F isa Type
+        Base.has_free_typevars(F) && return nothing
+    end
+
+    FT = Core.Typeof(F)
+    nargs = length(args) - index
+    by_arity = get(enzyme_ctx.dynamic_call_rt, FT, nothing)
+    if by_arity === nothing
+        by_arity = Dict{Int, Union{Nothing, DataType}}()
+        enzyme_ctx.dynamic_call_rt[FT] = by_arity
+    end
+    RT = get(by_arity, nargs, missing)
+    if RT === missing
+        RT = nothing
+        sig = Tuple{FT, fill(Any, nargs)...}
+        if sig isa DataType && ccall(:jl_method_table_for, Any, (Any,), sig) isa Core.MethodTable
+            inferred = infer_dynamic_sig(interp, sig)
+            if inferred !== nothing
+                add_edge!(enzyme_ctx.edges, sig)
+                RT = inferred
+            end
+        end
+        by_arity[nargs] = RT
+    end
+    RT === nothing && return nothing
+    dynamic_call_uses_compatible(arg, RT) || return nothing
+    return RT
+end
+
 const TypesNotToDisect = Set{Type}([BigFloat])
 
 function abs_typeof(
@@ -805,6 +904,14 @@ function abs_typeof(
             if nm == "jl_f_isdefined" || nm == "ijl_f_isdefined" ||
                     nm == "jl_f_has_free_typevars" || nm == "ijl_f_has_free_typevars"
                 return (true, Bool, GPUCompiler.MUT_REF)
+            end
+
+            if (nm == "jl_apply_generic" || nm == "ijl_apply_generic") &&
+                    enzyme_ctx !== nothing && enzyme_ctx.interp !== nothing
+                RT = infer_dynamic_call_rt(arg, index, enzyme_ctx)
+                if RT !== nothing
+                    return (true, RT, GPUCompiler.MUT_REF)
+                end
             end
 
             if nm == "jl_f_apply_type" || nm == "ijl_f_apply_type"

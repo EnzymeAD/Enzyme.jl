@@ -7083,6 +7083,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         end
     end
 
+    enzyme_ctx.interp = interp
+
     retype_allocas = Set{LLVM.Function}()
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         fn = isa(inst, LLVM.CallInst) ? inst.called_operand : nothing
