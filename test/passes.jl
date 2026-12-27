@@ -1731,3 +1731,179 @@ end
         @test !occursin("ijl_svec_fill", ir)
     end
 end
+
+struct _GCInitNestedImm
+    a::Float64
+    b::Vector{Float64}
+end
+
+mutable struct _GCInitMutBox
+    pad::UInt64
+    mem::Vector{Float64}
+    len::Int
+end
+
+mutable struct _GCInitUnionBox
+    u_inline::Union{Int, Float64}
+    v::Vector{Float64}
+    u_boxed::Union{Vector{Float64}, Nothing}
+end
+
+@testset "initialize_gc_alloc_ptrs!" begin
+    ptr_size = sizeof(Ptr{Cvoid})
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Base.RefValue{Float64}) == Int[]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Base.RefValue{Vector{Float64}}) == [0]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Base.RefValue{_GCInitNestedImm}) == [Int(fieldoffset(_GCInitNestedImm, 2))]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], _GCInitMutBox) == [Int(fieldoffset(_GCInitMutBox, 2))]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], _GCInitUnionBox) ==
+        [Int(fieldoffset(_GCInitUnionBox, 2)), Int(fieldoffset(_GCInitUnionBox, 3))]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], String) == Int[]
+    @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Core.SimpleVector) == Int[]
+    @static if VERSION >= v"1.11"
+        @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Vector{Float64}) == [ptr_size]
+        @test Enzyme.Compiler.gc_pointer_offsets!(Int[], Memory{Float64}) == Int[]
+    end
+
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_p0 = LLVM.PointerType(T_jlvalue, 0)
+        T_int8 = LLVM.Int8Type()
+        T_intptr = convert(LLVM.LLVMType, Int)
+        T_pint8 = LLVM.PointerType(T_int8)
+
+        mod = LLVM.Module("init_gc_alloc_ptrs_test")
+        mod.datalayout = string(LLVM.DataLayout(Enzyme.Compiler.JIT.get_tm()))
+        alloc_ft = LLVM.FunctionType(T_prjlvalue, [T_pint8, T_intptr, T_prjlvalue])
+        alloc_fn = LLVM.Function(mod, "julia.gc_alloc_obj", alloc_ft)
+        wb_ft = LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_prjlvalue])
+        wb_fn = LLVM.Function(mod, "julia.write_barrier", wb_ft)
+        sp_ft = LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue])
+        sp_fn = LLVM.Function(mod, "some_safepoint", sp_ft)
+
+        tag_for(T) = LLVM.const_addrspacecast(
+            LLVM.const_inttoptr(
+                LLVM.ConstantInt(T_intptr, reinterpret(UInt, pointer_from_objref(T))),
+                T_p0,
+            ),
+            T_prjlvalue,
+        )
+
+        # 1. Uninitialized pointer field before a safepoint gets an atomic null store.
+        f_uninit = LLVM.Function(mod, "uninit_before_sp", LLVM.FunctionType(LLVM.VoidType(), [T_pint8]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_uninit, "top")))
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[first(f_uninit.parameters), LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_uninit)
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_uninit)
+        ir_uninit = string(f_uninit)
+        @test occursin("store atomic", ir_uninit) && occursin("null", ir_uninit) && occursin("singlethread", ir_uninit)
+
+        # 2. Already initialized before safepoint (with intervening write_barrier): untouched.
+        f_init = LLVM.Function(mod, "init_before_sp", LLVM.FunctionType(LLVM.VoidType(), [T_pint8, T_prjlvalue]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_init, "top")))
+            ptls, val = collect(f_init.parameters)
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[ptls, LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            p8 = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_int8, 11))
+            gep = LLVM.inbounds_gep!(B, T_int8, p8, LLVM.Value[LLVM.ConstantInt(T_intptr, Int(fieldoffset(_GCInitMutBox, 2)))])
+            slot = LLVM.bitcast!(B, gep, LLVM.PointerType(T_prjlvalue, 11))
+            LLVM.store!(B, val, slot)
+            LLVM.call!(B, wb_ft, wb_fn, LLVM.Value[obj, val])
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_init)
+
+        # 3. `store undef` does not count as initialization.
+        f_undef = LLVM.Function(mod, "undef_before_sp", LLVM.FunctionType(LLVM.VoidType(), [T_pint8]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_undef, "top")))
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[first(f_undef.parameters), LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            p8 = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_int8, 11))
+            gep = LLVM.inbounds_gep!(B, T_int8, p8, LLVM.Value[LLVM.ConstantInt(T_intptr, Int(fieldoffset(_GCInitMutBox, 2)))])
+            slot = LLVM.bitcast!(B, gep, LLVM.PointerType(T_prjlvalue, 11))
+            LLVM.store!(B, LLVM.UndefValue(T_prjlvalue), slot)
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_undef)
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_undef)
+
+        # 4. Core.SimpleVector initializes svec->length (offset 0) and data pointers.
+        f_svec = LLVM.Function(mod, "uninit_svec", LLVM.FunctionType(LLVM.VoidType(), [T_pint8]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_svec, "top")))
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[first(f_svec.parameters), LLVM.ConstantInt(T_intptr, 3 * ptr_size), tag_for(Core.SimpleVector)])
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_svec)
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_svec)
+        ir_svec = string(f_svec)
+        @test occursin("store atomic i$(8 * sizeof(Int)) 0", ir_svec)
+        @test count("null,", ir_svec) == 2
+
+        # 5. Partial `insertvalue` from `undef` leaves the pointer slot uninitialized;
+        # a complete `insertvalue` chain covering the pointer slot is untouched;
+        # overwriting a valid struct's pointer field with `undef` is caught;
+        # `zeroinitializer` covers all slots.
+        T_box = LLVM.StructType([LLVM.Int64Type(), T_prjlvalue, T_intptr])
+        f_iv_partial = LLVM.Function(mod, "iv_partial", LLVM.FunctionType(LLVM.VoidType(), [T_pint8]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_iv_partial, "top")))
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[first(f_iv_partial.parameters), LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            dst = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_box, 11))
+            iv = LLVM.insert_value!(B, LLVM.UndefValue(T_box), LLVM.ConstantInt(LLVM.Int64Type(), 1), [0])
+            LLVM.store!(B, iv, dst)
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_iv_partial)
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_iv_partial)
+
+        f_iv_full = LLVM.Function(mod, "iv_full", LLVM.FunctionType(LLVM.VoidType(), [T_pint8, T_prjlvalue]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_iv_full, "top")))
+            ptls, val = collect(f_iv_full.parameters)
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[ptls, LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            dst = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_box, 11))
+            iv0 = LLVM.insert_value!(B, LLVM.UndefValue(T_box), LLVM.ConstantInt(LLVM.Int64Type(), 1), [0])
+            iv1 = LLVM.insert_value!(B, iv0, val, [1])
+            LLVM.store!(B, iv1, dst)
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_iv_full)
+
+        f_iv_clobber = LLVM.Function(mod, "iv_clobber", LLVM.FunctionType(LLVM.VoidType(), [T_pint8, T_box]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_iv_clobber, "top")))
+            ptls, valid_box = collect(f_iv_clobber.parameters)
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[ptls, LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            dst = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_box, 11))
+            iv = LLVM.insert_value!(B, valid_box, LLVM.UndefValue(T_prjlvalue), [1])
+            LLVM.store!(B, iv, dst)
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_iv_clobber)
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_iv_clobber)
+
+        f_zeroinit = LLVM.Function(mod, "zeroinit_before_sp", LLVM.FunctionType(LLVM.VoidType(), [T_pint8]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f_zeroinit, "top")))
+            obj = LLVM.call!(B, alloc_ft, alloc_fn, LLVM.Value[first(f_zeroinit.parameters), LLVM.ConstantInt(T_intptr, sizeof(_GCInitMutBox)), tag_for(_GCInitMutBox)])
+            dst = LLVM.addrspacecast!(B, obj, LLVM.PointerType(T_box, 11))
+            LLVM.store!(B, LLVM.null(T_box), dst)
+            LLVM.call!(B, sp_ft, sp_fn, LLVM.Value[obj])
+            LLVM.ret!(B)
+        end
+        @test !Enzyme.Compiler.initialize_gc_alloc_ptrs!(f_zeroinit)
+
+        LLVM.verify(mod)
+    end
+end
