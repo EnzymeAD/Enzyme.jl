@@ -963,3 +963,23 @@ end
         end
     end
 end
+
+@noinline function _threads_noinline_sq!(y, x)
+    Threads.@threads for i in eachindex(x)
+        @inbounds y[i] = x[i]^2
+    end
+    return nothing
+end
+
+@testset "Batched reverse @noinline @threads helper $(Threads.nthreads())" begin
+    function call_noinline_threads(x)
+        y = similar(x)
+        _threads_noinline_sq!(y, x)
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 32))
+    dx1, dx2 = zero(x), zero(x)
+    Enzyme.autodiff(Reverse, call_noinline_threads, Active, BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ 2.0 .* x
+    @test dx2 ≈ 2.0 .* x
+end
