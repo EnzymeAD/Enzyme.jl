@@ -740,8 +740,61 @@ function test_make_zero!(make_zero! = Enzyme.make_zero!)
         @testset "active/mixed type error" begin
             @test_throws ArgumentError make_zero!((1.0,))
             @test_throws ArgumentError make_zero!((1.0, [1.0]))
+            @test_throws ArgumentError make_zero!((a = 1.0,))
+            @test_throws ArgumentError make_zero!((a = 1.0, b = [1.0]))
             @test_throws ArgumentError make_zero!((Incomplete("a", 1.0, 1.0im),))  # issue #1935
         end
+    end
+    @testset "zero-allocation Tuple and NamedTuple" begin
+        call_zero!(f::F, x) where {F} = (f(x); nothing)
+
+        t16 = ntuple(_ -> ones(4), Val(16))
+        call_zero!(make_zero!, t16)
+        @test all(iszero, t16[1])
+        for v in t16
+            fill!(v, 1.0)
+        end
+        @test (@allocated call_zero!(make_zero!, t16)) == 0
+        @test all(v -> all(iszero, v), t16)
+
+        het = ([1.0, 2.0], Float32[3.0 4.0], Ref(5.0), 6, nothing)
+        call_zero!(make_zero!, het)
+        het[1] .= 1.0
+        het[2] .= 2.0f0
+        het[3][] = 3.0
+        @test (@allocated call_zero!(make_zero!, het)) == 0
+        @test all(iszero, het[1]) && all(iszero, het[2]) && het[3][] == 0.0
+
+        nt = (a = [1.0, 2.0], b = (c = [3.0f0], d = 1))
+        call_zero!(make_zero!, nt)
+        nt.a .= 1.0
+        nt.b.c .= 2.0f0
+        @test (@allocated call_zero!(make_zero!, nt)) == 0
+        @test all(iszero, nt.a) && all(iszero, nt.b.c)
+
+        shared = [1.0, 2.0]
+        aliased = (shared, shared)
+        call_zero!(make_zero!, aliased)
+        shared .= 3.0
+        @test (@allocated call_zero!(make_zero!, aliased)) == 0
+        @test aliased[1] === shared && aliased[2] === shared && all(iszero, shared)
+
+        # Custom types inside tuples still invoke the custom method with IdSet
+        cv = CustomVector([1.0, 2.0])
+        @test_logs (:info, "make_zero!(::CustomVector)") (:info, "make_zero!(::CustomVector)") make_zero!((cv, cv))
+        @test all(iszero, cv.data)
+
+        # Cyclic containers inside tuples still terminate via IdSet
+        cyc = Vector{Any}(undef, 2)
+        cyc[1] = cyc
+        cyc[2] = [1.0]
+        @test_noerr make_zero!((cyc,))
+        @test cyc[1] === cyc && cyc[2] == [0.0]
+
+        # Mutable / non-bitstype AbstractFloat elements still fall back cleanly
+        bf = [BigFloat(1.5)]
+        make_zero!((bf,))
+        @test iszero(bf[1])
     end
     @testset "containing IO" begin  # issue #2091
         f = WithIO([1.0, 2.0], stdout)
@@ -757,15 +810,26 @@ function test_remake_zero!()
     test_make_zero!(Enzyme.remake_zero!)
 
     return @testset "Immutable" begin
+        call_remake!(x) = (Enzyme.remake_zero!(x); nothing)
+
         x = (0.0, [4.5])
-        Enzyme.remake_zero!(x)
+        call_remake!(x)
         @test x[1] == 0.0
+        @test x[2][1] == 0.0
+        x[2][1] = 4.5
+        @test (@allocated call_remake!(x)) == 0
         @test x[2][1] == 0.0
 
         x = (2.0, [4.5])
-        Enzyme.remake_zero!(x)
+        call_remake!(x)
         @test x[1] == 2.0
         @test x[2][1] == 0.0
+
+        nt = (a = 2.0, b = [4.5])
+        call_remake!(nt)
+        nt.b[1] = 4.5
+        @test (@allocated call_remake!(nt)) == 0
+        @test nt.a == 2.0 && nt.b[1] == 0.0
     end
 end
 @testset "make_zero" test_make_zero()

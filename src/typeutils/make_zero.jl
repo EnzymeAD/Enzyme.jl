@@ -411,6 +411,72 @@ function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
     return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
 end
 
+@static if VERSION < v"1.11-"
+    const _SimpleZeroableLeaf = Union{
+        Base.RefValue{<:AbstractFloat},
+        Base.RefValue{<:Complex{<:AbstractFloat}},
+        Array{<:AbstractFloat},
+        Array{<:Complex{<:AbstractFloat}},
+    }
+else
+    const _SimpleZeroableLeaf = Union{
+        Base.RefValue{<:AbstractFloat},
+        Base.RefValue{<:Complex{<:AbstractFloat}},
+        Array{<:AbstractFloat},
+        Array{<:Complex{<:AbstractFloat}},
+        GenericMemory{<:Any, <:AbstractFloat},
+        GenericMemory{<:Any, <:Complex{<:AbstractFloat}},
+    }
+end
+
+# True when `make_zero!`/`remake_zero!` on `T` can skip allocating an `IdSet`:
+# every reachable element is a built-in float/complex array, memory, or ref
+# (where re-zeroing an aliased reference is idempotent), a float/complex scalar,
+# or guaranteed constant, so no reference cycle can exist.
+Base.@assume_effects :removable :foldable :nothrow @inline function _make_zero_no_seen(@nospecialize(T::Type))::Bool
+    if T <: _SimpleZeroableLeaf
+        return Base.isconcretetype(T) && Base.isbitstype(eltype(T))
+    end
+    if T <: AbstractFloat || T <: Complex{<:AbstractFloat}
+        return Base.isbitstype(T)
+    end
+    if guaranteed_const(T)
+        return true
+    end
+    if T <: Tuple && Base.isconcretetype(T)
+        for i in 1:fieldcount(T)
+            _make_zero_no_seen(fieldtype(T, i)) || return false
+        end
+        return true
+    end
+    if T <: NamedTuple && Base.isconcretetype(T)
+        return _make_zero_no_seen(T.parameters[2])
+    end
+    return false
+end
+
+@inline _make_zero_tuple!(::F, ::Tuple{}) where {F} = nothing
+
+@inline function _make_zero_tuple!(f::F, prev::Tuple) where {F}
+    xi = first(prev)
+    if xi isa Tuple
+        _make_zero_tuple!(f, xi)
+    elseif xi isa NamedTuple
+        _make_zero_tuple!(f, Tuple(xi))
+    else
+        SBT = Core.Typeof(xi)
+        activitystate = active_reg_nothrow(SBT)
+        if activitystate == AnyState
+        elseif activitystate == DupState
+            EnzymeCore.make_zero!(xi, nothing)
+        elseif f === EnzymeCore.make_zero!
+            msg = "cannot set $xi to zero in-place, as it contains differentiable values in immutable positions\nIf the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
+            throw(ArgumentError(msg))
+        end
+    end
+    return _make_zero_tuple!(f, Base.tail(prev))
+end
+
 macro register_make_zero_inplace(sym)
     return quote
         @inline function $sym(
@@ -647,6 +713,24 @@ macro register_make_zero_inplace(sym)
                 else
                     $sym(v, seen)
                 end
+            end
+            return nothing
+        end
+
+        @inline function $sym(prev::T)::Nothing where {T <: Tuple}
+            if _make_zero_no_seen(T)
+                _make_zero_tuple!($sym, prev)
+            else
+                $sym(prev, Base.IdSet())
+            end
+            return nothing
+        end
+
+        @inline function $sym(prev::T)::Nothing where {T <: NamedTuple}
+            if _make_zero_no_seen(T)
+                _make_zero_tuple!($sym, Tuple(prev))
+            else
+                $sym(prev, Base.IdSet())
             end
             return nothing
         end
