@@ -210,7 +210,9 @@ end
 function prepare!(mod)
     Compiler.modern_write_barriers!(mod)
     # If Julia compiles this module (the `llvmcall` ABIs), the LateLowerGCFrame pass of
-    # Julia runs on it and the Enzyme pipeline does not. Mark the return roots here also.
+    # Julia runs on it and the Enzyme pipeline does not. Mark the return roots and
+    # preserve safepoint memory effects here also.
+    Compiler.preserve_safepoint_effects!(mod)
     if Compiler.RETURN_ROOTS_ATTRIBUTE
         for f in mod.functions
             Compiler.mark_return_roots!(f)

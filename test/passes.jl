@@ -444,7 +444,7 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @jl_get_abi_converter"
@@ -495,11 +495,72 @@ end
                 }
                 """,
             )
-            Enzyme.Compiler.rewrite_abi_converter_calls!(mod)
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, Enzyme.EnzymeContext(Base.get_world_counter()))
             @test @filecheck begin
                 @check_label "define double @trampoline"
                 @check_not "call ptr @ijl_get_abi_converter"
                 @check "phi ptr [ %fptr, %top ], [ @gfthunk, %guard_pass ]"
+                string(mod)
+            end
+        end
+    end
+
+    struct _PassRooted
+        a::Vector{Float64}
+        b::Float64
+    end
+
+    @testset "Rewrite abi converter calls attaches gfthunk type attributes" begin
+        sigt = Tuple{typeof(identity), _PassRooted}
+        declrt = _PassRooted
+        LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module,
+                """
+                @jl_world_counter = external global i64
+                @declrt = external constant ptr
+                @sigt = external constant ptr
+                @cfuncdata = private global [8 x ptr] [ptr @gfthunk, ptr null, ptr null, ptr null, ptr @gfthunk, ptr @declrt, ptr @sigt, ptr inttoptr (i64 1 to ptr)]
+
+                declare ptr @ijl_get_abi_converter(ptr, ptr)
+
+                define internal void @gfthunk(ptr sret({ ptr addrspace(10), double }) %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots) {
+                top:
+                  ret void
+                }
+
+                define void @trampoline(ptr %ct, ptr %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots) {
+                top:
+                  %last_world_p = getelementptr inbounds i64, ptr @cfuncdata, i32 1
+                  %last_world = load atomic i64, ptr %last_world_p acquire, align 8
+                  %fptr = load atomic ptr, ptr @cfuncdata monotonic, align 8
+                  %world = load atomic i64, ptr @jl_world_counter acquire, align 8
+                  %stale = icmp ne i64 %last_world, %world
+                  br i1 %stale, label %guard_pass, label %guard_exit
+
+                guard_pass:
+                  %cw = call ptr @ijl_get_abi_converter(ptr %ct, ptr @cfuncdata)
+                  br label %guard_exit
+
+                guard_exit:
+                  %target = phi ptr [ %fptr, %top ], [ %cw, %guard_pass ]
+                  call void %target(ptr sret({ ptr addrspace(10), double }) %sret, ptr %roots, ptr addrspace(11) %arg, ptr %arg_roots)
+                  ret void
+                }
+                """,
+            )
+            enzyme_ctx = Enzyme.EnzymeContext(Base.get_world_counter())
+            Enzyme.Compiler.record_julia_value!(enzyme_ctx, "declrt", declrt, Enzyme.Compiler.unsafe_to_pointer(declrt))
+            Enzyme.Compiler.record_julia_value!(enzyme_ctx, "sigt", sigt, Enzyme.Compiler.unsafe_to_pointer(sigt))
+            Enzyme.Compiler.rewrite_abi_converter_calls!(mod, enzyme_ctx)
+            gf = mod.functions["gfthunk"]
+            @test haskey(gf.function_attributes, "enzymejl_rt")
+            @test haskey(gf.function_attributes, "enzymejl_sigt")
+            @test haskey(gf.parameter_attributes[2], "enzymejl_returnRoots")
+            @test @filecheck begin
+                @check_label "define void @trampoline"
+                @check "call void %target"
+                @check_same "\"enzymejl_returnRoots\"=\"1\""
                 string(mod)
             end
         end
@@ -1391,4 +1452,114 @@ end
     @test occursin("call void @gpu_signal_exception()", ir)
     @test !occursin("jl_throw", ir)
     @test !occursin("julia.gc_alloc_obj", ir)
+end
+
+@testset "preserve_safepoint_effects!" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("safepoint_effects")
+        T_void = LLVM.VoidType()
+        T_i64 = LLVM.Int64Type()
+        T_pi64 = LLVM.PointerType(T_i64)
+
+        sp_ft = LLVM.FunctionType(T_void, [T_pi64])
+        sp = LLVM.Function(mod, "julia.safepoint", sp_ft)
+        sp.memory_effects = LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
+
+        ext_ft = LLVM.FunctionType(T_i64, [T_i64])
+        ext = LLVM.Function(mod, "external_helper", ext_ft)
+
+        # 1. `readonly` leaf containing `julia.safepoint`
+        leaf_ft = LLVM.FunctionType(T_i64, [T_pi64])
+        leaf = LLVM.Function(mod, "leaf_safepoint", leaf_ft)
+        leaf.memory_effects = LLVM.MemoryEffects(:read)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(leaf, "top")))
+            LLVM.call!(B, sp_ft, sp, [first(leaf.parameters)])
+            v = LLVM.load!(B, T_i64, first(leaf.parameters))
+            LLVM.ret!(B, v)
+        end
+
+        # 2. `readnone` transitive caller with a `readonly` call-site attribute
+        caller_ft = LLVM.FunctionType(T_i64, [T_pi64])
+        caller = LLVM.Function(mod, "caller_of_safepoint", caller_ft)
+        caller.memory_effects = LLVM.MemoryEffects(:none)
+        caller_call = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            c = LLVM.call!(B, leaf_ft, leaf, [first(caller.parameters)])
+            c.memory_effects = LLVM.MemoryEffects(:read)
+            LLVM.ret!(B, c)
+            c
+        end
+
+        # 3. `argmemonly` function containing `julia.safepoint`
+        argmem_fn = LLVM.Function(mod, "argmem_safepoint", leaf_ft)
+        argmem_fn.memory_effects = LLVM.MemoryEffects(argmem = :readwrite)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(argmem_fn, "top")))
+            LLVM.call!(B, sp_ft, sp, [first(argmem_fn.parameters)])
+            LLVM.ret!(B, LLVM.ConstantInt(T_i64, 0))
+        end
+
+        # 4. `writeonly` function containing `julia.safepoint`
+        writeonly_fn = LLVM.Function(mod, "writeonly_safepoint", leaf_ft)
+        writeonly_fn.memory_effects = LLVM.MemoryEffects(:write)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(writeonly_fn, "top")))
+            LLVM.call!(B, sp_ft, sp, [first(writeonly_fn.parameters)])
+            LLVM.store!(B, LLVM.ConstantInt(T_i64, 1), first(writeonly_fn.parameters))
+            LLVM.ret!(B, LLVM.ConstantInt(T_i64, 0))
+        end
+
+        # 5. Functions that do not reach `julia.safepoint` stay untouched
+        pure_ft = LLVM.FunctionType(T_i64, [T_i64])
+        pure_fn = LLVM.Function(mod, "pure_leaf", pure_ft)
+        pure_fn.memory_effects = LLVM.MemoryEffects(:none)
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(pure_fn, "top")))
+            LLVM.ret!(B, LLVM.add!(B, first(pure_fn.parameters), LLVM.ConstantInt(T_i64, 1)))
+        end
+
+        ext_caller = LLVM.Function(mod, "ext_readonly_caller", pure_ft)
+        ext_caller.memory_effects = LLVM.MemoryEffects(:read)
+        ext_call = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(ext_caller, "top")))
+            c = LLVM.call!(B, ext_ft, ext, [first(ext_caller.parameters)])
+            c.memory_effects = LLVM.MemoryEffects(:read)
+            LLVM.ret!(B, c)
+            c
+        end
+
+        @test Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        # Idempotent on a second run.
+        @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        LLVM.verify(mod)
+
+        for obj in (leaf, caller, caller_call, argmem_fn, writeonly_fn)
+            eff = LLVM.MemoryEffects(obj.memory_effects)
+            @test eff[:inaccessiblemem] == :readwrite
+        end
+
+        if LLVM.version() >= v"16"
+            @test LLVM.MemoryEffects(leaf.memory_effects) ==
+                LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(caller.memory_effects) ==
+                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
+                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
+                LLVM.MemoryEffects(:write; inaccessiblemem = :readwrite)
+        else
+            @test LLVM.MemoryEffects(leaf.memory_effects) == LLVM.MemoryEffects(:readwrite)
+            @test LLVM.MemoryEffects(caller.memory_effects) ==
+                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
+                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
+                LLVM.MemoryEffects(:readwrite)
+        end
+
+        @test LLVM.MemoryEffects(pure_fn.memory_effects) == LLVM.MemoryEffects(:none)
+        @test LLVM.MemoryEffects(ext_caller.memory_effects) == LLVM.MemoryEffects(:read)
+        @test LLVM.MemoryEffects(ext_call.memory_effects) == LLVM.MemoryEffects(:read)
+    end
 end

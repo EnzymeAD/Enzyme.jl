@@ -494,3 +494,127 @@ end
         end
     end
 end
+
+@noinline function safepoint_check_valid(v::Vector{Float64}, k::Int)
+    s = true
+    GC.@preserve v begin
+        p = pointer(v)
+        for i in 1:8
+            s &= isfinite(unsafe_load(p, i + (k & 7)))
+        end
+    end
+    return s
+end
+
+@noinline function safepoint_make_and_check(x::Vector{Float64})
+    v = similar(x)
+    @inbounds for i in eachindex(x)
+        v[i] = x[i] * 2.0 + 1.0
+    end
+    ok = true
+    for k in 1:16
+        ok &= safepoint_check_valid(v, k)
+    end
+    return v, ok
+end
+
+function safepoint_readonly_outer(x::Vector{Float64})
+    v, ok = safepoint_make_and_check(x)
+    return ok ? sum(v) : 0.0
+end
+
+@noinline function safepoint_math_kernel(x::Vector{Float64})
+    work = Vector{Float64}(undef, length(x))
+    s = 0.0
+    @inbounds for i in eachindex(x)
+        z = tanh(x[i])
+        work[i] = sqrt(1.0 - z * z)
+        s += z * work[i]
+    end
+    return s
+end
+
+@testset "Safepoint-reaching functions drop readonly before GC lowering (#4348, #4054)" begin
+    function is_non_safepoint_attr(body::AbstractString)
+        occursin(r"\b(readonly|readnone|argmemonly)\b", body) && return true
+        m = match(r"memory\(([^)]+)\)", body)
+        m === nothing && return false
+        spec = m.captures[1]
+        !occursin("write", spec) && return true
+        return occursin(r"^argmem:\s*\w+$", strip(spec))
+    end
+
+    # Before post_optimize! (second_stage = false), the read-only callee remains read-only
+    # so pre-GC optimizations and AD can exploit it; after GC lowering (second_stage = true),
+    # it must allow inaccessiblemem writes so LateLowerGCFrame roots live objects across it.
+    function check_safepoint_fn_effects(f, TT)
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, f, Active, TT;
+                second_stage = true, dump_module = true, raw = true, debuginfo = :none,
+            )
+        end
+        non_sp_groups = Set{String}()
+        for line in split(ir, '\n')
+            m = match(r"^attributes #(\d+) = \{ (.+) \}$", line)
+            m === nothing && continue
+            is_non_safepoint_attr(m.captures[2]) && push!(non_sp_groups, m.captures[1])
+        end
+        # Every defined function with a lowered volatile safepoint load must not use
+        # a non-safepoint attribute group.
+        cur_attr = nothing
+        checked = 0
+        for line in split(ir, '\n')
+            if startswith(line, "define ")
+                m = match(r"#(\d+)\s*(?:!dbg !\d+\s*)?\{$", line)
+                cur_attr = m === nothing ? nothing : m.captures[1]
+            elseif line == "}"
+                cur_attr = nothing
+            elseif cur_attr !== nothing && occursin("load volatile i64", line) && occursin("%safepoint", line)
+                @test !(cur_attr in non_sp_groups)
+                checked += 1
+            end
+        end
+        return checked
+    end
+
+    @test check_safepoint_fn_effects(safepoint_readonly_outer, Tuple{Duplicated{Vector{Float64}}}) >= 1
+    @test check_safepoint_fn_effects(safepoint_math_kernel, Tuple{Duplicated{Vector{Float64}}}) >= 1
+
+    # Verify read-only detection still marks `safepoint_check_valid` before GC lowering.
+    pre_ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, safepoint_readonly_outer, Active, Tuple{Duplicated{Vector{Float64}}};
+            second_stage = false, dump_module = true, raw = true, debuginfo = :none,
+        )
+    end
+    m_def = match(r"define [^\n]*@julia_safepoint_check_valid[^\n]*#(\d+)", pre_ir)
+    @test m_def !== nothing
+    if m_def !== nothing
+        grp = m_def.captures[1]
+        m_attr = match(Regex("attributes #$grp = \\{ ([^\\n]+) \\}"), pre_ir)
+        @test m_attr !== nothing && is_non_safepoint_attr(m_attr.captures[1])
+    end
+
+    # Numerical sanity check (both FFIABI and DefaultABI/llvmcall paths).
+    x = fill(1.5, 32)
+    dx = zero(x)
+    _, v = autodiff(ReverseWithPrimal, safepoint_readonly_outer, Active, Duplicated(x, dx))
+    @test v ≈ 4.0 * length(x)
+    @test dx ≈ fill(2.0, length(x))
+
+    fill!(dx, 0.0)
+    _, v_def = autodiff(
+        set_abi(ReverseWithPrimal, Enzyme.DefaultABI),
+        safepoint_readonly_outer,
+        Active,
+        Duplicated(x, dx),
+    )
+    @test v_def ≈ 4.0 * length(x)
+    @test dx ≈ fill(2.0, length(x))
+
+    xm = [0.1 * i for i in 1:6]
+    dxm = zero(xm)
+    autodiff(Reverse, safepoint_math_kernel, Active, Duplicated(xm, dxm))
+    @test dxm ≈ [sech(t)^2 * ((1 - 2 * tanh(t)^2) / sqrt(1 - tanh(t)^2)) for t in xm]
+end

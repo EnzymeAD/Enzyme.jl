@@ -425,11 +425,13 @@ The result has the same variables around the full tuple. Thus a variable has the
 value at each position, and the result has no free type variable.
 """
 function _rule_query(@nospecialize(Config), @nospecialize(TT0))
-    TT = Base.unwrap_unionall(TT0)
-    ft = TT.parameters[1]
-    tt = []
-    for TTp in TT.parameters[2:end]
-        push!(tt, _annotate(TTp))
+    TT = Base.unwrap_unionall(TT0)::DataType
+    params = TT.parameters::Core.SimpleVector
+    ft = params[1]
+    n = length(params)
+    tt = Vector{Any}(undef, n - 1)
+    for i in 2:n
+        tt[i - 1] = _annotate(params[i])
     end
     query = Tuple{<:Config, _annotation_query(Annotation, ft), Type{<:Annotation}, tt...}
     return Base.rewrap_unionall(query, TT0)

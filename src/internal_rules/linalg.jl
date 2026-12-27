@@ -505,16 +505,16 @@ function EnzymeRules.augmented_primal(
     end
 
 
-    # Check if A is overwritten and B is active (and thus required)
+    # Cache A / B whenever needed by the reverse pass: `overwritten(config)` only tracks
+    # the top-level LLVM argument pointer, not mutations to `SparseMatrixCSC.nzval` or an
+    # `Array`'s underlying `GenericMemory` (see #3725, #3955).
     cache_A = (
-            EnzymeRules.overwritten(config)[3]
-            && !(typeof(B) <: Const)
+            !(typeof(B) <: Const)
             && !(typeof(C) <: Const)
         ) ? copy(A.val) : nothing
 
     cache_B = (
-            EnzymeRules.overwritten(config)[4]
-            && !(typeof(A) <: Const)
+            !(typeof(A) <: Const)
             && !(typeof(C) <: Const)
         ) ? copy(B.val) : nothing
 
@@ -533,6 +533,40 @@ end
 _project(::Type{<:Real}, x) = x
 _project(::Type{<:Real}, x::Complex) = real(x)
 _project(::Type{<:Complex}, x) = x
+
+@noinline function _throw_sparse_mul_dim_mismatch(dA, dC, B)
+    return throw(
+        DimensionMismatch(
+            "incompatible dimensions for sparse mul! adjoint: size(dA)=$(size(dA)), size(dC)=$(size(dC)), size(B)=$(size(B))"
+        )
+    )
+end
+
+# dA[i, j] += α (dC * B')[i, j] for every stored entry (i, j) of dA, leaving its sparsity
+# pattern untouched.
+function _sparse_accumulate_outer!(dA::SparseArrays.SparseMatrixCSCUnion, dC, B, α)
+    if axes(dA, 1) != axes(dC, 1) || axes(dA, 2) != axes(B, 1) || axes(dC, 2) != axes(B, 2)
+        _throw_sparse_mul_dim_mismatch(dA, dC, B)
+    end
+    α isa Bool && !α && return nothing
+    rows = SparseArrays.rowvals(dA)
+    vals = SparseArrays.nonzeros(dA)
+    cols = axes(dA, 2)
+    isempty(cols) && return nothing
+    nz = first(SparseArrays.nzrange(dA, first(cols))):last(SparseArrays.nzrange(dA, last(cols)))
+    checkbounds(rows, nz)
+    checkbounds(vals, nz)
+    TA = eltype(dA)
+    @inbounds for ti in axes(dC, 2), j in cols
+        rk = SparseArrays.nzrange(dA, j)
+        isempty(rk) && continue
+        αBj = α isa Bool ? conj(B[j, ti]) : α * conj(B[j, ti])
+        for k in rk
+            vals[k] += _project(TA, dC[rows[k], ti] * αBj)
+        end
+    end
+    return nothing
+end
 
 function _muladdproject!(::Type{<:Number}, dB::AbstractArray, A::AbstractArray, C::AbstractArray, α)
     return LinearAlgebra.mul!(dB, A, C, α, true)
@@ -597,23 +631,11 @@ function EnzymeRules.reverse(
 
         for i in 1:N
             if !A_is_const
-                # dA .+= α'dC*B'
-                # You need to be careful so that dA sparsity pattern does not change. Otherwise
-                # you will get incorrect gradients. So for now we do the slow and bad way of accumulating
-                dA = EnzymeRules.width(config) == 1 ? A.dval : A.dval[i]
-                dC = EnzymeRules.width(config) == 1 ? C.dval : C.dval[i]
-                # Now accumulate to preserve the correct sparsity pattern
-                I, J, _ = SparseArrays.findnz(dA)
-                for k in eachindex(I, J)
-                    Ik, Jk = I[k], J[k]
-                    # May need to widen if the eltype differ
-                    tmp = zero(promote_type(eltype(dA), eltype(dC)))
-                    for ti in axes(dC, 2)
-                        tmp += dC[Ik, ti] * conj(Bval[Jk, ti])
-                    end
-                    dA[Ik, Jk] += _project(eltype(dA), conj(α.val) * tmp)
-                end
-                # mul!(dA, dCs, Bval', α.val, true)
+                # dA .+= α' * dC * B' on the stored entries of dA so its sparsity pattern
+                # is preserved.
+                dA = N == 1 ? A.dval : A.dval[i]
+                dC = N == 1 ? C.dval : C.dval[i]
+                _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
             end
 
             if !B_is_const
@@ -624,7 +646,7 @@ function EnzymeRules.reverse(
                     Targs = promote_type(eltype(Aval), eltype(dCs), typeof(α.val))
                     _muladdproject!(Targs, dBs, Aval', dCs, conj(α.val))
                 else
-                    Targs = promote_type(eltype(Aval[i]), eltype(dCs[i]), typeof(α.val))
+                    Targs = promote_type(eltype(Aval), eltype(dCs[i]), typeof(α.val))
                     _muladdproject!(Targs, dBs[i], Aval', dCs[i], conj(α.val))
                 end
             end

@@ -1,0 +1,620 @@
+module InvalidationTests
+
+using Enzyme
+using Test
+
+const LLVM = Enzyme.LLVM
+const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+function ignores_pkgimages(arg::AbstractString)
+    return startswith(arg, "--check-bounds") ||
+        startswith(arg, "--code-coverage") ||
+        startswith(arg, "--track-allocation") ||
+        startswith(arg, "--inline") ||
+        startswith(arg, "--pkgimages")
+end
+
+function child_julia_cmd()
+    exec = String[arg for arg in Base.julia_cmd().exec if !ignores_pkgimages(arg)]
+    push!(exec, "--pkgimages=yes")
+    return Cmd(exec)
+end
+
+@testset "show(::IO, ::Type) invalidations" begin
+    @testset "lazy error formatting" begin
+        err = try
+            Enzyme.Compiler.default_adjoint(Int)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("Int", sprint(showerror, err))
+    end
+
+    # Packages like AbstractPPL extend `Base.show(::IO, ::Type{...})`. Defining such a
+    # method should not invalidate Enzyme's compiler just because cold error paths or
+    # internal LLVM names format types.
+    @testset "compiled functions stay valid after Base.show(::IO, ::Type)" begin
+        code = raw"""
+            import Enzyme
+            const LLVM = Enzyme.LLVM
+            const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+            function isvalid_code(f, types)
+                m = which(f, types)
+                sig = Tuple{Core.Typeof(f), types...}
+                mi = nothing
+                for s in Base.specializations(m)
+                    s === nothing && continue
+                    if s.specTypes == sig
+                        mi = s
+                        break
+                    end
+                end
+                mi === nothing && return false
+                isdefined(mi, :cache) || return false
+                code = mi.cache
+                while code.max_world != typemax(UInt)
+                    isdefined(code, :next) || return false
+                    code = code.next
+                end
+                return true
+            end
+
+            core_functions = [
+                "active_reg_inner" => (
+                    Enzyme.Compiler.active_reg_inner,
+                    (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+                ),
+                "default_adjoint" => (Enzyme.Compiler.default_adjoint, (Type,)),
+            ]
+
+            llvm_functions = [
+                "should_recurse" => (
+                    Enzyme.Compiler.should_recurse,
+                    (Type, LLVM.LLVMType, GPUCompiler.ArgumentCC, LLVM.DataLayout),
+                ),
+                "create_recursive_stores" => (
+                    Enzyme.Compiler.create_recursive_stores,
+                    (LLVM.IRBuilder, DataType, LLVM.Value, Nothing),
+                ),
+                "zero_allocation" => (
+                    Enzyme.Compiler.zero_allocation,
+                    (
+                        LLVM.IRBuilder,
+                        DataType,
+                        LLVM.LLVMType,
+                        LLVM.Value,
+                        LLVM.Value,
+                        LLVM.Value,
+                        Bool,
+                        Bool,
+                    ),
+                ),
+                "equivalent_rooted_type" => (
+                    Enzyme.Compiler.equivalent_rooted_type,
+                    (DataType,),
+                ),
+                "emit_conditional_throw!" => (
+                    Enzyme.Compiler.emit_conditional_throw!,
+                    (LLVM.IRBuilder, LLVM.Value, Type, LLVM.Value),
+                ),
+                "typetree_inner" => (
+                    Enzyme.typetree_inner,
+                    (Type, LLVM.Context, String, Enzyme.TypeTreeTable),
+                ),
+            ]
+
+            llvm_probes = [
+                (LLVM.triple, (LLVM.Module,)),
+                (LLVM.LLVMType, (LLVM.API.LLVMTypeRef,)),
+                (LLVM.Instruction, (LLVM.API.LLVMValueRef,)),
+            ]
+            for probe in llvm_probes
+                precompile(probe...)
+            end
+            for (name, (f, types)) in core_functions
+                precompile(f, types) && isvalid_code(f, types) ||
+                    error("$name failed to compile")
+            end
+            for (name, (f, types)) in llvm_functions
+                precompile(f, types) && isvalid_code(f, types) ||
+                    error("$name failed to compile")
+            end
+
+            struct Foo end
+            Base.show(io::IO, ::Type{Foo}) = print(io, "Foo")
+
+            invalidated = String[]
+            for (name, (f, types)) in core_functions
+                isvalid_code(f, types) || push!(invalidated, name)
+            end
+            # LLVM-calling functions can only stay valid when LLVM.jl itself is not
+            # invalidated by `show(::IO, ::Type)` (JuliaLLVM/LLVM.jl#751) and on Julia 1.12+
+            # (on Julia < 1.12, `Base.throw_checksize_error` for `AbstractArray[UnitRange]`
+            # slices such as `LLVM.UserOperandSet[2:end]` still formats `Base.OneTo` via
+            # `show(::IO, ::Type)`).
+            if VERSION >= v"1.12" && all(probe -> isvalid_code(probe...), llvm_probes)
+                for (name, (f, types)) in llvm_functions
+                    isvalid_code(f, types) || push!(invalidated, name)
+                end
+            end
+            isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+        """
+        cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+        out = IOBuffer()
+        err = IOBuffer()
+        ok = success(pipeline(cmd; stdout = out, stderr = err))
+        ok || println(stderr, "Child process failed:\n", String(take!(err)))
+        @test ok
+    end
+end
+
+@testset "check_specsig LLVM.Attribute invalidations" begin
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        sig_types = (LLVM.Function, Core.MethodInstance, Type)
+        precompile(Enzyme.Compiler.check_specsig, sig_types)
+        isvalid_code(Enzyme.Compiler.check_specsig, sig_types) ||
+            error("check_specsig failed to compile")
+
+        struct FakeCmp end
+        Base.:(>=)(::FakeCmp, ::Int) = false
+        Base.:(==)(::Integer, ::FakeCmp) = false
+
+        isvalid_code(Enzyme.Compiler.check_specsig, sig_types) ||
+            error("Invalidated check_specsig")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "_thunk Base.convert invalidations" begin
+    code = raw"""
+        import Enzyme
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        jobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        specs = Any[
+            "_thunk(abstract)" => (Enzyme.Compiler._thunk, (GPUCompiler.CompilerJob, Bool)),
+            "_thunk(concrete)" => (Enzyme.Compiler._thunk, (jobT, Bool)),
+        ]
+        if Enzyme.Compiler.HAS_GPUCOMPILER_2
+            call_record_symbolic_slots!(mod, relocs_box, ctx) =
+                Enzyme.Compiler.record_symbolic_slots!(mod, relocs_box[1], ctx)
+            push!(
+                specs,
+                "record_symbolic_slots!" => (
+                    call_record_symbolic_slots!,
+                    (Enzyme.LLVM.Module, Vector{Any}, Enzyme.EnzymeContext),
+                ),
+            )
+        end
+        compile_probe = (GPUCompiler.compile, (Symbol, GPUCompiler.CompilerJob))
+        precompile(compile_probe...)
+        isvalid_code(compile_probe...) ||
+            error("GPUCompiler.compile failed to compile")
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeConvert end
+        Base.convert(::Type{String}, ::FakeConvert) = ""
+
+        # `_thunk` can only stay valid when `GPUCompiler.compile` itself is not
+        # invalidated by `Base.convert(::Type{String}, ...)`. On GPUCompiler 2.x,
+        # `compile` isolates `compile_unhooked` behind `invoke_compiler`; on
+        # GPUCompiler 1.x + Julia 1.12+, `compile` calls `compile_unhooked`
+        # directly and inherits `GPUCompiler.emit_llvm`'s `Dict{CompilerJob, String}`
+        # `convert` edge.
+        if isvalid_code(compile_probe...)
+            invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+            isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+        end
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "active_reg Base.:| invalidations" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        specs = [
+            "active_reg_inner" => (
+                Enzyme.Compiler.active_reg_inner,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+            "active_reg_recur" => (
+                Enzyme.Compiler.active_reg_recur,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeBitOr end
+        Base.:(|)(x, ::FakeBitOr) = x
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "enzyme_call generator invalidations" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_mi(mi::Core.MethodInstance)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        gen = only(methods(Enzyme.Compiler.enzyme_call)).generator.gen
+        gm = only(methods(gen))
+        gen_mis = [s for s in Base.specializations(gm) if s !== nothing && isvalid_mi(s)]
+        if isempty(gen_mis)
+            precompile(gen, ntuple(_ -> Any, gm.nargs - 1))
+            gen_mis = [s for s in Base.specializations(gm) if s !== nothing && isvalid_mi(s)]
+        end
+        isempty(gen_mis) && error("enzyme_call generator failed to compile")
+
+        struct FakeScalar end
+        Base.:(!=)(::Integer, ::FakeScalar) = false
+        Base.:(==)(::Integer, ::FakeScalar) = false
+        Base.string(::FakeScalar) = "FakeScalar"
+
+        all(isvalid_mi, gen_mis) || error("Invalidated enzyme_call generator")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "is_memory_instance == invalidations" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        precompile(Enzyme.Compiler.is_memory_instance, (Any,))
+        isvalid_code(Enzyme.Compiler.is_memory_instance, (Any,)) ||
+            error("is_memory_instance failed to compile")
+
+        struct FakeEq end
+        Base.:(==)(::AbstractArray, ::FakeEq) = false
+
+        isvalid_code(Enzyme.Compiler.is_memory_instance, (Any,)) ||
+            error("Invalidated is_memory_instance")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "typed compiler boundaries isolate upstream invalidations" begin
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        interpT = Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        enzymeJobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        specs = Any[
+            "return_type" => (Enzyme.Compiler.return_type, (interpT, Core.MethodInstance)),
+            "primal_return_type_world(mi)" => (
+                Enzyme.Compiler.primal_return_type_world,
+                (Enzyme.Mode, UInt, Core.MethodInstance),
+            ),
+            "primal_return_type_world(TT)" => (
+                Enzyme.Compiler.primal_return_type_world,
+                (Enzyme.Mode, UInt, Type),
+            ),
+            "codeinst" => (Enzyme.Compiler.codeinst, (Core.MethodInstance, UInt)),
+            "rewrite_union_returns_as_ref" => (
+                Enzyme.Compiler.rewrite_union_returns_as_ref,
+                (LLVM.Function, Int64, UInt, Int, Enzyme.EnzymeContext),
+            ),
+            "refers_to" => (Enzyme.Compiler.refers_to, (LLVM.Value, LLVM.GlobalVariable)),
+        ]
+        if Enzyme.Compiler.HAS_GPUCOMPILER_2
+            push!(
+                specs,
+                "emit_unresolved_llvm" => (Enzyme.Compiler.emit_unresolved_llvm, (GPUCompiler.CompilerJob,)),
+                "relocate_julia_value_globals!" => (
+                    Enzyme.Compiler.relocate_julia_value_globals!,
+                    (LLVM.Module, GPUCompiler.Relocations, Dict{String, Any}, String),
+                ),
+                "compile_unhooked_impl" => (Enzyme.Compiler.compile_unhooked_impl, (Symbol, enzymeJobT)),
+            )
+        end
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeReal <: Real end
+        Base.convert(::Type{T}, ::FakeReal) where {T<:Real} = zero(T)
+        Base.convert(::Type{String}, ::FakeReal) = ""
+        Base.:(>)(::FakeReal, ::Int) = false
+        Base.:(>=)(::FakeReal, ::Int) = false
+        Base.:(!=)(::FakeReal, ::Real) = true
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "sizeof, KeySet, and AbstractString invalidations" begin
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        interpT = Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        jobT = GPUCompiler.CompilerJob{GPUCompiler.NativeCompilerTarget, Enzyme.Compiler.PrimalCompilerParams}
+        sizeof_specs = Any[
+            "union_alloca_info" => (Enzyme.Compiler.union_alloca_info, (Union,)),
+            "isghostty" => (Enzyme.Compiler.isghostty, (Type,)),
+            "actual_size" => (Enzyme.Compiler.actual_size, (Type,)),
+            "typed_fieldoffset" => (Enzyme.typed_fieldoffset, (Type, Int)),
+            "typetree_inner" => (Enzyme.typetree_inner, (Type, LLVM.Context, String, Enzyme.TypeTreeTable)),
+        ]
+        sret_sizeof_specs = Any[
+            "emit_allocobj!" => (Enzyme.Compiler.emit_allocobj!, (LLVM.IRBuilder, DataType, String)),
+            "julia_allocator" => (
+                Enzyme.Compiler.julia_allocator,
+                (
+                    LLVM.IRBuilder,
+                    LLVM.LLVMType,
+                    LLVM.Value,
+                    LLVM.Value,
+                    UInt8,
+                    Ptr{Ptr{LLVM.API.LLVMOpaqueValue}},
+                ),
+            ),
+        ]
+        llvmbc_specs = Any[
+            "try_import_llvmbc" => (
+                Enzyme.Compiler.try_import_llvmbc,
+                (LLVM.Module, String, String, Set{String}),
+            ),
+        ]
+        validation_specs = Any[
+            "check_ir" => (Enzyme.Compiler.check_ir, (interpT, jobT, LLVM.Module, Enzyme.EnzymeContext)),
+            "check_ir!" => (
+                Enzyme.Compiler.check_ir!,
+                (
+                    interpT,
+                    jobT,
+                    Vector{Enzyme.Compiler.IRError},
+                    Set{String},
+                    LLVM.CallInst,
+                    Vector{LLVM.CallInst},
+                    LLVM.Module,
+                    Enzyme.EnzymeContext,
+                ),
+            ),
+        ]
+        bt_probe = (calls -> GPUCompiler.backtrace(calls[1]), (Vector{LLVM.CallInst},))
+        sret_probe = (
+            (types, llvmts) -> GPUCompiler.deserves_sret(types[1], llvmts[1]),
+            (Vector{DataType}, Vector{LLVM.LLVMType}),
+        )
+        for (name, (f, types)) in vcat(
+            sizeof_specs,
+            sret_sizeof_specs,
+            llvmbc_specs,
+            validation_specs,
+            Any["bt_probe" => bt_probe, "sret_probe" => sret_probe],
+        )
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeString <: AbstractString end
+        Base.cconvert(::Type{Cstring}, ::FakeString) = Cstring(C_NULL)
+
+        invalidated = [
+            "$name (cconvert)" for (name, (f, types)) in vcat(llvmbc_specs, validation_specs) if !isvalid_code(f, types)
+        ]
+
+        Base.thisind(::FakeString, i::Int) = i
+
+        for (name, (f, types)) in llvmbc_specs
+            isvalid_code(f, types) || push!(invalidated, "$name (thisind)")
+        end
+        if isvalid_code(bt_probe...)
+            for (name, (f, types)) in validation_specs
+                isvalid_code(f, types) || push!(invalidated, "$name (thisind)")
+            end
+        end
+
+        struct FakeDict{K, V} <: AbstractDict{K, V} end
+        Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state = 1) = nothing
+
+        for (name, (f, types)) in llvmbc_specs
+            isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
+        end
+        if isvalid_code(bt_probe...)
+            for (name, (f, types)) in validation_specs
+                isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
+            end
+        end
+
+        struct FakeSized end
+        Base.sizeof(::Type{FakeSized}) = 8
+
+        for (name, (f, types)) in vcat(sizeof_specs, llvmbc_specs)
+            isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
+        end
+        if isvalid_code(sret_probe...)
+            for (name, (f, types)) in sret_sizeof_specs
+                isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
+            end
+            if isvalid_code(bt_probe...)
+                for (name, (f, types)) in validation_specs
+                    isvalid_code(f, types) || push!(invalidated, "$name (sizeof)")
+                end
+            end
+        end
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+end # module InvalidationTests
