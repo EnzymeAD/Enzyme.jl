@@ -576,6 +576,361 @@ end
 
 PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
 
+function gc_pointer_offsets!(
+        out::Vector{Int},
+        @nospecialize(Ty::DataType),
+        base_off::Int = 0,
+        limit::Int = 64,
+    )::Vector{Int}
+    length(out) > limit && return out
+    if !isconcretetype(Ty) || Base.datatype_pointerfree(Ty) || Ty === Core.SimpleVector
+        return out
+    end
+    @static if VERSION >= v"1.11"
+        if Ty <: GenericMemory
+            return out
+        end
+    end
+    nfields = fieldcount(Ty)
+    nfields == 0 && return out
+    desc = Base.DataTypeFieldDesc(Ty)
+    for i in 1:nfields
+        off = base_off + Int(fieldoffset(Ty, i))
+        if desc[i].isptr
+            push!(out, off)
+            length(out) > limit && return out
+        else
+            ft = fieldtype(Ty, i)
+            if ft isa DataType && isconcretetype(ft) && !Base.datatype_pointerfree(ft)
+                gc_pointer_offsets!(out, ft, off, limit)
+                length(out) > limit && return out
+            end
+        end
+    end
+    return out
+end
+
+function record_written_value!(
+        written::Vector{Tuple{Int, Int}},
+        @nospecialize(val::LLVM.Value),
+        off::Int,
+        dl::LLVM.DataLayout,
+        depth::Int = 0,
+    )::Bool
+    depth > 16 && return false
+    if isa(val, LLVM.UndefValue) ||
+            isa(val, LLVM.PoisonValue) ||
+            isa(val, LLVM.FreezeInst) ||
+            isa(val, LLVM.ShuffleVectorInst)
+        return false
+    elseif isa(val, LLVM.BitCastInst)
+        return record_written_value!(written, val.operands[1], off, dl, depth + 1)
+    elseif isa(val, LLVM.SelectInst)
+        a = val.operands[2]
+        b = val.operands[3]
+        if isa(a, LLVM.UndefValue) || isa(a, LLVM.PoisonValue) ||
+                isa(b, LLVM.UndefValue) || isa(b, LLVM.PoisonValue)
+            return false
+        end
+    elseif isa(val, LLVM.ConstantAggregateZero)
+        sz = Int(LLVM.storage_size(dl, val.value_type))
+        push!(written, (off, off + sz))
+        return true
+    elseif isa(val, LLVM.ConstantStruct)
+        ty = val.value_type::LLVM.StructType
+        all_def = true
+        for (i, op) in enumerate(LLVM.operands(val))
+            foff = off + Int(LLVM.offsetof(dl, ty, i))
+            all_def &= record_written_value!(written, op, foff, dl, depth + 1)
+        end
+        return all_def
+    elseif isa(val, LLVM.ConstantArray) || isa(val, LLVM.ConstantVector)
+        elem_sz = Int(LLVM.storage_size(dl, val.value_type.element_type))
+        all_def = true
+        for (i, op) in enumerate(LLVM.operands(val))
+            all_def &= record_written_value!(written, op, off + (i - 1) * elem_sz, dl, depth + 1)
+        end
+        return all_def
+    elseif isa(val, LLVM.InsertValueInst)
+        ty = val.value_type
+        sub_off = 0
+        n = Int(LLVM.API.LLVMGetNumIndices(val))
+        idx_ptr = LLVM.API.LLVMGetIndices(val)
+        for k in 1:n
+            idx = Int(unsafe_load(idx_ptr, k))
+            if isa(ty, LLVM.StructType)
+                sub_off += Int(LLVM.offsetof(dl, ty, idx + 1))
+                ty = ty.elements[idx + 1]
+            elseif isa(ty, LLVM.ArrayType)
+                et = ty.element_type
+                sub_off += idx * Int(LLVM.storage_size(dl, et))
+                ty = et
+            else
+                return false
+            end
+        end
+        sub_def = record_written_value!(written, val.operands[2], off + sub_off, dl, depth + 1)
+        sub_def || return false
+        return record_written_value!(written, val.operands[1], off, dl, depth + 1)
+    elseif isa(val, LLVM.InsertElementInst)
+        idx_val = val.operands[3]
+        if isa(idx_val, LLVM.ConstantInt) && isa(val.value_type, LLVM.VectorType)
+            elem_sz = Int(LLVM.storage_size(dl, val.value_type.element_type))
+            sub_def = record_written_value!(
+                written, val.operands[2], off + convert(Int, idx_val) * elem_sz, dl, depth + 1,
+            )
+            sub_def || return false
+            return record_written_value!(written, val.operands[1], off, dl, depth + 1)
+        end
+        return false
+    end
+    sz = Int(LLVM.storage_size(dl, val.value_type))
+    push!(written, (off, off + sz))
+    return true
+end
+
+function is_non_safepoint_call(inst::LLVM.CallBase)::Bool
+    callee = LLVM.called_operand(inst)
+    isa(callee, LLVM.Function) || return false
+    nm = callee.name
+    if LLVM.isintrinsic(callee) && !startswith(nm, "llvm.experimental.gc")
+        return true
+    end
+    return nm == "julia.pointer_from_objref" ||
+        nm == "julia.typeof" ||
+        nm == "julia.gc_loaded" ||
+        nm == "julia.get_pgcstack" ||
+        nm == "julia.gc_preserve_begin" ||
+        nm == "julia.gc_preserve_end" ||
+        nm == "julia.write_barrier"
+end
+
+function collect_pre_safepoint_writes(
+        inst::LLVM.CallInst,
+        dl::LLVM.DataLayout,
+    )::Tuple{Vector{Tuple{Int, Int}}, Bool}
+    written = Tuple{Int, Int}[]
+    full_zeroed = false
+    alloc_sz = inst.operands[2]
+    cur_ref = LLVM.API.LLVMGetNextInstruction(inst)
+    while cur_ref != C_NULL
+        cur = LLVM.Instruction(cur_ref)
+        if isa(cur, LLVM.StoreInst)
+            base, off = get_base_and_offset(cur.operands[2]; offsetAllowed = true, inttoptr = false)
+            if base == inst
+                record_written_value!(written, cur.operands[1], off, dl)
+            end
+        elseif isa(cur, LLVM.CallBase)
+            callee = LLVM.called_operand(cur)
+            if isa(callee, LLVM.Function)
+                nm = callee.name
+                if startswith(nm, "llvm.memset.")
+                    val = cur.operands[2]
+                    len = cur.operands[3]
+                    if isa(val, LLVM.ConstantInt) && convert(Int, val) == 0
+                        base, off = get_base_and_offset(cur.operands[1]; offsetAllowed = true, inttoptr = false)
+                        if base == inst
+                            if off == 0 && len == alloc_sz
+                                full_zeroed = true
+                            end
+                            if isa(len, LLVM.ConstantInt)
+                                push!(written, (off, off + convert(Int, len)))
+                            end
+                        end
+                    end
+                elseif startswith(nm, "llvm.memcpy.")
+                    len = cur.operands[3]
+                    if isa(len, LLVM.ConstantInt)
+                        base, off = get_base_and_offset(cur.operands[1]; offsetAllowed = true, inttoptr = false)
+                        if base == inst
+                            push!(written, (off, off + convert(Int, len)))
+                        end
+                    end
+                end
+            end
+            is_non_safepoint_call(cur) || break
+        end
+        LLVM.isterminator(cur) && break
+        cur_ref = LLVM.API.LLVMGetNextInstruction(cur)
+    end
+    return written, full_zeroed
+end
+
+function is_range_covered(written::Vector{Tuple{Int, Int}}, off::Int, sz::Int)::Bool
+    for (lo, hi) in written
+        if lo <= off && off + sz <= hi
+            return true
+        end
+    end
+    return false
+end
+
+function emit_atomic_null_ptr_store!(
+        B::LLVM.IRBuilder,
+        p8::LLVM.Value,
+        off::Int,
+        T_int8::LLVM.LLVMType,
+        T_intptr::LLVM.LLVMType,
+        T_prjlvalue::LLVM.LLVMType,
+        ptr_size::Int,
+    )
+    gep = off == 0 ? p8 : inbounds_gep!(B, T_int8, p8, LLVM.Value[LLVM.ConstantInt(T_intptr, off)])
+    slot = bitcast!(B, gep, LLVM.PointerType(T_prjlvalue, Derived))
+    st = store!(B, LLVM.null(T_prjlvalue), slot)
+    st.alignment = ptr_size
+    st.ordering = LLVM.AtomicOrdering.Release
+    st.syncscope = LLVM.SyncScope("singlethread")
+    return st
+end
+
+function emit_volatile_zero_memset!(
+        B::LLVM.IRBuilder,
+        p8::LLVM.Value,
+        len::LLVM.Value,
+        T_int8::LLVM.LLVMType,
+        align::Int,
+    )
+    ms = LLVM.memset!(B, p8, LLVM.ConstantInt(T_int8, 0), len, align)
+    ms.operands[4] = LLVM.ConstantInt(LLVM.Int1Type(), 1)
+    return ms
+end
+
+"""
+    initialize_gc_alloc_ptrs!(f::LLVM.Function) -> Bool
+
+Ensure every `julia.gc_alloc_obj` (and `jl_gc_alloc_typed` / `ijl_gc_alloc_typed`) in `f`
+that lacks Julia 1.13.4+'s `julia.gc_alloc_ptr_offsets` zeroing bundle has all of its
+GC-tracked pointer fields (and `svec->length` for `Core.SimpleVector`) initialized before
+the first safepoint or block terminator.
+
+LLVM optimizations (such as DSE eliminating non-atomic `memset` on rematerialized shadow
+allocations in `DEM_ReverseModeGradient` before the primal allocation, `isNoNeed` erasing
+stores to kept primal allocations under runtime activity, or the Attributor dropping unread
+field stores) can leave a live `julia.gc_alloc_obj` with uninitialized pool memory in its
+GC pointer slots across a subsequent safepoint. Running this immediately before
+`LateLowerGCPass` (mirroring julia#60924) zeroes only the pointer slots that are not
+already written before the first safepoint, imposing zero overhead on normal initialized
+allocations.
+"""
+function initialize_gc_alloc_ptrs!(f::LLVM.Function)::Bool
+    isempty(f.blocks) && return false
+
+    allocs = LLVM.CallInst[]
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        isempty(inst.uses) && continue
+        callee = LLVM.called_operand(inst)
+        isa(callee, LLVM.Function) || continue
+        nm = callee.name
+        if nm == "julia.gc_alloc_obj" || nm == "jl_gc_alloc_typed" || nm == "ijl_gc_alloc_typed"
+            push!(allocs, inst)
+        end
+    end
+    isempty(allocs) && return false
+
+    dl = f.parent.datalayout
+    enzyme_ctx = isassigned(ENZYME_CONTEXT) ? ENZYME_CONTEXT[] : nothing
+    ptr_size = sizeof(Ptr{Cvoid})
+    int_size = sizeof(Int)
+    changed = false
+
+    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    T_int8 = LLVM.Int8Type()
+    T_intptr = convert(LLVM.LLVMType, Int)
+
+    @dispose B = IRBuilder() begin
+        for inst in allocs
+            has_bundle = has_gc_zeroing_bundle(inst)
+            legal, Ty = absint(inst.operands[3], enzyme_ctx, false, false, #=typetag=# true)
+            (legal && Ty isa DataType) || continue
+
+            if Ty === Core.SimpleVector
+                written, full_zeroed = collect_pre_safepoint_writes(inst, dl)
+                full_zeroed && continue
+                alloc_sz_val = inst.operands[2]
+                need_len = !is_range_covered(written, 0, int_size) &&
+                    (!isa(alloc_sz_val, LLVM.ConstantInt) || convert(Int, alloc_sz_val) >= int_size)
+                data_offs = Int[]
+                use_memset = false
+                if !has_bundle
+                    if isa(alloc_sz_val, LLVM.ConstantInt)
+                        alloc_sz = convert(Int, alloc_sz_val)
+                        for off in int_size:ptr_size:(alloc_sz - ptr_size)
+                            if !is_range_covered(written, off, ptr_size)
+                                push!(data_offs, off)
+                                if length(data_offs) > 64
+                                    use_memset = true
+                                    break
+                                end
+                            end
+                        end
+                    else
+                        use_memset = true
+                    end
+                end
+                (use_memset || need_len || !isempty(data_offs)) || continue
+
+                position!(B, LLVM.after(inst))
+                p8 = addrspacecast!(B, inst, LLVM.PointerType(T_int8, Derived))
+                if use_memset
+                    emit_volatile_zero_memset!(B, p8, alloc_sz_val, T_int8, ptr_size)
+                else
+                    if need_len
+                        len_ptr = bitcast!(B, p8, LLVM.PointerType(T_intptr, Derived))
+                        st = store!(B, LLVM.ConstantInt(T_intptr, 0), len_ptr)
+                        st.alignment = int_size
+                        st.ordering = LLVM.AtomicOrdering.Release
+                        st.syncscope = LLVM.SyncScope("singlethread")
+                    end
+                    for off in data_offs
+                        emit_atomic_null_ptr_store!(B, p8, off, T_int8, T_intptr, T_prjlvalue, ptr_size)
+                    end
+                end
+                changed = true
+                continue
+            end
+
+            has_bundle && continue
+            offs = gc_pointer_offsets!(Int[], Ty, 0, 64)
+            isempty(offs) && continue
+
+            written, full_zeroed = collect_pre_safepoint_writes(inst, dl)
+            full_zeroed && continue
+
+            if length(offs) > 64
+                alloc_sz_val = inst.operands[2]
+                if isa(alloc_sz_val, LLVM.ConstantInt) && is_range_covered(written, 0, convert(Int, alloc_sz_val))
+                    continue
+                end
+                position!(B, LLVM.after(inst))
+                p8 = addrspacecast!(B, inst, LLVM.PointerType(T_int8, Derived))
+                emit_volatile_zero_memset!(B, p8, alloc_sz_val, T_int8, ptr_size)
+                changed = true
+                continue
+            end
+
+            uncovered = Int[]
+            for off in offs
+                if !is_range_covered(written, off, ptr_size)
+                    push!(uncovered, off)
+                end
+            end
+            isempty(uncovered) && continue
+
+            position!(B, LLVM.after(inst))
+            p8 = addrspacecast!(B, inst, LLVM.PointerType(T_int8, Derived))
+            for off in uncovered
+                emit_atomic_null_ptr_store!(B, p8, off, T_int8, T_intptr, T_prjlvalue, ptr_size)
+            end
+            changed = true
+        end
+    end
+    return changed
+end
+
+InitializeGCAllocPtrsPass() = FunctionPass("initialize_gc_alloc_ptrs", initialize_gc_alloc_ptrs!; required = true)
+
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
         add!(mpm, FunctionPassManager()) do fpm
@@ -593,6 +948,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
             if RETURN_ROOTS_ATTRIBUTE
                 add!(fpm, MarkReturnRootsPass())
             end
+            add!(fpm, InitializeGCAllocPtrsPass())
             add!(fpm, LateLowerGCPass())
             if VERSION >= v"1.11.0-DEV.208"
                 add!(fpm, FinalLowerGCPass())
@@ -761,6 +1117,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, SafeAtomicToRegularStorePass())
         register!(pb, RestoreAllocaType())
         register!(pb, MarkReturnRootsPass())
+        register!(pb, InitializeGCAllocPtrsPass())
         register!(pb, PreserveSafepointEffectsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam

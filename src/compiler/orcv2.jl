@@ -232,10 +232,11 @@ function prepare!(mod)
     # Julia runs on it and the Enzyme pipeline does not. Mark the return roots and
     # preserve safepoint memory effects here also.
     Compiler.preserve_safepoint_effects!(mod)
-    if Compiler.RETURN_ROOTS_ATTRIBUTE
-        for f in mod.functions
+    for f in mod.functions
+        if Compiler.RETURN_ROOTS_ATTRIBUTE
             Compiler.mark_return_roots!(f)
         end
+        Compiler.initialize_gc_alloc_ptrs!(f)
     end
     # On Windows, LLVM's GlobalOpt demotes internal functions to `private` linkage,
     # which emits no object symbol. Julia's per-symbol Win64 JIT unwind registrar

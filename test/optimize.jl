@@ -618,3 +618,243 @@ end
     autodiff(Reverse, safepoint_math_kernel, Active, Duplicated(xm, dxm))
     @test dxm ≈ [sech(t)^2 * ((1 - 2 * tanh(t)^2) / sqrt(1 - tanh(t)^2)) for t in xm]
 end
+
+const _GC_ALLOC_DO_GC = Ref(false)
+
+@noinline _gc_alloc_hook(y::Vector{Float64}) = sum(y)
+
+function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(_gc_alloc_hook)},
+        ::Type{<:Active},
+        y::Duplicated{Vector{Float64}},
+    )
+    return Enzyme.EnzymeRules.AugmentedReturn(
+        Enzyme.EnzymeRules.needs_primal(config) ? sum(y.val) : nothing,
+        nothing,
+        nothing,
+    )
+end
+
+function Enzyme.EnzymeRules.reverse(
+        ::Enzyme.EnzymeRules.RevConfig,
+        ::Const{typeof(_gc_alloc_hook)},
+        dret::Active,
+        tape,
+        y::Duplicated{Vector{Float64}},
+    )
+    if _GC_ALLOC_DO_GC[]
+        GC.gc(true)
+    end
+    y.dval .+= dret.val
+    return (nothing,)
+end
+
+@static if VERSION >= v"1.11"
+    @inline _gc_alloc_unchecked_get(x::Vector{Float64}, i::Int) =
+        Core.memoryrefget(Core.memoryrefnew(x.ref, i, false), :not_atomic, false)
+    @inline _gc_alloc_unchecked_set!(x::Vector{Float64}, v::Float64, i::Int) =
+        Core.memoryrefset!(Core.memoryrefnew(x.ref, i, false), v, :not_atomic, false)
+else
+    @inline _gc_alloc_unchecked_get(x::Vector{Float64}, i::Int) = Base.arrayref(false, x, i)
+    @inline _gc_alloc_unchecked_set!(x::Vector{Float64}, v::Float64, i::Int) = Base.arrayset(false, x, v, i)
+end
+
+@noinline function _gc_alloc_callee_arr(x::Vector{Float64}, w::Vector{Float64})
+    n = length(x)
+    y = Vector{Float64}(undef, n)
+    # Use unchecked access so `--check-bounds=yes` does not emit bounds-error uses of `x` that force taping it.
+    for i in 1:n
+        _gc_alloc_unchecked_set!(y, 2.0 * _gc_alloc_unchecked_get(x, i) + _gc_alloc_unchecked_get(w, i), i)
+    end
+    return _gc_alloc_hook(y)
+end
+
+@noinline function _gc_alloc_caller_arr(t::Float64, w::Vector{Float64})
+    x = [t]
+    a = _gc_alloc_callee_arr(x, w)
+    return a * a
+end
+
+function _gc_alloc_top_arr(t::Float64, w::Vector{Float64}, ::Val)
+    s = 0.0
+    for i in 1:2
+        s += _gc_alloc_caller_arr(t + Float64(i), w)
+    end
+    return s
+end
+
+mutable struct _GCAllocMutBox
+    ptr::UInt64
+    mem::Vector{Float64}
+    len::Int
+end
+
+@noinline function _gc_alloc_callee_box(b::_GCAllocMutBox, w::Vector{Float64})
+    n = b.len
+    y = Vector{Float64}(undef, n)
+    m = b.mem
+    for i in 1:n
+        _gc_alloc_unchecked_set!(y, 2.0 * _gc_alloc_unchecked_get(m, i) + _gc_alloc_unchecked_get(w, i), i)
+    end
+    return _gc_alloc_hook(y)
+end
+
+@noinline function _gc_alloc_caller_box(t::Float64, w::Vector{Float64})
+    b = _GCAllocMutBox(0, [t], 1)
+    a = _gc_alloc_callee_box(b, w)
+    return a * a
+end
+
+function _gc_alloc_top_box(t::Float64, w::Vector{Float64}, ::Val)
+    s = 0.0
+    for i in 1:2
+        s += _gc_alloc_caller_box(t + Float64(i), w)
+    end
+    return s
+end
+
+mutable struct _GCAllocFooRA
+    x::Float64
+    v::Vector{Float64}
+end
+
+@noinline function _gc_alloc_write_x!(f::_GCAllocFooRA, val::Float64)
+    f.x = val
+    return nothing
+end
+
+function _gc_alloc_foo_phi(v::Vector{Float64}, flag::Bool)
+    f = flag ? _GCAllocFooRA(0.0, v) : _GCAllocFooRA(1.0, v)
+    f.x = v[1]^2
+    return f
+end
+
+function _gc_alloc_foo_writeonly(v::Vector{Float64})
+    f = _GCAllocFooRA(0.0, v)
+    _gc_alloc_write_x!(f, v[1]^2)
+    return f
+end
+
+mutable struct _GCAllocPoison24
+    a::UInt64
+    b::UInt64
+    c::UInt64
+end
+
+@testset "GC-safe initialization of allocs across safepoints" begin
+    keep_poison = Any[]
+    function poison_32b_pool!()
+        arr = Vector{_GCAllocPoison24}(undef, 20_000)
+        for i in eachindex(arr)
+            arr[i] = _GCAllocPoison24(0xdeadbeef00000001, 0xdeadbeefcafebabe, 0x0000000000000001)
+        end
+        empty!(keep_poison)
+        for i in 1:2:length(arr)
+            push!(keep_poison, arr[i])
+        end
+        arr = nothing
+        GC.gc(true)
+        return nothing
+    end
+
+    # On Julia 1.11+, the rematerialized shadow Array in DEM_ReverseModeGradient must have
+    # its GC pointer field zeroed before the immediately following primal Array allocation.
+    @static if VERSION >= v"1.11"
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, _gc_alloc_top_arr, Active, Tuple{Active{Float64}, Duplicated{Vector{Float64}}, Const{Val{false}}};
+                mode = Enzyme.API.DEM_ReverseModeCombined,
+                return_primal = true,
+                dump_module = true,
+                optimize = true,
+            )
+        end
+        in_split = false
+        saw_alloc1 = false
+        saw_null_before_alloc2 = false
+        saw_alloc2 = false
+        for line in split(ir, '\n')
+            if startswith(line, "define ")
+                in_split = occursin("diffejulia__gc_alloc_caller_arr", line) && occursin(".", line)
+            elseif in_split
+                if occursin("ijl_gc_pool_alloc", line) || occursin("ijl_gc_small_alloc", line)
+                    if !saw_alloc1
+                        saw_alloc1 = true
+                    elseif !saw_alloc2
+                        saw_alloc2 = true
+                    end
+                elseif saw_alloc1 && !saw_alloc2 && occursin("store ", line) && occursin(" null,", line)
+                    saw_null_before_alloc2 = true
+                end
+            end
+        end
+        @test saw_alloc1 && saw_alloc2 && saw_null_before_alloc2
+    end
+
+    # End-to-end live GC test: previously crashed in `gc_mark_outrefs` on Julia 1.10 (mutable
+    # struct) and Julia 1.11 (Vector and mutable struct) when `RunAttributor` dropped the
+    # unread GC pointer field store before a callee that triggered GC.
+    saved_attr = Enzyme.Compiler.RunAttributor[]
+    try
+        for run_attr in (VERSION < v"1.12" ? (false, true) : (false,))
+            Enzyme.Compiler.RunAttributor[] = run_attr
+            tag = Const(Val(run_attr))
+            for abi in (Enzyme.FFIABI, Enzyme.DefaultABI)
+                mode = set_abi(ReverseWithPrimal, abi)
+                w = [1.5]
+                dw = [0.0]
+                _GC_ALLOC_DO_GC[] = false
+                autodiff(mode, _gc_alloc_top_arr, Active, Active(1.0), Duplicated(w, dw), tag)
+                autodiff(mode, _gc_alloc_top_box, Active, Active(1.0), Duplicated(w, dw), tag)
+                poison_32b_pool!()
+                _GC_ALLOC_DO_GC[] = true
+                for k in 1:3
+                    dw[1] = 0.0
+                    t = 1.0 + 0.01 * k
+                    r1 = autodiff(mode, _gc_alloc_top_arr, Active, Active(t), Duplicated(w, dw), tag)
+                    expected_val = (2 * (t + 1) + 1.5)^2 + (2 * (t + 2) + 1.5)^2
+                    expected_dt = 4 * (2 * (t + 1) + 1.5) + 4 * (2 * (t + 2) + 1.5)
+                    @test r1[2] ≈ expected_val
+                    @test r1[1][1] ≈ expected_dt
+                    @test dw[1] ≈ expected_dt / 2
+
+                    dw[1] = 0.0
+                    r2 = autodiff(mode, _gc_alloc_top_box, Active, Active(t), Duplicated(w, dw), tag)
+                    @test r2[2] ≈ expected_val
+                    @test r2[1][1] ≈ expected_dt
+                    @test dw[1] ≈ expected_dt / 2
+                end
+            end
+        end
+    finally
+        _GC_ALLOC_DO_GC[] = false
+        Enzyme.Compiler.RunAttributor[] = saved_attr
+    end
+
+    # Kept primal allocations whose stores were erased by `isNoNeed` under runtime activity
+    # (ReverseSplitNoPrimal) must also have their GC pointer fields initialized before GC.
+    for (fn, args_fn) in (
+            (_gc_alloc_foo_phi, (v, dv) -> (Duplicated(v, dv), Const(true))),
+            (_gc_alloc_foo_writeonly, (v, dv) -> (Duplicated(v, dv),)),
+        )
+        fwd, rev = autodiff_thunk(
+            set_runtime_activity(ReverseSplitNoPrimal),
+            Const{typeof(fn)},
+            Duplicated,
+            typeof.(args_fn([3.0], [0.0]))...,
+        )
+        v = [3.0]
+        dv = [0.0]
+        poison_32b_pool!()
+        for _ in 1:5
+            dv[1] = 0.0
+            tape, _, df = fwd(Const(fn), args_fn(v, dv)...)
+            GC.gc(true)
+            df.x = 1.0
+            rev(Const(fn), args_fn(v, dv)..., tape)
+            GC.gc(true)
+            @test dv[1] ≈ 6.0
+        end
+    end
+end
