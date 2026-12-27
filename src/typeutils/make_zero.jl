@@ -204,18 +204,6 @@ else
 end
 
 @inline function EnzymeCore.make_zero(
-        ::Type{RT},
-        seen::IdDict,
-        prev::RT,
-        ::Val{copy_if_inactive} = Val(false),
-    )::RT where {copy_if_inactive, RT <: Tuple}
-    return ntuple(length(prev)) do i
-        Base.@_inline_meta
-        EnzymeCore.make_zero(RT.parameters[i], seen, prev[i], Val(copy_if_inactive))
-    end
-end
-
-@inline function EnzymeCore.make_zero(
         ::Type{NamedTuple{A, RT}},
         seen::IdDict,
         prev::NamedTuple{A, RT},
@@ -279,55 +267,201 @@ end
     return res
 end
 
+# Generator helper: build an immutable `T` from per-field expressions. Fields past
+# `nf - n_uninitialized` may be undefined, and once one is, so are all later ones.
+function new_immutable_expr(T::DataType, fieldexprs::Vector{Any}, record_seen::Bool)
+    nf = fieldcount(T)
+    ninit = nf - T.name.n_uninitialized
+    vars = [Symbol(:z_, i) for i in 1:nf]
+    exprs = Any[]
+    for i in 1:(nf + 1)
+        if i > ninit
+            newexpr = Expr(:new, T, vars[1:(i - 1)]...)
+            ret = record_seen ? :(y = $newexpr; seen[prev] = y; return y) : :(return $newexpr)
+            if i > nf
+                push!(exprs, ret)
+            else
+                push!(
+                    exprs, :(
+                        if !isdefined(prev, $i)
+                            $ret
+                        end
+                    )
+                )
+            end
+        end
+        if i <= nf
+            push!(exprs, :($(vars[i]) = $(fieldexprs[i])::$(fieldtype(T, i))))
+        end
+    end
+    return Expr(:block, exprs...)
+end
+
+function _make_zero_field_val_expr(
+        @nospecialize(FT),
+        state::ActivityState,
+        copy_if_inactive::Bool,
+        i::Int,
+    )
+    if state == AnyState
+        if copy_if_inactive &&
+                !(
+                Base.isconcretetype(FT) &&
+                    (Base.isbitstype(FT) || FT === String || FT === Symbol || FT === Module)
+            )
+            return :(Base.deepcopy_internal(getfield(prev, $i), seen))
+        end
+        return :(getfield(prev, $i))
+    elseif Base.isconcretetype(FT) && !(FT <: Type)
+        return :(EnzymeCore.make_zero($FT, seen, getfield(prev, $i), Val($copy_if_inactive)))
+    else
+        return :(
+            let xi = getfield(prev, $i)
+                EnzymeCore.make_zero(Core.Typeof(xi), seen, xi, Val($copy_if_inactive))
+            end
+        )
+    end
+end
+
+function make_zero_4arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        copy_if_inactive,
+        RT,
+        self,
+        _ty,
+        _seen,
+        _prev,
+        _val,
+    )
+    @nospecialize copy_if_inactive RT self _ty _seen _prev _val
+    deps = Base.IdSet{Any}()
+    res = activity_result(RT, world, 0x00)
+    union!(deps, res.deps)
+
+    body = if res.state == AnyState
+        if copy_if_inactive &&
+                !(
+                Base.isconcretetype(RT) &&
+                    (Base.isbitstype(RT) || RT === String || RT === Symbol || RT === Module)
+            )
+            quote
+                Base.@_inline_meta
+                return Base.deepcopy_internal(prev, seen)::$RT
+            end
+        else
+            quote
+                Base.@_inline_meta
+                return prev
+            end
+        end
+    elseif !Base.isconcretetype(RT)
+        quote
+            Base.@_inline_meta
+            haskey(seen, prev) && return seen[prev]::$RT
+            @assert !Base.isabstracttype($RT)
+            @assert Base.isconcretetype($RT)
+            return prev
+        end
+    else
+        nf = fieldcount(RT)
+        if ismutabletype(RT)
+            exprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(RT, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                val_expr = _make_zero_field_val_expr(FT, ft_res.state, copy_if_inactive, i)
+                field_expr = quote
+                    let zi = $val_expr
+                        $(setfield_expr(RT, :y, i, :zi))
+                    end
+                end
+                if !Base.isbitstype(FT)
+                    field_expr = :(
+                        if isdefined(prev, $i)
+                            $field_expr
+                        end
+                    )
+                end
+                push!(exprs, field_expr)
+            end
+            quote
+                Base.@_inline_meta
+                haskey(seen, prev) && return seen[prev]::$RT
+                y = ccall(:jl_new_struct_uninit, Any, (Any,), $RT)::$RT
+                seen[prev] = y
+                $(exprs...)
+                return y
+            end
+        elseif nf == 0
+            quote
+                Base.@_inline_meta
+                return prev
+            end
+        elseif RT <: Tuple
+            fieldexprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(RT, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                push!(fieldexprs, _make_zero_field_val_expr(FT, ft_res.state, copy_if_inactive, i))
+            end
+            quote
+                Base.@_inline_meta
+                return Core.tuple($(fieldexprs...))
+            end
+        else
+            # isbits values hold no references, so there is no aliasing to preserve via `seen`
+            record_seen = !Base.isbitstype(RT)
+            fieldexprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(RT, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                push!(fieldexprs, _make_zero_field_val_expr(FT, ft_res.state, copy_if_inactive, i))
+            end
+            if record_seen
+                quote
+                    Base.@_inline_meta
+                    haskey(seen, prev) && return seen[prev]::$RT
+                    $(new_immutable_expr(RT, fieldexprs, true))
+                end
+            else
+                quote
+                    Base.@_inline_meta
+                    $(new_immutable_expr(RT, fieldexprs, false))
+                end
+            end
+        end
+    end
+
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :_ty, :seen, :prev, :_val),
+        world,
+        source,
+        body,
+        deps,
+    )
+end
+
 @inline function EnzymeCore.make_zero(
         ::Type{RT},
         seen::IdDict,
         prev::RT,
-        ::Val{copy_if_inactive} = Val(false),
+    )::RT where {RT}
+    return EnzymeCore.make_zero(RT, seen, prev, Val(false))
+end
+
+@eval function EnzymeCore.make_zero(
+        ::Type{RT},
+        seen::IdDict,
+        prev::RT,
+        ::Val{copy_if_inactive},
     )::RT where {copy_if_inactive, RT}
-    if guaranteed_const(RT)
-        return copy_if_inactive ? Base.deepcopy_internal(prev, seen) : prev
-    end
-    if haskey(seen, prev)
-        return seen[prev]
-    end
-    @assert !Base.isabstracttype(RT)
-    @assert Base.isconcretetype(RT)
-    nf = fieldcount(RT)
-    if ismutable(prev)
-        y = ccall(:jl_new_struct_uninit, Any, (Any,), RT)::RT
-        seen[prev] = y
-        for i in 1:nf
-            if isdefined(prev, i)
-                xi = getfield(prev, i)
-                T = Core.Typeof(xi)
-                xi = EnzymeCore.make_zero(T, seen, xi, Val(copy_if_inactive))
-                if Base.isconst(RT, i)
-                    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), y, i - 1, xi)
-                else
-                    setfield!(y, i, xi)
-                end
-            end
-        end
-        return y
-    end
-    if nf == 0
-        return prev
-    end
-    flds = Vector{Any}(undef, nf)
-    for i in 1:nf
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            xi = EnzymeCore.make_zero(Core.Typeof(xi), seen, xi, Val(copy_if_inactive))
-            flds[i] = xi
-        else
-            nf = i - 1 # rest of tail must be undefined values
-            break
-        end
-    end
-    y = ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), RT, flds, nf)
-    seen[prev] = y
-    return y
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_4arg_generator))
 end
 
 function make_zero_immutable!(prev::T, seen::S)::T where {T <: AbstractFloat, S}
