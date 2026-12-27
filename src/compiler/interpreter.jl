@@ -1318,8 +1318,10 @@ end
 # The redirect in `abstract_call_known` is only valid once inlined, so this shim
 # must stay `@inline`. The body lives in a separate, not-inlined function so that
 # callers such as `Base._mapreduce_dim`, which only pass `f` along, stay small
-# enough to inline. Otherwise they are compiled despecialized on `f::Function`
-# and called dynamically (e.g. under `sum(log, x)`).
+# enough to inline during inference. Otherwise they are compiled despecialized on
+# `f::Function` and called dynamically (e.g. under `sum(log, x)`). Once inference
+# finishes, `handle_compiled` marks `bc_mapreduce` `alwaysinline` at the LLVM
+# level so it still inlines into callers before AD.
 @inline override_bc_mapreduce(f, op, ::Base.IndexLinear, A::Base.AbstractArrayOrBroadcasted) =
     bc_mapreduce(f, op, A)
 

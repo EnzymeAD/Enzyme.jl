@@ -168,13 +168,19 @@ sqrtsumsq2(x) = (sum(abs2, x) * sum(abs2, x))
     dx = zeros(100)
     Enzyme.autodiff(Reverse, sqrtsumsq2, Duplicated(x, dx))
 
-    # Linear SubArray views over Array should also avoid recursive pairwise mapreduce_impl
+    # Linear SubArray views over Array should avoid recursive pairwise mapreduce_impl
+    # and inline `bc_mapreduce` so constant `StepRange` strides fold without `udiv`.
     sumsq_strided(x) = sum(abs2, view(x, 1:2:length(x)))
     fn = sprint() do io
         Enzyme.Compiler.enzyme_code_llvm(io, sumsq_strided, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true)
     end
     @test occursin("diffe", fn)
     @test !occursin("mapreduce_impl", fn)
+    @test !occursin(r"@\w*bc_mapreduce", fn)
+    if VERSION >= v"1.13-"
+        # Earlier Julia versions leave `Base.length(::StepRange)` out-of-line.
+        @test !occursin("udiv", fn)
+    end
     @test !occursin("aug", fn)
 
     sumsq_strided_grad!(dx, x) = (Enzyme.autodiff(Reverse, sumsq_strided, Active, Duplicated(x, dx)); nothing)
