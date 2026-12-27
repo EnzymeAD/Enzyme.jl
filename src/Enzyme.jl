@@ -123,6 +123,35 @@ export EnzymeRules
 # Independent code, must be loaded before "compiler.jl"
 include("pmap.jl")
 
+# Run `f()` once per process, resetting automatically when serialized into a package or
+# system image (Julia resets `Ptr{Cvoid}` fields to `C_NULL` on serialization). This avoids
+# `__init__` in compiler modules so `juliac --trim` does not root the compiler into trimmed
+# binaries.
+mutable struct ProcessOnce{F}
+    @atomic initialized::Ptr{Cvoid}
+    const lock::ReentrantLock
+    const f::F
+end
+ProcessOnce(f::F) where {F} = ProcessOnce{F}(C_NULL, ReentrantLock(), f)
+
+@inline function (once::ProcessOnce)()
+    (@atomic :acquire once.initialized) != C_NULL && return nothing
+    return _run_once!(once)
+end
+
+@noinline function _run_once!(once::ProcessOnce)
+    lock(once.lock)
+    try
+        if (@atomic :monotonic once.initialized) == C_NULL
+            once.f()
+            @atomic :release once.initialized = Ptr{Cvoid}(1)
+        end
+    finally
+        unlock(once.lock)
+    end
+    return nothing
+end
+
 import LLVM
 using ScopedValues: ScopedValue, @with
 include("api.jl")
@@ -1510,7 +1539,7 @@ import .Compiler: remove_innerty, UnknownTapeType
         obj = get(tape_cache, key, nothing)
         # If the tape is not cached, compile it
         if obj === nothing
-
+            Compiler.ensure_compiler_init!()
             ts_ctx = Compiler.JuliaContext()
             ctx = Compiler.context(ts_ctx)
             Compiler.activate(ctx)

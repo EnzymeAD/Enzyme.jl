@@ -13,6 +13,7 @@ function zerosetfn!(x, i::Int, val)
 end
 
 @generated function onehot_internal(fn::F, x::T, startv::Int, lengthv::Int) where {F, T <: AbstractArray}
+    Compiler.ensure_compiler_init!()
     ir = GPUCompiler.JuliaContext() do ctx
         Base.@_inline_meta
 

@@ -2201,6 +2201,7 @@ function nested_codegen!(
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
     )
+    ensure_compiler_init!()
     enzyme_ctx = enzyme_context()
     world = enzyme_ctx.world
     cache_key = funcspec
@@ -3263,10 +3264,21 @@ for (k, v) in (
     JuliaEnzymeNameMap[k] = v
 end
 
-function __init__()
-    API.memmove_warning!(false)
-    API.typeWarning!(false)
-    API.EnzymeNonPower2Cache!(false)
+##
+# Compiler initialization
+##
+
+# Everything the compiler needs set up in the process — the handlers enzyme-core calls back
+# into, the rule registrations, the ORC JIT, and the symbol tables of `FFI` — is initialized
+# lazily on first compilation (`ensure_compiler_init!`) rather than in `__init__`.
+# `__init__` methods are roots of a trimmed AOT image (`juliac --trim`), so keeping them out
+# of the compiler keeps the compiler (and its `@cfunction` callbacks) out of the image and
+# avoids paying compiler setup cost on `using Enzyme`.
+
+@noinline function init_compiler!()
+    API.ensure_init!()
+    JIT.init!()
+    FFI.init!()
     API.EnzymeSetHandler(
         Enzyme.@callback_cfunction(
             julia_error,
@@ -3365,8 +3377,20 @@ function __init__()
         )
     )
     register_alloc_rules()
-    return register_llvm_rules()
+    register_llvm_rules()
+    return nothing
 end
+
+const _compiler_init_once = Enzyme.ProcessOnce(init_compiler!)
+
+"""
+    ensure_compiler_init!()
+
+Initialize the compiler in this process if that has not been done yet (see `init_compiler!`):
+register the handlers and rules with enzyme-core, set up the JIT, and fill the symbol tables
+of `FFI`. Called at the entry points of compilation. Cheap when already initialized.
+"""
+@inline ensure_compiler_init!() = _compiler_init_once()
 
 # FIXME: Use params.parent in more places where we rely on the behavior of the underlying
 function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::AbstractCompilerParams)
@@ -3489,6 +3513,7 @@ function enzyme!(
         removedRoots::Set{Int},
         enzyme_ctx::EnzymeContext,
     )
+    ensure_compiler_init!()
     if DumpPreEnzyme[]
         API.EnzymeDumpModuleRef(mod.ref)
     end
@@ -6457,6 +6482,7 @@ function safe_logstate()
 end
 
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    ensure_compiler_init!()
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
     # The job of an `autodiff_deferred` call is made when the call is first compiled, and
@@ -8163,6 +8189,7 @@ const DumpLLVMCall = Ref(false)
         i += 1
     end
 
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8669,9 +8696,11 @@ function clear_caches!()
     # Activity results, with the worlds of this session they hold in.
     @lock ActivityCacheLock empty!(ActivityCache)
 
-    # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through.
+    # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through, and the
+    # process-local `FFI.ptr_map` symbol table.
     empty!(JIT.hnd_string_map)
     empty!(JIT.hnd_int_map)
+    empty!(FFI.ptr_map)
 
     @static if VERSION < v"1.11.0-DEV.1552"
         # Inference results, kept by Enzyme itself on versions where Julia's own cache does
@@ -8731,6 +8760,7 @@ end
         edges::Union{Nothing, Vector{Any}},
         activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
+    ensure_compiler_init!()
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
@@ -8911,6 +8941,7 @@ end
         RuntimeActivity,
         StrongZero,
     }
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8966,6 +8997,7 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     add_edge!(edges, mi)
     activity_deps = Base.IdSet{Any}()
 
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)

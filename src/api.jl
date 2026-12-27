@@ -1,5 +1,6 @@
 module API
 
+import ..ProcessOnce
 import LLVM.API: LLVMValueRef, LLVMModuleRef, LLVMTypeRef, LLVMContextRef
 using Enzyme_jll
 using EnzymeCore
@@ -839,6 +840,7 @@ function EnzymeGetCLBool(ptr)
     return ccall((:EnzymeGetCLBool, libEnzyme), UInt8, (Ptr{Cvoid},), ptr)
 end
 function zcache!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeZeroCache, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1049,6 +1051,7 @@ more information.
 Off by default.
 """
 function typeWarning!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeTypeWarning, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1072,11 +1075,13 @@ Whether to issue a warning when differentiating `memmove`.
 Off by default.
 """
 function memmove_warning!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeMemmoveWarning, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
 
 function EnzymeNonPower2Cache!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeNonPower2Cache, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1191,12 +1196,20 @@ function EnzymeHasCustomAllocatorSupport()
     return true
 end
 
-function __init__()
-    ptr = cglobal((:EnzymeJuliaAddrLoad, libEnzyme))
-    val = true
-    EnzymeSetCLBool(ptr, val)
-    return zcache!(true)
+# Process-wide default flags of enzyme-core. Done on first use (either when the compiler
+# initializes or when a user modifies one of these defaults) rather than in `__init__`; see
+# `Compiler.ensure_compiler_init!`.
+function init_defaults!()
+    EnzymeSetCLBool(cglobal((:EnzymeJuliaAddrLoad, libEnzyme)), true)
+    EnzymeSetCLBool(cglobal((:EnzymeZeroCache, libEnzyme)), true)
+    EnzymeSetCLBool(cglobal((:EnzymeMemmoveWarning, libEnzyme)), false)
+    EnzymeSetCLBool(cglobal((:EnzymeTypeWarning, libEnzyme)), false)
+    EnzymeSetCLBool(cglobal((:EnzymeNonPower2Cache, libEnzyme)), false)
+    return nothing
 end
+
+const _init_once = ProcessOnce(init_defaults!)
+@inline ensure_init!() = _init_once()
 
 # libEnzyme's EnzymeMoveBefore moves `i1` before `i2`, first advancing the insertion point of
 # the builder `BR` if it is positioned at `i1`
