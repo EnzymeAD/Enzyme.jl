@@ -52,7 +52,30 @@ import Enzyme: API
     @static if VERSION < v"1.11-"
         @test typeof(res[1]) == Tuple{Float64, Float64}
     else
-        @test typeof(res[1]) == NamedTuple{(Symbol("1"), Symbol("2"), Symbol("3")), Tuple{Any, Float64, Float64}}
+        # The memory of the array and its pointer, whose order depends on bounds checking.
+        tape_types = fieldtypes(typeof(res[1]))
+        @test length(tape_types) == 4
+        @test count(==(Float64), tape_types) == 2
+        @test count(==(Any), tape_types) == 1
+        @test count(T -> T <: Core.LLVMPtr, tape_types) == 1
+    end
+
+    pullback(Const(mul2), d, 1.0, res[1])
+    @test d.dval[1] ≈ 5.0
+    @test d.dval[2] ≈ 3.0
+
+    # A matrix cannot be resized, so its pointer is reloaded instead.
+    d = Duplicated([3.0 0.0; 5.0 0.0], zeros(2, 2))
+    forward, pullback = Enzyme.Compiler.thunk(Val(0), Const{typeof(mul2)}, Active, Tuple{Duplicated{Matrix{Float64}}}, Val(Enzyme.API.DEM_ReverseModeGradient), Val(1), Val((false, true)), Val(false), Val(false), DefaultABI, Val(false), Val(false), Val(false))
+    res = forward(Const(mul2), d)
+
+    @static if VERSION < v"1.11-"
+        @test typeof(res[1]) == Tuple{Float64, Float64}
+    else
+        tape_types = fieldtypes(typeof(res[1]))
+        @test length(tape_types) == 3
+        @test count(==(Float64), tape_types) == 2
+        @test count(==(Any), tape_types) == 1
     end
 
     pullback(Const(mul2), d, 1.0, res[1])
