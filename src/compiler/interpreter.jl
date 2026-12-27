@@ -1293,6 +1293,8 @@ end
     return v
 end
 
+const LinearArrayOrSubArray = Union{Array, SubArray{<:Any, <:Any, <:Array, <:Any, true}}
+
 @inline function override_bc_mapreduceimpl(
         f, op, A::Base.AbstractArrayOrBroadcasted,
         ifirst::Integer, ilast::Integer, blksize::Int
@@ -1744,7 +1746,7 @@ function enzyme_abstract_call_known(
         end
 
         if f === Base.mapreduce_impl &&  length(argtypes) == 7
-            if widenconst(argtypes[4]) <: Array &&
+            if widenconst(argtypes[4]) <: LinearArrayOrSubArray &&
                     widenconst(argtypes[5]) <: Integer &&
                     widenconst(argtypes[6]) <: Integer &&
                     widenconst(argtypes[7]) <: Int
@@ -1760,7 +1762,7 @@ function enzyme_abstract_call_known(
 
         if f === Base._mapreduce &&  length(argtypes) == 5
             if widenconst(argtypes[4]) <: Base.IndexLinear &&
-                    widenconst(argtypes[5]) <: Array
+                    widenconst(argtypes[5]) <: LinearArrayOrSubArray
                 arginfo2 = ArgInfo(
                     fargs isa Nothing ? nothing :
                         [:(Enzyme.Compiler.Interpreter.override_bc_mapreduce), fargs[2:end]...],
