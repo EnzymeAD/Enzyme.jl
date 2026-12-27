@@ -780,3 +780,107 @@ but finalizers are often used for resource management (like manually allocating 
 to the shadow object. Instead, we define finalizers to be inactive (contain no instructions that are relevant with respect to AD),
 yet we must attach them to the shadow object to release resources attached to them. 
 
+
+## [Standalone binaries with `juliac --trim`](@id faq-juliac)
+
+Enzyme works in programs that `juliac` compiles ahead of time (the `juliac.jl` that Julia 1.12
+ships, and `JuliaC.jl` from Julia 1.13 on), also with `--trim`. Differentiate with `Reverse`,
+`Forward`, `Enzyme.gradient`, and friends as usual:
+
+```julia
+using Enzyme
+
+cubic(x) = x * x * x
+
+Base.@ccallable function d_cubic(x::Float64)::Float64
+    return Enzyme.autodiff(Reverse, cubic, Active(x))[1][1]
+end
+
+Base.@ccallable function main()::Cint
+    println(Core.stdout, d_cubic(2.0))
+    return 0
+end
+```
+
+On Julia 1.12:
+
+```bash
+julia --project=. $(julia -e 'print(Sys.BINDIR)')/../share/julia/juliac/juliac.jl \
+    --output-exe app --experimental --trim=safe --compile-ccallable app.jl
+```
+
+With `JuliaC.jl`, on Julia 1.13 and later:
+
+```bash
+juliac --output-exe app --experimental --trim=safe --compile-ccallable --project . app.jl
+```
+
+A trimmed program has no compiler, neither Julia's nor Enzyme's. Enzyme thus generates every
+derivative while `juliac` builds the program, and Julia compiles it into the code that calls
+it: the [`InlineABI`](@ref) stands in for the default [`FFIABI`](@ref) while a system image is
+generated, because the latter calls the derivative through an address of the process that
+builds the program. The code of the derivative holds no address of that process: Julia
+relocates the Julia values that the code refers to, and the program looks up the functions of
+the libraries that the code calls (such as BLAS) when it runs. The derivatives do not call
+into `libEnzyme`.
+
+Whether the program loads `libEnzyme` at all depends on how it is built. The `__init__` of
+Enzyme sets `libEnzyme`'s default flags when the program starts if Julia's code generator is
+loaded (`Base.libllvm_path() !== nothing`):
+
+- A program that runs against a full Julia installation (built by Julia 1.12's `juliac.jl`, or
+  by `JuliaC.jl` without `--bundle`) has the code generator loaded, so it loads `libEnzyme`,
+  which must then be where it was when the program was built.
+- A `JuliaC.jl` bundle (`--bundle` with `--trim`) leaves the code generator out, and the
+  program loads neither `libEnzyme` nor `libLLVMExtra`. `JuliaC.jl` still copies the artifacts
+  of every loaded JLL package into the bundle, including these.
+
+`--trim` requires of the code that you differentiate what it requires of all code: Julia must
+be able to resolve every call while it compiles the program. Enzyme compiles the derivative
+of some code only when that code runs, which a trimmed program cannot do. Nothing reports
+this while the program is built: the program throws a `MethodError` when it gets there (in a
+`TaskFailedException`, if a task does).
+
+- A call that Julia resolves only when the program runs (a type-unstable call).
+- `Threads.@threads`, `Threads.@spawn`, and tasks in general.
+- `autodiff_deferred`, and the other code paths that compile on demand (GPU kernels, nested
+  differentiation through `deferred_codegen`).
+
+Known limitations:
+
+- The `__init__` of three modules that Enzyme loads do not pass the trim verifier in released
+  versions: that of Pkg's REPL extension (Pkg is loaded via LazyArtifacts, REPL via
+  GPUCompiler; tracked in [JuliaC.jl#230](https://github.com/JuliaLang/JuliaC.jl/pull/230)),
+  that of GPUCompiler itself (tracked in
+  [GPUCompiler.jl#1199](https://github.com/JuliaGPU/GPUCompiler.jl/pull/1199)), and, from
+  Julia 1.13 on, that of `REPL.History` (fixed by
+  [JuliaC.jl#228](https://github.com/JuliaLang/JuliaC.jl/pull/228), which is in no release
+  yet). Until those fixes are released, replace them in your program the way
+  `juliac-trim-stdlib.jl` replaces `Pkg.__init__`. This works in a program that is a file, not
+  in one that is a package, which cannot change another module while it precompiles.
+
+  ```julia
+  using Enzyme
+  let
+      Pkg = Base.maybe_root_module(Base.PkgId(Base.UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f"), "Pkg"))
+      if Pkg !== nothing
+          REPLExt = Base.get_extension(Pkg, :REPLExt)
+          REPLExt === nothing || @eval REPLExt __init__() = Base.time_ns()
+      end
+      GPUCompiler = Base.maybe_root_module(Base.PkgId(Base.UUID("61eb1bfa-7361-4325-ad38-22787b887f55"), "GPUCompiler"))
+      GPUCompiler === nothing || @eval GPUCompiler __init__() = Base.time_ns()
+      REPL = Base.maybe_root_module(Base.PkgId(Base.UUID("3fa0cd96-eef1-5676-8a61-b3b8758bbffb"), "REPL"))
+      if REPL !== nothing && isdefined(REPL, :History)
+          @eval REPL.History __init__() = Base.time_ns()
+      end
+  end
+  ```
+
+- On Linux, a derivative that calls the C math library (e.g., the derivative of `sin` calls
+  `cos`) needs `-lm` on the link line. `JuliaC.jl` passes `-Wl,--as-needed -lm` automatically,
+  but Julia 1.12's bundled `juliac.jl` does not: set `JULIA_CC="cc -Wl,--no-as-needed -lm"`.
+
+- A derivative calls a function of a library under the name that the library has in the
+  process that builds the program. The libraries that Julia ships (BLAS, LAPACK) are found
+  wherever the program runs. A library of a JLL package is named by its path, which holds
+  only on the machine that built the program.

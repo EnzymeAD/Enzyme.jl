@@ -1539,6 +1539,13 @@ function generating_relocatable_output()::Bool
     end
 end
 
+# Whether a system image is being generated, which includes the output of `juliac`, and not a
+# package image, with code that can go into it (see `generating_relocatable_output`). Julia
+# defers every `__init__` to the start of the image there: only from Julia 1.12 on does LLVM.jl
+# bring up its libraries without its `__init__`, when they are first used.
+generating_sysimage()::Bool =
+    isdefined(Base, :OncePerProcess) && generating_relocatable_output() && Base.JLOptions().incremental == 0
+
 include("compiler/aot.jl")
 
 @static if HAS_GPUCOMPILER_2
@@ -3365,7 +3372,54 @@ end
 # methods are roots of a program that `juliac` trims, and the handlers reach the compiler.
 # See `Enzyme.ProcessOnce`.
 
+"""
+    run_deferred_inits!()
+
+Initialize `Enzyme_jll` while a system image is generated (`--output-o
+--output-incremental=no`, which includes `juliac`). Julia defers every `__init__` to the
+start of the generated image there, but Enzyme compiles the derivatives while the image is
+generated, and needs `libEnzyme` for that. (`LLVM.jl` brings up its libraries when they are
+first used.)
+
+The `__init__` runs again where the image starts, on a machine that may have its artifacts
+in another place: leave nothing of this one behind.
+"""
+function run_deferred_inits!()
+    generating_sysimage() || return nothing
+    isdefined(Enzyme_jll, :__init__) || return nothing
+    # The `juliac` build script empties `DEPOT_PATH` before it compiles the image, so that
+    # the depots of the build machine are not serialized, and `Enzyme_jll` locates its
+    # libraries through depot artifacts: restore the depots while it initializes.
+    restore_depots = isempty(DEPOT_PATH)
+    restore_depots && Base.init_depot_path()
+    try
+        # `__init__` keeps a `lib*_path` that is set, which is how a preference overrides
+        # the artifact. Put back what was there, so that the `__init__` of the image looks
+        # for the artifact again.
+        prev_paths = Tuple{Symbol, Any}[]
+        for lib in (:libEnzyme, :libEnzymeBCLoad)
+            path = Symbol(lib, :_path)
+            isdefined(Enzyme_jll, path) && push!(prev_paths, (path, getglobal(Enzyme_jll, path)))
+        end
+        Enzyme_jll.__init__()
+        for (path, prev) in prev_paths
+            setglobal!(Enzyme_jll, path, prev)
+        end
+        # `__init__` appends the directories of its libraries to these.
+        if isdefined(Enzyme_jll, :LIBPATH_list)
+            empty!(getglobal(Enzyme_jll, :LIBPATH_list)::Vector{String})
+        end
+        if isdefined(Enzyme_jll, :LIBPATH)
+            (getglobal(Enzyme_jll, :LIBPATH)::Ref{String})[] = ""
+        end
+    finally
+        restore_depots && empty!(DEPOT_PATH)
+    end
+    return nothing
+end
+
 @noinline function init_compiler!()
+    run_deferred_inits!()
     API.ensure_init!()
     FFI.ensure_init!()
     JIT.init!()
@@ -8908,6 +8962,25 @@ shadow-return ABI in `create_abi_wrapper` and `enzyme_call` asserts.
     end
 end
 
+"""
+    aot_abi(ABI) -> Type{<:ABI}
+
+The ABI a thunk requested with `ABI` is compiled under in this process.
+
+`FFIABI` calls the derivative through the address the JIT gave it, which is baked into the
+code of the caller. When generating a system image (`--output-o --output-incremental=no`,
+including `juliac` with or without `--trim`), that address is dead in the resulting binary.
+`InlineABI` links the derivative into the caller's `Base.llvmcall` IR instead, so the AOT
+compiler emits it alongside the caller; it stands in for `FFIABI` during system image
+generation. Other ABIs are kept as requested.
+"""
+@inline function aot_abi(@nospecialize(ABI::Type))
+    if ABI <: FFIABI && generating_sysimage()
+        return InlineABI
+    end
+    return ABI
+end
+
 @inline function thunkbase(
         mi::Core.MethodInstance,
         World::Union{UInt, Nothing},
@@ -8927,6 +9000,7 @@ end
         activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
     ensure_compiler_init!()
+    ABI = aot_abi(ABI)
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
