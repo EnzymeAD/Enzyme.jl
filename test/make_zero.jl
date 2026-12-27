@@ -871,4 +871,364 @@ end
     @test Enzyme.autodiff(Forward, isdefined_field_walk, Duplicated(2.0, 1.0)) == (2.0,)
 end
 
+mutable struct AllocTestStruct
+    x::Float64
+    v::Vector{Float64}
+    s::String
+end
+
+mutable struct MaybeVecStruct
+    v::Union{Nothing, Vector{Float64}}
+end
+
+mutable struct SelfCyclicNode
+    x::Float64
+    next::Union{Nothing, SelfCyclicNode}
+end
+
+mutable struct MutCycleA
+    x::Float64
+    b::Any
+end
+
+mutable struct MutCycleB
+    y::Vector{Float64}
+    a::Union{Nothing, MutCycleA}
+end
+
+mutable struct ArrCyclicNode
+    x::Float64
+    children::Vector{ArrCyclicNode}
+end
+
+mutable struct InactiveRuleCyclic
+    id::Int
+    next::Any
+end
+Enzyme.EnzymeRules.inactive_type(::Type{InactiveRuleCyclic}) = true
+
+struct InactiveMutFields
+    a::Vector{Int}
+    b::Vector{Int}
+    v::Vector{Float64}
+end
+
+mutable struct AbstractInactiveField
+    n::Integer
+    v::Vector{Float64}
+end
+
+mutable struct LateInactiveStruct
+    x::Float64
+end
+
+mutable struct LateInactiveField
+    x::Float64
+end
+
+mutable struct HolderOfLateInactive
+    f::LateInactiveField
+    v::Vector{Float64}
+end
+
+mutable struct LateActiveCounter
+    data::Vector{Float64}
+    calls::Int
+end
+Enzyme.EnzymeRules.inactive_type(::Type{LateActiveCounter}) = true
+function Enzyme.EnzymeCore.make_zero!(
+        prev::LateActiveCounter,
+        seen::Base.IdSet{Any} = Base.IdSet(),
+    )::Nothing
+    if prev in seen
+        return nothing
+    end
+    push!(seen, prev)
+    prev.calls += 1
+    fill!(prev.data, 0.0)
+    return nothing
+end
+
+mutable struct CustomIdSetVector
+    data::Vector{Float64}
+    calls::Int
+end
+
+function Enzyme.EnzymeCore.make_zero!(
+        prev::CustomIdSetVector,
+        seen::Base.IdSet{Any} = Base.IdSet(),
+    )::Nothing
+    if prev in seen
+        return nothing
+    end
+    push!(seen, prev)
+    prev.calls += 1
+    fill!(prev.data, 0.0)
+    return nothing
+end
+
+_allocs_of(f, x) = (f(x); @allocated f(x))
+_allocs_of2(f, x, s) = (f(x, s); @allocated f(x, s))
+
+@testset "generated make_zero!/remake_zero! zero allocations and edge cases" begin
+    @testset "alias-free acyclic 1-arg zero allocations" begin
+        m = AllocTestStruct(3.0, [1.0, 2.0], "abc")
+        @test _allocs_of(Enzyme.make_zero!, m) == 0
+        m.x = 5.0
+        m.v .= 6.0
+        Enzyme.make_zero!(m)
+        @test m.x == 0.0
+        @test m.v == [0.0, 0.0]
+        @test m.s == "abc"
+
+        @test _allocs_of(Enzyme.remake_zero!, m) == 0
+        m.x = 7.0
+        m.v .= 8.0
+        Enzyme.remake_zero!(m)
+        @test m.x == 0.0
+        @test m.v == [0.0, 0.0]
+
+        distinct_tup = ([1.0, 2.0], [3.0 4.0; 5.0 6.0], Float32[7.0])
+        @test _allocs_of(Enzyme.make_zero!, distinct_tup) == 0
+        @test _allocs_of(Enzyme.remake_zero!, distinct_tup) == 0
+        distinct_tup[1] .= 1.0
+        distinct_tup[2] .= 2.0
+        distinct_tup[3] .= 3.0f0
+        Enzyme.make_zero!(distinct_tup)
+        @test distinct_tup[1] == [0.0, 0.0]
+        @test distinct_tup[2] == [0.0 0.0; 0.0 0.0]
+        @test distinct_tup[3] == Float32[0.0]
+
+        nt = (w = [1.0 2.0; 3.0 4.0], b = (c = [3.0], d = 42))
+        @test _allocs_of(Enzyme.make_zero!, nt) == 0
+        @test _allocs_of(Enzyme.remake_zero!, nt) == 0
+        nt.w .= 1.5
+        nt.b.c .= 2.5
+        Enzyme.make_zero!(nt)
+        @test nt.w == [0.0 0.0; 0.0 0.0]
+        @test nt.b.c == [0.0]
+        @test nt.b.d == 42
+
+        mv_vec = MaybeVecStruct([1.0, 2.0])
+        mv_none = MaybeVecStruct(nothing)
+        @test _allocs_of(Enzyme.make_zero!, mv_vec) == 0
+        @test _allocs_of(Enzyme.make_zero!, mv_none) == 0
+        mv_vec.v .= 4.0
+        Enzyme.make_zero!(mv_vec)
+        @test mv_vec.v == [0.0, 0.0]
+
+        d = Dict(1 => 2.0, 3 => 4.0)
+        @test _allocs_of(Enzyme.make_zero!, d) == 0
+        d[1] = 7.0
+        d[3] = 8.0
+        Enzyme.make_zero!(d)
+        @test d[1] == 0.0 && d[3] == 0.0
+
+        sv = view([1.0, 2.0, 3.0], 1:2)
+        @test _allocs_of(Enzyme.make_zero!, sv) == 0
+
+        rv = Ref([1.0, 2.0])
+        @test _allocs_of(Enzyme.make_zero!, rv) == 0
+        rv[][1] = 5.0
+        Enzyme.make_zero!(rv)
+        @test rv[] == [0.0, 0.0]
+
+        vt = [(1.0, 2.0), (3.0, 4.0)]
+        @test _allocs_of(Enzyme.make_zero!, vt) == 0
+        vt[1] = (5.0, 6.0)
+        Enzyme.make_zero!(vt)
+        @test vt == [(0.0, 0.0), (0.0, 0.0)]
+
+        r_tup = (2.0, [4.5])
+        @test _allocs_of(Enzyme.remake_zero!, r_tup) == 0
+        r_tup[2][1] = 9.0
+        Enzyme.remake_zero!(r_tup)
+        @test r_tup[1] == 2.0
+        @test r_tup[2] == [0.0]
+
+        r_nt = (a = 2.0, b = [4.5])
+        @test _allocs_of(Enzyme.remake_zero!, r_nt) == 0
+        r_nt.b[1] = 9.0
+        Enzyme.remake_zero!(r_nt)
+        @test r_nt.a == 2.0
+        @test r_nt.b == [0.0]
+
+        r_bits = (1.0, 2.0)
+        @test _allocs_of(Enzyme.remake_zero!, r_bits) == 0
+
+        # Duplicate inactive mutable fields (`Vector{Int}`) are ignored by `_can_alias_mutable`
+        imf = InactiveMutFields([1, 2], [3, 4], [5.0, 6.0])
+        @test _allocs_of(Enzyme.make_zero!, imf) == 0
+        imf.v .= 7.0
+        Enzyme.make_zero!(imf)
+        @test imf.v == [0.0, 0.0] && imf.a == [1, 2] && imf.b == [3, 4]
+
+        # Abstract inactive field (`Integer`) is skipped at generation time
+        aif = AbstractInactiveField(10, [1.0, 2.0])
+        @test _allocs_of(Enzyme.make_zero!, aif) == 0
+        aif.v .= 3.0
+        Enzyme.make_zero!(aif)
+        @test aif.n == 10 && aif.v == [0.0, 0.0]
+    end
+
+    @testset "aliasing mutable values deduplicated (not zeroed twice)" begin
+        c = CustomIdSetVector([1.0, 2.0], 0)
+        Enzyme.make_zero!((c, c))
+        @test c.calls == 1 && c.data == [0.0, 0.0]
+
+        c.data .= 3.0
+        Enzyme.make_zero!([c, c])
+        @test c.calls == 2 && c.data == [0.0, 0.0]
+
+        c.data .= 4.0
+        Enzyme.make_zero!((MutableWrapper(c), c))
+        @test c.calls == 3 && c.data == [0.0, 0.0]
+
+        c.data .= 5.0
+        Enzyme.make_zero!((Wrapper(c), Wrapper(c)))
+        @test c.calls == 4 && c.data == [0.0, 0.0]
+
+        c.data .= 6.0
+        Enzyme.make_zero!(Dict(1 => c, 2 => c))
+        @test c.calls == 5 && c.data == [0.0, 0.0]
+
+        c.data .= 7.0
+        Enzyme.make_zero!((a = c, b = (d = c, e = 1)))
+        @test c.calls == 6 && c.data == [0.0, 0.0]
+
+        v = [1.0, 2.0]
+        Enzyme.make_zero!((view(v, 1:1), v))
+        @test v == [0.0, 0.0]
+        w = Base.get_world_counter()
+        @test Enzyme.Compiler._can_alias_mutable(
+            Tuple{typeof(view(v, 1:1)), Vector{Float64}}, w, Base.IdSet{Any}()
+        )
+        @test Enzyme.Compiler._can_alias_mutable(
+            Tuple{AllocTestStruct, Vector{Float64}}, w, Base.IdSet{Any}()
+        )
+        @test !Enzyme.Compiler._can_alias_mutable(
+            Tuple{AllocTestStruct, Matrix{Float64}}, w, Base.IdSet{Any}()
+        )
+        @test !Enzyme.Compiler._can_alias_mutable(
+            Tuple{Tuple{String, String}, Tuple{String, String}}, w, Base.IdSet{Any}()
+        )
+        @test Enzyme.Compiler._can_alias_mutable(Vector{Vector{Float64}}, w, Base.IdSet{Any}())
+        @test !Enzyme.Compiler._can_alias_mutable(
+            Vector{Tuple{String, Float64}}, w, Base.IdSet{Any}()
+        )
+        @test !Enzyme.Compiler._can_alias_mutable(InactiveMutFields, w, Base.IdSet{Any}())
+    end
+
+    @testset "large tuples" begin
+        t80 = ntuple(_ -> [1.0], 80)
+        Enzyme.make_zero!(t80)
+        @test all(v -> v == [0.0], t80)
+
+        for v in t80
+            v[1] = 2.0
+        end
+        @test _allocs_of2(Enzyme.make_zero!, t80, nothing) == 0
+        @test all(v -> v == [0.0], t80)
+    end
+
+    @testset "typed cyclic structs" begin
+        n1 = SelfCyclicNode(1.0, nothing)
+        n2 = SelfCyclicNode(2.0, n1)
+        n1.next = n2
+        @test_noerr Enzyme.make_zero!(n1)
+        @test n1.x == 0.0 && n2.x == 0.0
+        @test n1.next === n2 && n2.next === n1
+
+        a = MutCycleA(3.0, nothing)
+        b = MutCycleB([4.0, 5.0], a)
+        a.b = b
+        @test_noerr Enzyme.make_zero!(a)
+        @test a.x == 0.0 && b.y == [0.0, 0.0]
+        @test a.b === b && b.a === a
+
+        ac = ArrCyclicNode(6.0, ArrCyclicNode[])
+        push!(ac.children, ac)
+        @test_noerr Enzyme.make_zero!(ac)
+        @test ac.x == 0.0 && ac.children[1] === ac
+
+        ic = InactiveRuleCyclic(1, nothing)
+        ic.next = ic
+        @test _allocs_of(Enzyme.make_zero!, ic) == 0
+        @test ic.id == 1 && ic.next === ic
+    end
+
+    @testset "custom IdSet-typed make_zero! override" begin
+        c = CustomIdSetVector([1.0, 2.0], 0)
+        Enzyme.make_zero!(c)
+        @test c.calls == 1 && c.data == [0.0, 0.0]
+
+        c.data .= 3.0
+        Enzyme.make_zero!((c,))
+        @test c.calls == 2 && c.data == [0.0, 0.0]
+
+        c.data .= 4.0
+        Enzyme.make_zero!(MutableWrapper(c))
+        @test c.calls == 3 && c.data == [0.0, 0.0]
+
+        c.data .= 5.0
+        Enzyme.make_zero!(Any[c, c])
+        @test c.calls == 4 && c.data == [0.0, 0.0]
+    end
+
+    @testset "explicit seen = nothing" begin
+        m = AllocTestStruct(3.0, [1.0, 2.0], "abc")
+        @test _allocs_of2(Enzyme.make_zero!, m, nothing) == 0
+        @test _allocs_of2(Enzyme.remake_zero!, m, nothing) == 0
+
+        t = ([1.0], [2.0])
+        @test _allocs_of2(Enzyme.make_zero!, t, nothing) == 0
+        @test _allocs_of2(Enzyme.remake_zero!, (1.0, [2.0]), nothing) == 0
+
+        r = Ref([1.0])
+        @test _allocs_of2(Enzyme.make_zero!, r, nothing) == 0
+    end
+
+    @testset "zero-field and special concrete types" begin
+        @test Enzyme.make_zero!("hello") === nothing
+        @test Enzyme.remake_zero!("hello") === nothing
+        @test Enzyme.make_zero!(:sym) === nothing
+        @test Enzyme.make_zero!(Main) === nothing
+        @test Enzyme.make_zero!(Float64) === nothing
+        @test Enzyme.make_zero!(()) === nothing
+        @test Enzyme.remake_zero!(()) === nothing
+    end
+
+    @testset "world-age invalidation of activity backedges" begin
+        s = LateInactiveStruct(3.0)
+        Enzyme.make_zero!(s)
+        @test s.x == 0.0
+
+        h = HolderOfLateInactive(LateInactiveField(2.0), [3.0])
+        Enzyme.make_zero!(h)
+        @test h.f.x == 0.0 && h.v == [0.0]
+
+        lac = LateActiveCounter([4.0], 0)
+        t_lac = (lac, lac, [5.0])
+        @test _allocs_of(Enzyme.make_zero!, t_lac) == 0
+        @test lac.calls == 0 && lac.data == [4.0] && t_lac[3] == [0.0]
+
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveStruct}) = true
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveField}) = true
+        @eval Enzyme.EnzymeRules.inactive_type(::Type{LateActiveCounter}) = false
+
+        s.x = 5.0
+        Base.invokelatest(Enzyme.make_zero!, s)
+        @test s.x == 5.0
+
+        h.f.x = 6.0
+        h.v[1] = 7.0
+        Base.invokelatest(Enzyme.make_zero!, h)
+        @test h.f.x == 6.0 && h.v == [0.0]
+
+        t_lac[3][1] = 8.0
+        Base.invokelatest(Enzyme.make_zero!, t_lac)
+        @test lac.calls == 1 && lac.data == [0.0] && t_lac[3] == [0.0]
+    end
+end
+
 end  # module MakeZeroTests
