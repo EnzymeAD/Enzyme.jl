@@ -1630,3 +1630,104 @@ end
         LLVM.verify(mod2)
     end
 end
+
+mutable struct _BoxedPair
+    x::Float64
+    y::Float64
+end
+
+struct _FullInitPair
+    a::_BoxedPair
+    b::_BoxedPair
+    tag::Nothing
+end
+
+struct _NestedFullInit
+    inner::_FullInitPair
+    tag::Int
+end
+
+struct _PartialInitPair
+    a::_BoxedPair
+    b::_BoxedPair
+    _PartialInitPair(a) = new(a)
+end
+
+@testset "mark_loads_dereferenceable! nonnull and align" begin
+    @test Enzyme.Compiler.all_fields_initialized(_FullInitPair)
+    @test Enzyme.Compiler.all_fields_initialized(_NestedFullInit)
+    @test !Enzyme.Compiler.all_fields_initialized(_PartialInitPair)
+    @test !Enzyme.Compiler.all_fields_initialized(Core.Box)
+    @test !Enzyme.Compiler.all_fields_initialized(Base.RefValue{Vector{Float64}})
+    @static if VERSION >= v"1.11"
+        @test !Enzyme.Compiler.all_fields_initialized(Memory{Vector{Float64}})
+        @test Enzyme.Compiler.all_fields_initialized(Vector{Float64})
+    end
+
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_pprjlvalue = LLVM.PointerType(T_prjlvalue)
+        T_pair = Tuple{_BoxedPair, _BoxedPair}
+        pair_size = Int64(Enzyme.Compiler.datatype_layoutsize(_BoxedPair))
+        pair_align = Int64(Base.datatype_alignment(_BoxedPair))
+
+        mod = LLVM.Module("mark_nonnull_test")
+        for (name, rooted_ty, expect_nonnull) in [
+                ("load_full", _FullInitPair, true),
+                ("load_nested_full", _NestedFullInit, true),
+                ("load_partial", _PartialInitPair, false),
+            ]
+            fn = LLVM.Function(mod, name, LLVM.FunctionType(T_prjlvalue, [T_pprjlvalue]))
+            pattrs = fn.parameter_attributes[1]
+            push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(T_pair)))))
+            push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(GPUCompiler.BITS_REF))))
+            push!(pattrs, LLVM.StringAttribute("enzymejl_rooted_typ", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(rooted_ty)))))
+            ld = LLVM.IRBuilder() do B
+                LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "top")))
+                p = first(fn.parameters)
+                g = LLVM.inbounds_gep!(B, T_prjlvalue, p, [LLVM.ConstantInt(1)])
+                v = LLVM.load!(B, T_prjlvalue, g)
+                LLVM.ret!(B, v)
+                v
+            end
+            @test Enzyme.Compiler.mark_loads_dereferenceable!(fn, nothing)
+            @test !Enzyme.Compiler.mark_loads_dereferenceable!(fn, nothing)
+            md = ld.metadata
+            @test haskey(md, "align")
+            @test convert(Int64, LLVM.Value(first(md["align"].operands))) == pair_align
+            if expect_nonnull
+                @test haskey(md, "nonnull")
+                @test haskey(md, "dereferenceable")
+                @test !haskey(md, "dereferenceable_or_null")
+                @test convert(Int64, LLVM.Value(first(md["dereferenceable"].operands))) == pair_size
+            else
+                @test !haskey(md, "nonnull")
+                @test !haskey(md, "dereferenceable")
+                @test haskey(md, "dereferenceable_or_null")
+                @test convert(Int64, LLVM.Value(first(md["dereferenceable_or_null"].operands))) == pair_size
+            end
+        end
+        LLVM.verify(mod)
+    end
+
+    # End-to-end: writing to a closure-captured Vector after a may-throw math call
+    # should hoist its Array/Memory loads out of the loop instead of taping them per iteration.
+    function sin_cos_map(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(x)
+            @inbounds y[i] = sin(x[i]) + cos(x[i])
+        end
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 1024))
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, sin_cos_map, Active, Duplicated(x, dx))
+    @test dx ≈ cos.(x) .- sin.(x)
+    @static if v"1.12" <= VERSION < v"1.14-"
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(io, sin_cos_map, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true)
+        end
+        @test !occursin("ijl_svec_fill", ir)
+    end
+end
