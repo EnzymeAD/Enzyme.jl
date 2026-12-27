@@ -1124,3 +1124,35 @@ end
     @test dx1 ≈ 20.0 .* x
     @test dx2 ≈ 20.0 .* x
 end
+
+# Julia compiles the code of this module without optimization, as it compiles all code while
+# it generates an image. Its GC lowering then gets the code of an `InlineABI` thunk as Enzyme
+# wrote it.
+module UnoptimizedThreads
+    using Enzyme
+    Base.Experimental.@optlevel 0
+
+    function squares(x::Vector{Float64})
+        y = zero(x)
+        Threads.@threads for i in eachindex(x)
+            # The collection runs while the rule of `Threads.@threads` waits for the loop.
+            GC.gc()
+            y[i] = x[i] * x[i]
+        end
+        return sum(y)
+    end
+
+    function reverse(x::Vector{Float64})
+        dx = zero(x)
+        Enzyme.autodiff(set_abi(Reverse, InlineABI), squares, Active, Duplicated(x, dx))
+        return dx
+    end
+
+    forward(x::Vector{Float64}, dx::Vector{Float64}) =
+        Enzyme.autodiff(set_abi(Forward, InlineABI), squares, Duplicated, Duplicated(x, dx))[1]
+end
+
+@testset "Threads.@threads in unoptimized InlineABI code ($(Threads.nthreads()))" begin
+    @test UnoptimizedThreads.reverse([1.0, 2.0, 3.0]) ≈ [2.0, 4.0, 6.0]
+    @test UnoptimizedThreads.forward([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]) ≈ 8.0
+end
