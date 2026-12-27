@@ -217,6 +217,35 @@ function runtime_pfor_rev(
     return nothing
 end
 
+function _link_thunk_module!(mod::LLVM.Module, cmod::LLVM.Module, entry_names::Vararg{String})
+    modfns = mod.functions
+    entries = Set{LLVM.Function}()
+    renamed = ntuple(length(entry_names)) do i
+        fname = entry_names[i]
+        f = cmod.functions[fname]
+        push!(entries, f)
+        if haskey(modfns, fname)
+            idx = 1
+            newname = "$(fname).$(idx)"
+            while haskey(modfns, newname) || haskey(cmod.functions, newname)
+                idx += 1
+                newname = "$(fname).$(idx)"
+            end
+            LLVM.name!(f, newname)
+            return newname
+        end
+        return fname
+    end
+    for gv in Iterators.flatten((cmod.functions, cmod.globals))
+        (gv in entries || isdeclaration(gv)) && continue
+        if gv.linkage == LLVM.Linkage.External
+            gv.linkage = LLVM.Linkage.Internal
+        end
+    end
+    LLVM.link!(mod, cmod)
+    return renamed
+end
+
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
 
     mod = orig.parent.parent.parent
@@ -351,7 +380,7 @@ end
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
 
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            (fwdmodenm,) = _link_thunk_module!(mod, cmod, fwdmodenm)
 
             push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
             push!(
@@ -412,7 +441,7 @@ end
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
 
             merge_julia_value_table!(enzyme_ctx, cmod, value_table)
-            LLVM.link!(mod, cmod)
+            (augfwdnm, adjointnm) = _link_thunk_module!(mod, cmod, augfwdnm, adjointnm)
 
             push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
             push!(

@@ -2283,7 +2283,16 @@ function nested_codegen!(
     # GPUCompiler 1.x only supports Julia versions where Julia's names are unique in the
     # session.
     @static if HAS_GPUCOMPILER_2
-        entry = entry * "_" * GPUCompiler.relocation_namespace(job)
+        base_entry = entry * "_" * GPUCompiler.relocation_namespace(job)
+        entry = base_entry
+        if haskey(mod.functions, entry)
+            idx = 1
+            entry = "$(base_entry).$(idx)"
+            while haskey(mod.functions, entry) || haskey(otherMod.functions, entry)
+                idx += 1
+                entry = "$(base_entry).$(idx)"
+            end
+        end
         LLVM.name!(lfn, entry)
     end
     # The entry is all that `mod` refers to. Everything else the module defines keeps the names

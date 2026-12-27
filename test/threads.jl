@@ -983,3 +983,20 @@ end
     @test dx1 ≈ 2.0 .* x
     @test dx2 ≈ 2.0 .* x
 end
+
+@testset "Multiple @threads loops in one function $(Threads.nthreads())" begin
+    function threads_two_inplace(x)
+        y = copy(x)
+        Threads.@threads for i in eachindex(y)
+            @inbounds y[i] = sin(y[i])
+        end
+        Threads.@threads for i in eachindex(y)
+            @inbounds y[i] = y[i]^2
+        end
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 32))
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, threads_two_inplace, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* sin.(x) .* cos.(x)
+end
