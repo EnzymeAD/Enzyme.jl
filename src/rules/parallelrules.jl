@@ -587,8 +587,6 @@ end
         if pdupClosure
 
             if !isghostty(ppfuncT)
-                dv = invert_pointer(gutils, orig.operands[1], B)
-
                 fwdbuilder = if mode == API.DEM_ReverseModeGradient
                     B2 = LLVM.IRBuilder()
                     position!(B2, LLVM.before(new_from_original(gutils, orig)))
@@ -597,11 +595,13 @@ end
                     B
                 end
 
+                dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
+
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))
                 pv = nothing
 
                 dv2 = if !boxed && inline_roots_type(ppfuncT) != 0
-                    invert_pointer(gutils, orig.operands[2], B)
+                    invert_pointer(gutils, orig.operands[2], fwdbuilder)
                 end
 
                 # The closure's tracked pointers live in the roots array, so its bits
