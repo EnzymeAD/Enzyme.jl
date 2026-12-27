@@ -354,7 +354,7 @@ function make_zero_immutable!(prev::T, seen::S)::T where {T <: Tuple, S}
         elseif !ismutabletype(SBT)
             make_zero_immutable!(p, seen)
         else
-            EnzymeCore.make_zero!(p, seen)
+            isnothing(seen) ? EnzymeCore.make_zero!(p) : EnzymeCore.make_zero!(p, seen)
             p
         end
     end
@@ -374,7 +374,7 @@ function make_zero_immutable!(prev::NamedTuple{a, b}, seen::S)::NamedTuple{a, b}
             elseif !ismutabletype(SBT)
                 make_zero_immutable!(p, seen)
             else
-                EnzymeCore.make_zero!(p, seen)
+                isnothing(seen) ? EnzymeCore.make_zero!(p) : EnzymeCore.make_zero!(p, seen)
                 p
             end
         end
@@ -400,7 +400,7 @@ function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
             elseif !ismutabletype(ST)
                 make_zero_immutable!(xi, seen)
             else
-                EnzymeCore.make_zero!(xi, seen)
+                isnothing(seen) ? EnzymeCore.make_zero!(xi) : EnzymeCore.make_zero!(xi, seen)
                 xi
             end
         else
@@ -546,10 +546,12 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(T)
                 return nothing
             end
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             for I in eachindex(prev)
                 if isassigned(prev, I)
                     pv = prev[I]
@@ -559,7 +561,7 @@ macro register_make_zero_inplace(sym)
                     elseif !ismutabletype(SBT)
                         @inbounds prev[I] = make_zero_immutable!(pv, seen)
                     else
-                        $sym(pv, seen)
+                        isnothing(seen) ? $sym(pv) : $sym(pv, seen)
                     end
                 end
             end
@@ -572,10 +574,12 @@ macro register_make_zero_inplace(sym)
                 if guaranteed_const(T)
                     return nothing
                 end
-                if prev in seen
-                    return nothing
+                if !isnothing(seen)
+                    if prev in seen
+                        return nothing
+                    end
+                    push!(seen, prev)
                 end
-                push!(seen, prev)
                 for I in eachindex(prev)
                     if isassigned(prev, I)
                         pv = prev[I]
@@ -585,7 +589,7 @@ macro register_make_zero_inplace(sym)
                         elseif !ismutabletype(SBT)
                             @inbounds prev[I] = make_zero_immutable!(pv, seen)
                         else
-                            $sym(pv, seen)
+                            isnothing(seen) ? $sym(pv) : $sym(pv, seen)
                         end
                     end
                 end
@@ -600,10 +604,12 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(T)
                 return nothing
             end
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             pv = prev[]
             SBT = Core.Typeof(pv)
             if guaranteed_const(SBT)
@@ -611,16 +617,18 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev[] = make_zero_immutable!(pv, seen)
             else
-                $sym(pv, seen)
+                isnothing(seen) ? $sym(pv) : $sym(pv, seen)
             end
             return nothing
         end
 
         @inline function $sym(prev::Core.Box, seen::ST)::Nothing where {ST}
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             pv = prev.contents
             SBT = Core.Typeof(pv)
             if guaranteed_const(SBT)
@@ -628,16 +636,18 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev.contents = make_zero_immutable!(pv, seen)
             else
-                $sym(pv, seen)
+                isnothing(seen) ? $sym(pv) : $sym(pv, seen)
             end
             return nothing
         end
 
         @inline function $sym(prev::Dict, seen::ST)::Nothing where {ST}
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             for (k, v) in prev
                 SBT = Core.Typeof(v)
                 if guaranteed_const(SBT)
@@ -645,94 +655,332 @@ macro register_make_zero_inplace(sym)
                 elseif !ismutabletype(SBT)
                     prev[k] = make_zero_immutable!(v, seen)
                 else
-                    $sym(v, seen)
+                    isnothing(seen) ? $sym(v) : $sym(v, seen)
                 end
             end
             return nothing
         end
-
-        @inline $sym(prev) = $sym(prev, Base.IdSet())
     end
 end
 
 @register_make_zero_inplace(Enzyme.make_zero!)
 @register_make_zero_inplace(Enzyme.remake_zero!)
 
-@inline function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
+# Conservatively determine at compile time (in `world`) whether a value of type
+# `T` could contain a reference cycle or two references to the same active
+# mutable object. Inactive (`AnyState`) subtrees are skipped, recording their
+# activity dependencies in `deps` so the caller attaches the proper backedges.
+function _can_alias_mutable(
+        @nospecialize(T),
+        world::UInt,
+        deps::Base.IdSet{Any},
+        has_mut::Base.IdSet{Any} = Base.IdSet{Any}(),
+        no_mut::Base.IdSet{Any} = Base.IdSet{Any}(),
+    )::Bool
+    T === Union{} && return false
+    if T isa Union
+        return _can_alias_mutable(T.a, world, deps, has_mut, no_mut) ||
+            _can_alias_mutable(T.b, world, deps, has_mut, no_mut)
     end
-    if prev in seen
-        return nothing
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    res.state == AnyState && return false
+    Base.isconcretetype(T) || return true
+    Base.isbitstype(T) && return false
+    T === Core.SimpleVector && return true
+    T in no_mut && return false
+    T in has_mut && return true
+    push!(has_mut, T)
+    n_before = length(has_mut)
+    if T <: Array
+        return _can_alias_mutable(T.parameters[1], world, deps, has_mut, no_mut) ||
+            length(has_mut) > n_before
     end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    if nf == 0
-        return nothing
-    end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                if Base.isconst(T, i)
-                    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), prev, i - 1, yi)
-                else
-                    setfield!(prev, i, yi)
-                end
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            else
-                msg = "cannot set $xi to zero in-place, as it contains differentiable values in immutable positions\nIf the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
-                throw(ArgumentError(msg))
-            end
+    @static if VERSION >= v"1.11-"
+        if T <: GenericMemory
+            return _can_alias_mutable(T.parameters[2], world, deps, has_mut, no_mut) ||
+                length(has_mut) > n_before
         end
-        return nothing
     end
-    return nothing
+    if T <: Dict
+        return _can_alias_mutable(T.parameters[2], world, deps, has_mut, no_mut) ||
+            length(has_mut) > n_before
+    end
+    for i in 1:fieldcount(T)
+        _can_alias_mutable(fieldtype(T, i), world, deps, has_mut, no_mut) && return true
+    end
+    if !ismutabletype(T) && length(has_mut) == n_before
+        delete!(has_mut, T)
+        push!(no_mut, T)
+    end
+    return false
 end
 
-@inline function EnzymeCore.remake_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
+@noinline function _throw_immutable_make_zero(@nospecialize(xi))
+    throw(
+        ArgumentError(
+            string(
+                "cannot set ",
+                xi,
+                " to zero in-place, as it contains differentiable values in immutable positions\n",
+                "If the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check.",
+            )
+        )
+    )
+end
+
+# Generator helper: set field `i` of mutable `obj::T`, including `const` fields.
+function setfield_expr(T::DataType, obj::Symbol, i::Int, val::Symbol)
+    if Base.isconst(T, i)
+        return :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), $obj, $(i - 1), $val))
     end
-    if prev in seen
-        return nothing
+    return :(setfield!($obj, $i, $val))
+end
+
+function _finish_make_zero_codeinfo(
+        slotnames::Core.SimpleVector,
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(body),
+        deps::Base.IdSet{Any},
+    )
+    stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
+    ci = Enzyme.lower_generated_body(@__MODULE__, stub, world, source, body)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    edges = add_activity_edges!(Any[], deps, world, min_world, max_world)
+    # Lowering may have given the code edges of its own (to the bindings it refers to, since
+    # Julia 1.12); keep them.
+    if isdefined(ci, :edges) && ci.edges !== nothing
+        for edge in ci.edges
+            push!(edges, edge)
+        end
     end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    if nf == 0
-        return nothing
+    ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
+    return ci
+end
+
+# Generator helper shared by the 1-arg `make_zero!` and `remake_zero!` fallbacks.
+function _make_zero_1arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(T),
+        remake::Bool,
+    )
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    fn = remake ? :(EnzymeCore.remake_zero!) : :(EnzymeCore.make_zero!)
+    body = if res.state == AnyState ||
+            (remake && res.state == ActiveState && Base.isconcretetype(T) && !ismutabletype(T))
+        quote
+            Base.@_inline_meta
+            return nothing
+        end
+    elseif _can_alias_mutable(T, world, deps)
+        quote
+            Base.@_inline_meta
+            return $fn(prev, Base.IdSet())
+        end
+    else
+        quote
+            Base.@_inline_meta
+            return $fn(prev, nothing)
+        end
     end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                if Base.isconst(T, i)
-                    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), prev, i - 1, yi)
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :prev),
+        world,
+        source,
+        body,
+        deps,
+    )
+end
+
+# Generator helper shared by the generic 2-arg `make_zero!` and `remake_zero!` methods.
+function _make_zero_2arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(T),
+        @nospecialize(S),
+        remake::Bool,
+    )
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    no_seen = S === Nothing
+
+    body = if res.state == AnyState ||
+            (remake && res.state == ActiveState && Base.isconcretetype(T) && !ismutabletype(T))
+        quote
+            Base.@_inline_meta
+            return nothing
+        end
+    elseif !Base.isconcretetype(T)
+        quote
+            Base.@_inline_meta
+            @assert !Base.isabstracttype($T)
+            @assert Base.isconcretetype($T)
+            return nothing
+        end
+    else
+        nf = fieldcount(T)
+        if nf == 0
+            quote
+                Base.@_inline_meta
+                return nothing
+            end
+        else
+            is_parent_mut = ismutabletype(T)
+            dup_call = no_seen ? :(EnzymeCore.make_zero!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
+            remake_call = no_seen ? :(EnzymeCore.remake_zero!(xi)) : :(EnzymeCore.remake_zero!(xi, seen))
+            exprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(T, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                ft_res.state == AnyState && continue
+
+                concrete_ft = Base.isconcretetype(FT) && !(FT <: Type)
+                always_def = T <: Tuple || Base.isbitstype(FT)
+
+                if concrete_ft
+                    field_body = if is_parent_mut && !ismutabletype(FT)
+                        quote
+                            yi = make_zero_immutable!(xi, seen)
+                            $(setfield_expr(T, :prev, i, :yi))
+                        end
+                    elseif ft_res.state == DupState
+                        dup_call
+                    elseif !remake
+                        :(_throw_immutable_make_zero(xi))
+                    elseif ft_res.state == MixedState
+                        remake_call
+                    else
+                        # ActiveState in remake_zero! on an immutable parent: nothing to zero
+                        continue
+                    end
+                    field_expr = quote
+                        let xi = getfield(prev, $i)
+                            $field_body
+                        end
+                    end
                 else
-                    setfield!(prev, i, yi)
+                    field_body = if is_parent_mut
+                        quote
+                            if !guaranteed_const(SBT)
+                                if !ismutabletype(SBT)
+                                    yi = make_zero_immutable!(xi, seen)
+                                    $(setfield_expr(T, :prev, i, :yi))
+                                else
+                                    $dup_call
+                                end
+                            end
+                        end
+                    elseif remake
+                        quote
+                            if !guaranteed_const(SBT)
+                                if guaranteed_nonactive(SBT)
+                                    $dup_call
+                                else
+                                    $remake_call
+                                end
+                            end
+                        end
+                    else
+                        quote
+                            if !guaranteed_const(SBT)
+                                if guaranteed_nonactive(SBT)
+                                    $dup_call
+                                else
+                                    _throw_immutable_make_zero(xi)
+                                end
+                            end
+                        end
+                    end
+                    field_expr = quote
+                        let xi = getfield(prev, $i), SBT = Core.Typeof(xi)
+                            $field_body
+                        end
+                    end
                 end
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            elseif activitystate == MixedState
-                EnzymeCore.remake_zero!(xi, seen)
+                if !always_def
+                    field_expr = :(
+                        if isdefined(prev, $i)
+                            $field_expr
+                        end
+                    )
+                end
+                push!(exprs, field_expr)
+            end
+            if no_seen
+                quote
+                    Base.@_inline_meta
+                    $(exprs...)
+                    return nothing
+                end
+            else
+                quote
+                    Base.@_inline_meta
+                    prev in seen && return nothing
+                    push!(seen, prev)
+                    $(exprs...)
+                    return nothing
+                end
             end
         end
-        return nothing
     end
-    return nothing
+
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :prev, :seen),
+        world,
+        source,
+        body,
+        deps,
+    )
+end
+
+function make_zero_1arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
+    @nospecialize
+    return _make_zero_1arg_generator(world, source, T, false)
+end
+
+function remake_zero_1arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
+    @nospecialize
+    return _make_zero_1arg_generator(world, source, T, true)
+end
+
+function make_zero_2arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, S, self, prev, seen)
+    @nospecialize
+    return _make_zero_2arg_generator(world, source, T, S, false)
+end
+
+function remake_zero_2arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, S, self, prev, seen)
+    @nospecialize
+    return _make_zero_2arg_generator(world, source, T, S, true)
+end
+
+@eval function EnzymeCore.make_zero!(prev::T)::Nothing where {T}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_1arg_generator))
+end
+
+@eval function EnzymeCore.remake_zero!(prev::T)::Nothing where {T}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, remake_zero_1arg_generator))
+end
+
+@eval function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_2arg_generator))
+end
+
+@eval function EnzymeCore.remake_zero!(prev::T, seen::S)::Nothing where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, remake_zero_2arg_generator))
 end
