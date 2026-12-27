@@ -3,6 +3,7 @@ module EnzymeCUDAExt
 using CUDA
 using Enzyme
 using Enzyme: EnzymeRules
+using GPUArraysCore: AbstractGPUArray
 
 # A CuPtr is a device address. Use the type tree of a Ptr for it. Type analysis then knows
 # that integer arithmetic on a CuPtr is pointer arithmetic. On Julia 1.13, LLVM folds
@@ -14,7 +15,8 @@ end
 # Device pointers and device references refer to mutable device memory. Their activity
 # comes from their element type, as for an Array. `CuRefValue` is not public, and it is in
 # CUDACore on CUDA 6 and in CUDA on CUDA 5. `parentmodule(CuPtr)` is that module.
-const CuRefValue = parentmodule(CuPtr).CuRefValue
+const _CUDACore = parentmodule(CuPtr)
+const CuRefValue = _CUDACore.CuRefValue
 Enzyme.Compiler.is_mutable_array(::Type{<:Union{CuPtr, CuArrayPtr, CuRefValue}}) = true
 
 # Complex is handled here because the shadow operations are element-wise: zeroing is a
@@ -276,6 +278,78 @@ for (DstArr, SrcArr) in ARRAY_COPY_DIRECTIONS
             return (nothing, nothing, nothing, nothing, nothing)
         end
     end
+end
+
+# CUDA <= 6.4.2 defines EnzymeRules for `fill!` on `DenseCuArray{T}` for
+# `T <: MemsetCompatTypes` with untyped `config`/`x`, which is ambiguous with
+# `EnzymeGPUArraysCoreExt`'s `AbstractGPUArray{T}` rules (#3807). Disambiguate on
+# the intersection and delegate to the `AbstractGPUArray` rules (which handle
+# runtime activity, batching, and inactive element types).
+const _FillEltype = Union{AbstractFloat, Complex{<:AbstractFloat}, Integer}
+const _MemsetCompatTypes = isdefined(_CUDACore, :MemsetCompatTypes) ?
+    typeintersect(_CUDACore.MemsetCompatTypes, _FillEltype) :
+    Union{UInt8, Int8, UInt16, Int16, Float16, UInt32, Int32, Float32}
+
+function EnzymeRules.forward(
+        config,
+        ofn::Const{typeof(Base.fill!)},
+        ::Type{RT},
+        A::Annotation{<:DenseCuArray{T}},
+        x::Annotation,
+    ) where {RT, T <: _MemsetCompatTypes}
+    return invoke(
+        EnzymeRules.forward,
+        Tuple{
+            Any,
+            Const{typeof(Base.fill!)},
+            Type{RT},
+            Annotation{<:AbstractGPUArray{T}},
+            Annotation,
+        },
+        config, ofn, RT, A, x,
+    )
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        ofn::Const{typeof(Base.fill!)},
+        ::Type{RT},
+        A::Annotation{<:DenseCuArray{T}},
+        x::Annotation,
+    ) where {RT, T <: _MemsetCompatTypes}
+    return invoke(
+        EnzymeRules.augmented_primal,
+        Tuple{
+            EnzymeRules.RevConfig,
+            Const{typeof(Base.fill!)},
+            Type{RT},
+            Annotation{<:AbstractGPUArray{T}},
+            Annotation,
+        },
+        config, ofn, RT, A, x,
+    )
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ofn::Const{typeof(Base.fill!)},
+        ::Type{RT},
+        tape,
+        A::Annotation{<:DenseCuArray{T}},
+        x::Annotation{T2},
+    ) where {RT, T <: _MemsetCompatTypes, T2}
+    return invoke(
+        EnzymeRules.reverse,
+        Tuple{
+            EnzymeRules.RevConfig,
+            Const{typeof(Base.fill!)},
+            Type{RT},
+            Any,
+            Annotation{<:AbstractGPUArray{T}},
+            Annotation{T2},
+        },
+        config, ofn, RT, tape, A, x,
+    )
 end
 
 end # module
