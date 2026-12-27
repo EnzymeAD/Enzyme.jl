@@ -475,74 +475,108 @@ function make_zero_immutable!(
     return zero(Complex{T})
 end
 
-function make_zero_immutable!(prev::T, seen::S)::T where {T <: Tuple, S}
-    if guaranteed_const(T)
-        return prev  # unreachable from make_zero!
-    end
-    return ntuple(Val(length(T.parameters))) do i
-        Base.@_inline_meta
-        p = prev[i]
-        SBT = Core.Typeof(p)
-        if guaranteed_const(SBT)
-            p  # covered by several tests even if not shown in coverage
-        elseif !ismutabletype(SBT)
-            make_zero_immutable!(p, seen)
-        else
-            isnothing(seen) ? EnzymeCore.make_zero!(p) : EnzymeCore.make_zero!(p, seen)
-            p
-        end
-    end
-end
+function make_zero_immutable_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        T,
+        S,
+        self,
+        _prev,
+        _seen,
+    )
+    @nospecialize T S self _prev _seen
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
 
-function make_zero_immutable!(prev::NamedTuple{a, b}, seen::S)::NamedTuple{a, b} where {a, b, S}
-    if guaranteed_const(NamedTuple{a, b})
-        return prev  # unreachable from make_zero!
-    end
-    return NamedTuple{a, b}(
-        ntuple(Val(length(b.parameters))) do i
+    no_seen = S === Nothing
+    body = if res.state == AnyState
+        quote
             Base.@_inline_meta
-            p = prev[a[i]]
-            SBT = Core.Typeof(p)
-            if guaranteed_const(SBT)
-                p  # covered by several tests even if not shown in coverage
-            elseif !ismutabletype(SBT)
-                make_zero_immutable!(p, seen)
+            return prev
+        end
+    elseif ismutabletype(T) || !Base.isconcretetype(T)
+        quote
+            Base.@_inline_meta
+            @assert !ismutabletype($T)
+            @assert !Base.isabstracttype($T)
+            @assert Base.isconcretetype($T)
+            return prev
+        end
+    else
+        nf = fieldcount(T)
+        if nf == 0
+            # primitive types and singletons have nothing to zero; `new(T)` would be uninitialized
+            quote
+                Base.@_inline_meta
+                return prev
+            end
+        else
+            call = no_seen ? :(EnzymeCore.make_zero!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
+            fieldexprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(T, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                if ft_res.state == AnyState
+                    push!(fieldexprs, :(getfield(prev, $i)))
+                elseif Base.isconcretetype(FT) && !(FT <: Type)
+                    if !ismutabletype(FT)
+                        push!(fieldexprs, :(make_zero_immutable!(getfield(prev, $i), seen)))
+                    else
+                        push!(
+                            fieldexprs, :(
+                                let xi = getfield(prev, $i)
+                                    $call
+                                    xi
+                                end
+                            )
+                        )
+                    end
+                else
+                    push!(
+                        fieldexprs, :(
+                            let xi = getfield(prev, $i), ST = Core.Typeof(xi)
+                                if guaranteed_const(ST)
+                                    xi
+                                elseif !ismutabletype(ST)
+                                    make_zero_immutable!(xi, seen)
+                                else
+                                    $call
+                                    xi
+                                end
+                            end
+                        )
+                    )
+                end
+            end
+            if T <: Tuple
+                quote
+                    Base.@_inline_meta
+                    return Core.tuple($(fieldexprs...))
+                end
             else
-                isnothing(seen) ? EnzymeCore.make_zero!(p) : EnzymeCore.make_zero!(p, seen)
-                p
+                quote
+                    Base.@_inline_meta
+                    $(new_immutable_expr(T, fieldexprs, false))
+                end
             end
         end
+    end
+
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :prev, :seen),
+        world,
+        source,
+        body,
+        deps,
     )
 end
 
-
-function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
-    if guaranteed_const(T)
-        return prev  # unreachable from make_zero!
-    end
-    @assert !ismutabletype(T)
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    flds = Vector{Any}(undef, nf)
-    for i in 1:nf
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            ST = Core.Typeof(xi)
-            flds[i] = if guaranteed_const(ST)
-                xi
-            elseif !ismutabletype(ST)
-                make_zero_immutable!(xi, seen)
-            else
-                isnothing(seen) ? EnzymeCore.make_zero!(xi) : EnzymeCore.make_zero!(xi, seen)
-                xi
-            end
-        else
-            nf = i - 1 # rest of tail must be undefined values
-            break
-        end
-    end
-    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
+@eval function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_immutable_generator))
 end
 
 macro register_make_zero_inplace(sym)
