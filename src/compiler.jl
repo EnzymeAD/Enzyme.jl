@@ -2201,7 +2201,6 @@ function nested_codegen!(
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
     )
-    ensure_compiler_init!()
     enzyme_ctx = enzyme_context()
     world = enzyme_ctx.world
     cache_key = funcspec
@@ -3513,7 +3512,6 @@ function enzyme!(
         removedRoots::Set{Int},
         enzyme_ctx::EnzymeContext,
     )
-    ensure_compiler_init!()
     if DumpPreEnzyme[]
         API.EnzymeDumpModuleRef(mod.ref)
     end
@@ -8677,8 +8675,8 @@ This is meant for the end of precompilation and not for a live session. It hands
 thunks the JIT compiled and unroots the objects their code refers to by address, so a thunk
 still held anywhere is left pointing at objects that may now be collected.
 
-Caches filled by `__init__` rather than by compiling are left alone: they are rebuilt per
-session and so never reach an image.
+What `init_compiler!` sets up (the JIT, the symbol tables of `FFI`) is left alone: each
+process sets it up again on first use (`ensure_compiler_init!`), whatever an image carries.
 """
 function clear_caches!()
     # Thunks, held as the addresses the JIT gave them, and the objects rooted because those
@@ -8696,11 +8694,9 @@ function clear_caches!()
     # Activity results, with the worlds of this session they hold in.
     @lock ActivityCacheLock empty!(ActivityCache)
 
-    # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through, and the
-    # process-local `FFI.ptr_map` symbol table.
+    # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through.
     empty!(JIT.hnd_string_map)
     empty!(JIT.hnd_int_map)
-    empty!(FFI.ptr_map)
 
     @static if VERSION < v"1.11.0-DEV.1552"
         # Inference results, kept by Enzyme itself on versions where Julia's own cache does
