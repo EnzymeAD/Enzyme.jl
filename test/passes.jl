@@ -1731,3 +1731,298 @@ end
         @test !occursin("ijl_svec_fill", ir)
     end
 end
+
+struct _ByRefVoid{F}
+    f::F
+end
+(f::_ByRefVoid)(args...) = (f.f(args...); nothing)
+
+struct _ByRefBoxVec
+    v::Vector{Float64}
+    ax::Tuple{Nothing}
+end
+
+struct _ByRefBoxVec2
+    v::Vector{Float64}
+    w::Vector{Float64}
+end
+
+struct _ByRefBoxMixed
+    v::Vector{Float64}
+    s::Float64
+end
+
+@testset "split_byref_alloca_args!" begin
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_box = LLVM.StructType([T_prjlvalue])
+        T_box_d = LLVM.PointerType(T_box, 11)
+        T_f64 = LLVM.DoubleType()
+        T_agg = LLVM.StructType([T_prjlvalue, T_prjlvalue, T_box, T_f64])
+        T_i32 = LLVM.Int32Type()
+        T_i64 = LLVM.Int64Type()
+
+        function make_test_module(;
+                readonly = true,
+                nocapture = true,
+                bits_ref = true,
+                deref_bytes = 8,
+                whole_alloca = false,
+                untyped_parent = false,
+                gep_after_asc = false,
+                escape_store = false,
+                double_pass = false,
+                second_mutable_call = false,
+            )
+            mod = LLVM.Module("split_byref_test")
+            mod.datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+
+            callee_params = double_pass ?
+                LLVM.LLVMType[T_prjlvalue, T_prjlvalue, T_box_d, T_box_d, T_f64] :
+                LLVM.LLVMType[T_prjlvalue, T_prjlvalue, T_box_d, T_f64]
+            callee_ft = LLVM.FunctionType(LLVM.VoidType(), callee_params)
+            callee = LLVM.Function(mod, "callee", callee_ft)
+            ref_idxs = double_pass ? (3, 4) : (3,)
+            for pidx in ref_idxs
+                pattrs = callee.parameter_attributes[pidx]
+                readonly && push!(pattrs, LLVM.EnumAttribute(:readonly))
+                nocapture && push!(pattrs, Enzyme.Compiler.nocapture_attr())
+                push!(pattrs, LLVM.EnumAttribute(:align, 8))
+                push!(pattrs, LLVM.EnumAttribute(:dereferenceable, deref_bytes))
+                push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(_ByRefBoxVec)))))
+                if bits_ref
+                    push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(GPUCompiler.BITS_REF))))
+                else
+                    push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(GPUCompiler.MUT_REF))))
+                end
+            end
+
+            mut_ft = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_box_d])
+            mut_callee = second_mutable_call ? LLVM.Function(mod, "mut_callee", mut_ft) : nothing
+            if mut_callee !== nothing
+                push!(mut_callee.parameter_attributes[1], Enzyme.Compiler.nocapture_attr())
+            end
+
+            esc_ty = LLVM.PointerType(T_box_d)
+            caller_params = escape_store ?
+                LLVM.LLVMType[T_prjlvalue, T_prjlvalue, T_box, T_f64, esc_ty] :
+                LLVM.LLVMType[T_prjlvalue, T_prjlvalue, T_box, T_f64]
+            caller_ft = LLVM.FunctionType(LLVM.VoidType(), caller_params)
+            caller = LLVM.Function(mod, "caller", caller_ft)
+
+            LLVM.IRBuilder() do B
+                bb = LLVM.BasicBlock(caller, "entry")
+                LLVM.position!(B, LLVM.at_end(bb))
+                p_du, p_u, p_box, p_t = collect(caller.parameters)[1:4]
+
+                if whole_alloca
+                    al = LLVM.alloca!(B, T_box, "single")
+                    al.alignment = 8
+                    LLVM.store!(B, p_box, al)
+                    asc = LLVM.addrspacecast!(B, al, T_box_d)
+                    args_call = LLVM.Value[p_du, p_u, asc, p_t]
+                    LLVM.call!(B, callee_ft, callee, args_call)
+                    LLVM.ret!(B)
+                    return mod, caller
+                end
+
+                parent_ty = untyped_parent ? LLVM.ArrayType(T_i64, 4) : T_agg
+                al = LLVM.alloca!(B, parent_ty, "args")
+                al.alignment = 8
+
+                if untyped_parent
+                    i8_ty = LLVM.Int8Type()
+                    base_i8 = LLVM.isopaque(al.value_type) ? al : LLVM.bitcast!(B, al, LLVM.PointerType(i8_ty))
+                    g2_i8 = LLVM.inbounds_gep!(B, i8_ty, base_i8, [LLVM.ConstantInt(T_i64, 16)])
+                    g2 = LLVM.isopaque(g2_i8.value_type) ? g2_i8 : LLVM.bitcast!(B, g2_i8, LLVM.PointerType(T_box))
+                    asc = LLVM.addrspacecast!(B, g2, T_box_d)
+                    LLVM.call!(B, callee_ft, callee, LLVM.Value[p_du, p_u, asc, p_t])
+                    LLVM.ret!(B)
+                    return mod, caller
+                end
+
+                v0 = LLVM.insert_value!(B, LLVM.null(T_agg), p_du, 0)
+                v1 = LLVM.insert_value!(B, v0, p_u, 1)
+                v2 = LLVM.insert_value!(B, v1, p_box, 2)
+                v3 = LLVM.insert_value!(B, v2, p_t, 3)
+                st = LLVM.store!(B, v3, al)
+                st.alignment = 8
+
+                g0 = LLVM.inbounds_gep!(B, T_agg, al, [LLVM.ConstantInt(T_i32, 0), LLVM.ConstantInt(T_i32, 0)])
+                ld0 = LLVM.load!(B, T_prjlvalue, g0)
+                ld0.ordering = LLVM.AtomicOrdering.Unordered
+                ld0.alignment = 8
+
+                g1 = LLVM.inbounds_gep!(B, T_agg, al, [LLVM.ConstantInt(T_i32, 0), LLVM.ConstantInt(T_i32, 1)])
+                ld1 = LLVM.load!(B, T_prjlvalue, g1)
+                ld1.ordering = LLVM.AtomicOrdering.Unordered
+                ld1.alignment = 8
+
+                asc = if gep_after_asc
+                    al_d = LLVM.addrspacecast!(B, al, LLVM.PointerType(T_agg, 11))
+                    LLVM.inbounds_gep!(B, T_agg, al_d, [LLVM.ConstantInt(T_i32, 0), LLVM.ConstantInt(T_i32, 2)])
+                else
+                    g2 = LLVM.inbounds_gep!(B, T_agg, al, [LLVM.ConstantInt(T_i32, 0), LLVM.ConstantInt(T_i32, 2)])
+                    LLVM.addrspacecast!(B, g2, T_box_d)
+                end
+
+                g3 = LLVM.inbounds_gep!(B, T_agg, al, [LLVM.ConstantInt(T_i32, 0), LLVM.ConstantInt(T_i32, 3)])
+                ld3 = LLVM.load!(B, T_f64, g3)
+                ld3.alignment = 8
+
+                if escape_store
+                    LLVM.store!(B, asc, caller.parameters[5])
+                end
+                if mut_callee !== nothing
+                    LLVM.call!(B, mut_ft, mut_callee, LLVM.Value[asc])
+                end
+
+                call_args = double_pass ?
+                    LLVM.Value[ld0, ld1, asc, asc, ld3] :
+                    LLVM.Value[ld0, ld1, asc, ld3]
+                LLVM.call!(B, callee_ft, callee, call_args)
+                LLVM.ret!(B)
+            end
+            return mod, caller
+        end
+
+        # Positive cases: standard varargs pattern, GEP-after-addrspacecast, and passing
+        # the same sub-object twice to one call.
+        for kwargs in (
+                NamedTuple(),
+                (; gep_after_asc = true),
+                (; double_pass = true),
+            )
+            mod, caller = make_test_module(; kwargs...)
+            @test Enzyme.Compiler.split_byref_alloca_args!(caller)
+            # Idempotent once isolated into dedicated allocas.
+            @test !Enzyme.Compiler.split_byref_alloca_args!(caller)
+            LLVM.verify(mod)
+            LLVM.run!(Enzyme.Compiler.GCInvariantVerifierPass(strong = true), mod)
+
+            # Subsequent SROA + InstCombine + DSE completely eliminates `%args` and the
+            # unordered atomic loads.
+            LLVM.@dispose pb = LLVM.PassBuilder() begin
+                LLVM.add!(pb, LLVM.ModulePassManager()) do mpm
+                    LLVM.add!(mpm, LLVM.FunctionPassManager()) do fpm
+                        LLVM.add!(fpm, LLVM.SROAPass())
+                        LLVM.add!(fpm, LLVM.InstCombinePass())
+                        LLVM.add!(fpm, LLVM.DSEPass())
+                    end
+                end
+                LLVM.run!(pb, mod)
+            end
+            LLVM.verify(mod)
+            ir = string(caller)
+            @test !occursin("%args", ir)
+            @test !occursin("load atomic", ir)
+            LLVM.dispose(mod)
+        end
+
+        # Negative (soundness) cases: pass must not rewrite.
+        for kwargs in (
+                (; readonly = false),
+                (; nocapture = false),
+                (; bits_ref = false),
+                (; deref_bytes = 16),
+                (; whole_alloca = true),
+                (; untyped_parent = true),
+                (; escape_store = true),
+                (; second_mutable_call = true),
+            )
+            mod, caller = make_test_module(; kwargs...)
+            @test !Enzyme.Compiler.split_byref_alloca_args!(caller)
+            LLVM.verify(mod)
+            LLVM.dispose(mod)
+        end
+    end
+
+    # End-to-end AD: SciMLBase.Void-style varargs wrapper mixing Const and Duplicated
+    # array arguments with a byref immutable struct (previously threw
+    # EnzymeRuntimeActivityError on Julia 1.10–1.11).
+    let s = 2.0
+        f_cross(du, u, p, t) = (du .= Enzyme.LinearAlgebra.cross(p.v .* s, u))
+        vf = _ByRefVoid(f_cross)
+        u = [1.0, 2.0, 3.0]
+        p = _ByRefBoxVec([1.0, 2.0, 3.0], (nothing,))
+        du = zeros(3)
+        ddu = [0.5, -1.0, 2.0]
+
+        # Exact derivative of sum(ddu .* cross(p.v * s, u)) w.r.t. p.v is s * cross(u, ddu).
+        expected_dp = s .* Enzyme.LinearAlgebra.cross(u, ddu)
+
+        dp = _ByRefBoxVec(zeros(3), (nothing,))
+        Enzyme.autodiff(
+            Reverse, Const(vf), Const,
+            Duplicated(copy(du), copy(ddu)), Const(u), Duplicated(p, dp), Const(5.0),
+        )
+        @test dp.v ≈ expected_dp
+
+        dp2 = _ByRefBoxVec(zeros(3), (nothing,))
+        dvf = Enzyme.make_zero(vf)
+        Enzyme.autodiff(
+            Reverse, Duplicated(vf, dvf), Const,
+            Duplicated(copy(du), copy(ddu)), Const(u), Duplicated(p, dp2), Const(5.0),
+        )
+        @test dp2.v ≈ expected_dp
+
+        # Multi-field byref structs (pure tracked and mixed tracked/float).
+        f_cross2(du, u, p, t) = (du .= Enzyme.LinearAlgebra.cross(p.v .* s .+ p.w, u))
+        p2 = _ByRefBoxVec2([1.0, 2.0, 3.0], [0.25, -0.5, 0.75])
+        dp2_vec = _ByRefBoxVec2(zeros(3), zeros(3))
+        Enzyme.autodiff(
+            Reverse, Const(_ByRefVoid(f_cross2)), Const,
+            Duplicated(copy(du), copy(ddu)), Const(u), Duplicated(p2, dp2_vec), Const(5.0),
+        )
+        @test dp2_vec.v ≈ expected_dp
+        @test dp2_vec.w ≈ Enzyme.LinearAlgebra.cross(u, ddu)
+
+        f_mixed(du, u, p, t) = (du .= Enzyme.LinearAlgebra.cross(p.v .* p.s, u))
+        pm = _ByRefBoxMixed([1.0, 2.0, 3.0], 2.0)
+        dpm = _ByRefBoxMixed(zeros(3), 0.0)
+        Enzyme.autodiff(
+            Reverse, Const(_ByRefVoid(f_mixed)), Const,
+            Duplicated(copy(du), copy(ddu)), Const(u), Duplicated(pm, dpm), Const(5.0),
+        )
+        @test dpm.v ≈ expected_dp
+
+        # Reverse polarity: Const byref struct with active `u` and `du`.
+        du_u = zeros(3)
+        Enzyme.autodiff(
+            Reverse, Const(vf), Const,
+            Duplicated(copy(du), copy(ddu)), Duplicated(copy(u), du_u), Const(p), Const(5.0),
+        )
+        @test du_u ≈ Enzyme.LinearAlgebra.cross(ddu, p.v .* s)
+
+        # Active byref struct + GC collection inside callee (verifies rooting of isolated alloca).
+        @noinline function f_gc_inner!(du, u, p, t)
+            GC.gc(true)
+            du .= Enzyme.LinearAlgebra.cross(p.v .* s, u)
+            return du
+        end
+        dp_gc = _ByRefBoxVec(zeros(3), (nothing,))
+        Enzyme.autodiff(
+            Reverse, Const(_ByRefVoid(f_gc_inner!)), Const,
+            Duplicated(copy(du), copy(ddu)), Const(u), Duplicated(p, dp_gc), Const(5.0),
+        )
+        @test dp_gc.v ≈ expected_dp
+
+        # Repeated calls inside a loop (exercises lifetime.start/end across iterations).
+        function loop_void(du, u, p, t)
+            vf_local = _ByRefVoid(f_cross)
+            tmp = zeros(3)
+            for _ in 1:3
+                vf_local(tmp, u, p, t)
+                du .+= tmp
+            end
+            return nothing
+        end
+        dp_loop = _ByRefBoxVec(zeros(3), (nothing,))
+        Enzyme.autodiff(
+            Reverse, Const(loop_void), Const,
+            Duplicated(zeros(3), copy(ddu)), Const(u), Duplicated(p, dp_loop), Const(5.0),
+        )
+        @test dp_loop.v ≈ 3.0 .* expected_dp
+    end
+end

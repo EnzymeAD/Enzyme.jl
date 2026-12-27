@@ -3906,3 +3906,307 @@ function replace_nothing_loads!(mod::LLVM.Module)
     end
     return
 end
+
+function _byref_alloca_arg_info(
+        ci::LLVM.CallInst,
+        arg_idx::Int,
+        arg::LLVM.Value,
+        off::Int,
+        total_sz::Int,
+        al_tracked_offs::Vector{Int},
+        dl::LLVM.DataLayout,
+    )
+    aty = arg.value_type
+    (aty isa LLVM.PointerType && aty.addrspace == Derived) || return nothing
+
+    callee = ci.called_operand
+    callee isa LLVM.Function || return nothing
+    LLVM.isvararg(callee.function_type) && return nothing
+    (1 <= arg_idx <= length(callee.parameters)) || return nothing
+
+    LLVM.tailcall_kind(ci) == LLVM.API.LLVMTailCallKindNone || return nothing
+
+    is_ro = is_readonly(callee)
+    if !is_ro
+        for attr in collect(ci.function_attributes)
+            if is_readonly(attr)
+                is_ro = true
+                break
+            end
+        end
+    end
+    is_nc = false
+    parmtype_str = nothing
+    parmref = nothing
+    max_deref = 0
+    req_align = 1
+
+    for (from_callee, attrs) in (
+            (false, collect(ci.argument_attributes[arg_idx])),
+            (true, collect(callee.parameter_attributes[arg_idx])),
+        )
+        for attr in attrs
+            if is_sret_like_attr(attr) ||
+                    is_string_attr(attr, "enzyme_sret_v") ||
+                    attr.kind == :returned ||
+                    attr.kind == :byval ||
+                    attr.kind == :inalloca ||
+                    attr.kind == :preallocated
+                return nothing
+            end
+            if is_readonly(attr)
+                is_ro = true
+            end
+            if is_nocapture_attr(attr)
+                is_nc = true
+            end
+            if attr isa LLVM.EnumAttribute
+                if attr.kind == :dereferenceable || attr.kind == :dereferenceable_or_null
+                    max_deref = max(max_deref, Int(attr.value))
+                elseif attr.kind == :align
+                    req_align = max(req_align, Int(attr.value))
+                end
+            elseif from_callee && attr isa LLVM.StringAttribute
+                if attr.kind == "enzymejl_parmtype"
+                    parmtype_str = attr.value
+                elseif attr.kind == "enzymejl_parmtype_ref"
+                    parmref = parse(UInt, attr.value)
+                end
+            end
+        end
+    end
+
+    (is_ro && is_nc) || return nothing
+    (parmtype_str !== nothing && parmref == UInt(GPUCompiler.BITS_REF)) || return nothing
+
+    T = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, parmtype_str)))
+    (T isa DataType && isconcretetype(T) && !ismutabletype(T) && allocatedinline(T)) || return nothing
+    inline_roots_type(T) == 0 || return nothing
+
+    lt = struct_to_llvm(T)
+    (LLVM.issized(lt) && !LLVM.isscalable(lt)) || return nothing
+    sz = Int(LLVM.abi_size(dl, lt))
+    (sz > 0 && sz < total_sz && off >= 0 && off + sz <= total_sz) || return nothing
+    max_deref <= sz || return nothing
+
+    elt_tracked = tracked_pointer_offsets!(Int[], dl, lt)
+    elt_ty = lt
+    if !LLVM.isopaque(aty)
+        pty = aty.element_type
+        if pty != lt
+            (
+                LLVM.issized(pty) && !LLVM.isscalable(pty) &&
+                    Int(LLVM.abi_size(dl, pty)) == sz &&
+                    tracked_pointer_offsets!(Int[], dl, pty) == elt_tracked
+            ) || return nothing
+            elt_ty = pty
+        end
+    end
+
+    # The tracked-pointer layout of the parent alloca over `[off, off + sz)` must
+    # match `elt_ty`, with no tracked pointer straddling the slice boundary, so GC
+    # roots are neither invented from untyped memory nor dropped.
+    ptr_size = sizeof(Ptr{Cvoid})
+    sub_tracked = Int[]
+    for o in al_tracked_offs
+        if o < off
+            o + ptr_size > off && return nothing
+        elseif o < off + sz
+            o + ptr_size > off + sz && return nothing
+            push!(sub_tracked, o - off)
+        end
+    end
+    sub_tracked == elt_tracked || return nothing
+
+    req_align = max(req_align, Int(LLVM.abi_alignment(dl, elt_ty)))
+    return (elt_ty, req_align)
+end
+
+# On Julia 1.10–1.11, varargs wrappers such as `(f::SciMLBase.Void)(args...)`
+# pack all arguments into a single aggregate stack alloca (`%args`) and pass
+# any `BITS_REF` (`addrspace(11)`) sub-field via `addrspacecast(gep %args, ...)`.
+# That call use blocks LLVM's `SROAPass` from splitting `%args` and blocks `DSE`
+# from dropping stores of other fields (since the callee could read negative
+# offsets of the pointer), leaving mixed-activity fields in one alloca and
+# causing `EnzymeRuntimeActivityError` on constant stores.
+#
+# When a non-escaping stack alloca's only non-intrinsic call uses are
+# `readonly nocapture` Julia `BITS_REF` strict sub-objects, copy each such
+# sub-object into a dedicated stack alloca around the call so `SROAPass` can
+# split and eliminate the parent aggregate alloca.
+function split_byref_alloca_args!(f::LLVM.Function)::Bool
+    isempty(f.blocks) && return false
+    entry = first(f.blocks)
+    dl = f.parent.datalayout
+
+    lstart = LLVM.Intrinsic("llvm.lifetime.start")
+    lend = LLVM.Intrinsic("llvm.lifetime.end")
+    memcpy = LLVM.Intrinsic("llvm.memcpy")
+    memmove = LLVM.Intrinsic("llvm.memmove")
+    memset = LLVM.Intrinsic("llvm.memset")
+
+    allocas = LLVM.AllocaInst[inst for inst in entry.instructions if inst isa LLVM.AllocaInst]
+    changed = false
+
+    for al in allocas
+        isempty(al.uses) && continue
+        cnt = al.operands[1]
+        (cnt isa LLVM.ConstantInt && convert(UInt, cnt) == 1) || continue
+        al_ty = al.allocated_type
+        (LLVM.issized(al_ty) && !LLVM.isscalable(al_ty)) || continue
+        total_sz = Int(LLVM.abi_size(dl, al_ty))
+        total_sz > 0 || continue
+
+        al_tracked_offs = nothing
+
+        legal = true
+        visited = Set{LLVM.Value}([al])
+        worklist = Tuple{LLVM.Value, Int}[(al, 0)]
+        seen_call_args = Set{Tuple{LLVM.CallInst, Int}}()
+        candidates = Tuple{LLVM.CallInst, Int, LLVM.Value, Int, LLVM.LLVMType, Int}[]
+
+        while !isempty(worklist) && legal
+            cur, off = pop!(worklist)
+            for u in cur.uses
+                user = u.user
+                if user isa LLVM.GetElementPtrInst
+                    if user.operands[1] != cur ||
+                            !all(Base.Fix2(isa, LLVM.ConstantInt), user.operands[2:end])
+                        legal = false
+                        break
+                    end
+                    gep_off = LLVM.constant_offset(Int, user, dl)
+                    if gep_off === nothing
+                        legal = false
+                        break
+                    end
+                    if !(user in visited)
+                        push!(visited, user)
+                        push!(worklist, (user, off + gep_off))
+                    end
+                elseif user isa LLVM.BitCastInst || user isa LLVM.AddrSpaceCastInst
+                    if !(user in visited)
+                        push!(visited, user)
+                        push!(worklist, (user, off))
+                    end
+                elseif user isa LLVM.LoadInst
+                    if user.volatile
+                        legal = false
+                        break
+                    end
+                elseif user isa LLVM.StoreInst
+                    if user.volatile || user.operands[2] != cur || user.operands[1] == cur
+                        legal = false
+                        break
+                    end
+                elseif user isa LLVM.CallInst
+                    callee = user.called_operand
+                    if !(callee isa LLVM.Function)
+                        legal = false
+                        break
+                    end
+                    intr = callee.intrinsic
+                    if intr == lstart || intr == lend
+                        if !isempty(user.operand_bundles)
+                            legal = false
+                            break
+                        end
+                        continue
+                    elseif intr == memcpy || intr == memmove || intr == memset
+                        nargs = length(user.arguments)
+                        ok_pos = user.operands[1] == cur || (intr != memset && user.operands[2] == cur)
+                        nonvolatile = nargs >= 4 &&
+                            user.operands[4] isa LLVM.ConstantInt &&
+                            convert(UInt, user.operands[4]) == 0
+                        if !ok_pos || !nonvolatile || !(user.operands[3] isa LLVM.ConstantInt) ||
+                                !isempty(user.operand_bundles)
+                            legal = false
+                            break
+                        end
+                        continue
+                    end
+
+                    if al_tracked_offs === nothing
+                        if CountTrackedPointers(al_ty).derived
+                            legal = false
+                            break
+                        end
+                        al_tracked_offs = tracked_pointer_offsets!(Int[], dl, al_ty)
+                    end
+
+                    matched = 0
+                    for arg_idx in 1:length(user.arguments)
+                        user.operands[arg_idx] == cur || continue
+                        matched += 1
+                        (user, arg_idx) in seen_call_args && continue
+                        info = _byref_alloca_arg_info(
+                            user, arg_idx, cur, off, total_sz, al_tracked_offs, dl,
+                        )
+                        if info === nothing
+                            legal = false
+                            break
+                        end
+                        elt_ty, req_align = info
+                        push!(seen_call_args, (user, arg_idx))
+                        push!(candidates, (user, arg_idx, cur, off, elt_ty, req_align))
+                    end
+                    if !legal || matched == 0 || matched != count(==(cur), user.operands)
+                        legal = false
+                        break
+                    end
+                else
+                    legal = false
+                    break
+                end
+            end
+        end
+
+        (legal && !isempty(candidates)) || continue
+
+        al_align = al.alignment > 0 ? Int(al.alignment) : Int(LLVM.abi_alignment(dl, al_ty))
+        @dispose B = IRBuilder() begin
+            for (ci, arg_idx, arg, off, elt_ty, req_align) in candidates
+                position!(B, LLVM.at_begin(entry))
+                new_al = alloca!(B, elt_ty)
+                new_al.alignment = req_align
+
+                position!(B, LLVM.before(ci))
+                lt_ptr = LLVM.isopaque(new_al.value_type) ? new_al :
+                    bitcast!(B, new_al, LLVM.PointerType(LLVM.Int8Type()))
+                LLVM.lifetime_start!(B, lt_ptr)
+
+                src_ptr = if arg isa LLVM.AddrSpaceCastInst && arg.operands[1].value_type.addrspace == 0
+                    p0 = arg.operands[1]
+                    if !LLVM.isopaque(p0.value_type) && p0.value_type.element_type != elt_ty
+                        bitcast!(B, p0, LLVM.PointerType(elt_ty))
+                    else
+                        p0
+                    end
+                else
+                    base_ptr = if off == 0
+                        al
+                    else
+                        i8_ty = LLVM.Int8Type()
+                        p_i8 = LLVM.isopaque(al.value_type) ? al : bitcast!(B, al, LLVM.PointerType(i8_ty))
+                        inbounds_gep!(B, i8_ty, p_i8, LLVM.Value[LLVM.ConstantInt(Int64(off))])
+                    end
+                    LLVM.isopaque(base_ptr.value_type) || base_ptr.value_type.element_type == elt_ty ?
+                        base_ptr : bitcast!(B, base_ptr, LLVM.PointerType(elt_ty))
+                end
+
+                src_align = off == 0 ? al_align : gcd(al_align, off)
+                val = load!(B, elt_ty, src_ptr)
+                val.alignment = src_align
+                st = store!(B, val, new_al)
+                st.alignment = req_align
+                ci.operands[arg_idx] = addrspacecast!(B, new_al, arg.value_type)
+
+                position!(B, LLVM.after(ci))
+                LLVM.lifetime_end!(B, lt_ptr)
+                changed = true
+            end
+        end
+    end
+
+    return changed
+end
