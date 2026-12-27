@@ -1563,3 +1563,70 @@ end
         @test LLVM.MemoryEffects(ext_call.memory_effects) == LLVM.MemoryEffects(:read)
     end
 end
+
+@testset "Dead julia.enzyme.ntuple_type elimination" begin
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_size = convert(LLVM.LLVMType, Int)
+
+        # 1. All calls unused: `define_ntuple_type!` erases the dead calls and removes the declaration.
+        mod = LLVM.Module("dead_ntuple_only")
+        nt_fn, nt_ft = Enzyme.Compiler.declare_ntuple_type!(mod)
+        @test haskey(nt_fn.function_attributes, :willreturn)
+        @test haskey(nt_fn.function_attributes, :nosync)
+        @test haskey(nt_fn.function_attributes, :nounwind)
+
+        caller = LLVM.Function(mod, "dead_caller", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            p1, p2 = collect(caller.parameters)
+            LLVM.call!(B, nt_ft, nt_fn, LLVM.Value[p1, p2])
+            LLVM.ret!(B)
+        end
+
+        Enzyme.Compiler.define_ntuple_type!(mod)
+        @test !haskey(mod.functions, "julia.enzyme.ntuple_type")
+        @test !haskey(mod.functions, "ijl_svec_fill")
+        @test !occursin("ntuple_type", string(caller))
+        LLVM.verify(mod)
+
+        # 2. Mixed dead and live calls: dead call is erased while live call keeps the body;
+        # a call that only feeds a dead instruction is also DCE'd before inlining.
+        mod2 = LLVM.Module("mixed_ntuple")
+        nt_fn2, nt_ft2 = Enzyme.Compiler.declare_ntuple_type!(mod2)
+
+        dead_f = LLVM.Function(mod2, "dead_user", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(dead_f, "top")))
+            p1, p2 = collect(dead_f.parameters)
+            LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.ret!(B)
+        end
+
+        indirect_dead_f = LLVM.Function(mod2, "indirect_dead_user", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(indirect_dead_f, "top")))
+            p1, p2 = collect(indirect_dead_f.parameters)
+            c = LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.addrspacecast!(B, c, LLVM.PointerType(T_jlvalue, 11))
+            LLVM.ret!(B)
+        end
+
+        live_f = LLVM.Function(mod2, "live_user", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(live_f, "top")))
+            p1, p2 = collect(live_f.parameters)
+            c = LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.ret!(B, c)
+        end
+
+        Enzyme.Compiler.define_ntuple_type!(mod2)
+        @test !occursin("ntuple_type", string(dead_f))
+        @test occursin("ntuple_type", string(live_f))
+        # DCE removes the indirectly dead call too, thanks to `willreturn` + `memory(none)`
+        LLVM.run!(LLVM.DCEPass(), indirect_dead_f)
+        @test !occursin("ntuple_type", string(indirect_dead_f))
+        LLVM.verify(mod2)
+    end
+end
