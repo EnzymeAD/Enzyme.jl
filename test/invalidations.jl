@@ -675,4 +675,62 @@ end
     @test ok
 end
 
+@testset "enzyme_abstract_call_known != / >= invalidations" begin
+    code = raw"""
+        import Enzyme
+        const Interp = Enzyme.Compiler.Interpreter
+        const CC = Core.Compiler
+
+        function isvalid_mi(mi::Core.MethodInstance)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        svT = isdefined(CC, :IRInterpretationState) ? CC.IRInterpretationState : CC.InferenceState
+        sig = (
+            Interp.EnzymeInterpreter,
+            Any,
+            CC.ArgInfo,
+            CC.StmtInfo,
+            Nothing,
+            svT,
+            Int,
+        )
+        precompile(Interp.enzyme_abstract_call_known, sig)
+        all_mis = Core.MethodInstance[]
+        abstract_mis = Core.MethodInstance[]
+        for m in methods(Interp.enzyme_abstract_call_known)
+            for s in Base.specializations(m)
+                s !== nothing && isvalid_mi(s) || continue
+                push!(all_mis, s)
+                if s.specTypes.parameters[2] === Interp.EnzymeInterpreter
+                    push!(abstract_mis, s)
+                end
+            end
+        end
+        isempty(abstract_mis) && error("enzyme_abstract_call_known failed to compile")
+
+        struct FakeCmp end
+        Base.:(>=)(::FakeCmp, ::Int) = false
+        all(isvalid_mi, all_mis) || error("Invalidated enzyme_abstract_call_known after >=")
+
+        # Check abstract EnzymeInterpreter specializations against `!=`: concrete
+        # EnzymeInterpreter{Nothing} specializations on Julia <= 1.13.6 also pull
+        # Compiler.narrow_opaque_closure! (`!=(::Any, ::Any)`, fixed in julia#66030).
+        Base.:(!=)(::FakeCmp, ::Nothing) = true
+        all(isvalid_mi, abstract_mis) || error("Invalidated abstract enzyme_abstract_call_known after !=")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
