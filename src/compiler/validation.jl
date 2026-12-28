@@ -1770,7 +1770,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         aoff2 = aoff
                         @assert convert(Int, acur.operands[2]) == 0
                         match = true
-                        for val in (convert(Int, op) for op in acur.operands[3:end])
+                        for val in (convert(Int, op) for op in @view acur.operands[3:end])
                             @assert length(aoff) > 0
                             if val == aoff2[1]
                                 aoff2 = (aoff2[2:end]...,)
