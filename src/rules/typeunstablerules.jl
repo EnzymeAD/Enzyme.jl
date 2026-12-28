@@ -1,58 +1,15 @@
-@inline function runtime_zero_inactive(x::T) where {T}
-    aref = active_reg_nothrow(T)
-    if aref == AnyState || aref == DupState
+# The shadow to store, in forward mode, in place of the inactive value `x`: `x` with the
+# differentiable data it stores inline zeroed. What `x` refers to is not copied: a reference
+# (and a value without fields, like a pointer) is its own shadow, which is how runtime
+# activity marks the memory it refers to as inactive. Without runtime activity that memory
+# would be read as its own derivative, hence the error.
+function fwd_inactive_field(x::T, rta::Bool) where {T}
+    state = active_reg_nothrow(T)
+    if state == AnyState
         return x
-    elseif aref == ActiveState
+    elseif state == ActiveState
         return Enzyme.make_zero(x)
-    elseif T <: Tuple
-        return ntuple(Val(length(x))) do i
-            Base.@_inline_meta
-            runtime_zero_inactive(x[i])
-        end
-    else
-        @assert !ismutabletype(T)
-        nf = fieldcount(T)
-        if nf == 0
-            return x
-        end
-        all_def = T.name.n_uninitialized == 0 || all(
-            ntuple(Val(nf)) do i
-                Base.@_inline_meta
-                isdefined(x, i)
-            end
-        )
-        if all_def
-            return splatnew(
-                T,
-                ntuple(Val(nf)) do i
-                    Base.@_inline_meta
-                    runtime_zero_inactive(getfield(x, i))
-                end,
-            )
-        else
-            flds = Vector{Any}(undef, nf)
-            for i in 1:nf
-                if isdefined(x, i)
-                    flds[i] = runtime_zero_inactive(getfield(x, i))
-                else
-                    nf = i - 1
-                    break
-                end
-            end
-            return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
-        end
-    end
-end
-
-@inline function fwd_inactive_field(x::T, rta::Bool) where {T}
-    aref = active_reg_nothrow(T)
-    if aref == AnyState
-        return x
-    elseif aref == ActiveState
-        return Enzyme.make_zero(x)
-    elseif rta
-        return aref == DupState ? x : runtime_zero_inactive(x)
-    else
+    elseif !rta
         throw(
             EnzymeRuntimeActivityError{String, Nothing, Nothing}(
                 "Error cannot store inactive but differentiable variable " * string(x) * " into active tuple",
@@ -60,7 +17,31 @@ end
                 nothing,
             ),
         )
+    elseif ismutabletype(T) || fieldcount(T) == 0
+        return x
     end
+    # An immutable struct or tuple: once a field is undefined, so are those after it.
+    nf = fieldcount(T)
+    flds = Vector{Any}(undef, nf)
+    for i in 1:nf
+        if !isdefined(x, i)
+            nf = i - 1
+            break
+        end
+        fld = getfield(x, i)
+        flds[i] = Base.allocatedinline(fieldtype(T, i)) ? fwd_inactive_field(fld, true) : fld
+    end
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
+end
+
+# Whether `fwd_inactive_field(x, rta)` is known to be `x` itself for the value `x` of `v`,
+# from its type. Unless all its values are inactive, only a concrete type tells what they
+# store, where a field of an isbits `Union` type is stored inline (`UnionSret`).
+function fwd_inactive_field_isidentity(v::LLVM.Value, rta::Bool, enzyme_ctx::EnzymeContext, world::UInt)
+    found, T = abs_typeof(v, enzyme_ctx, true)
+    found || return false
+    state = active_reg(T, world; UnionSret = true)
+    return state == AnyState || (rta && state == DupState && Base.isconcretetype(T))
 end
 
 @generated function create_shadow_ret(::Val{atup}, ::Val{aref}, primarg::PT, batchshadowarg::BSA, ::Val{RuntimeActivity}) where {atup, aref, PT, BSA, RuntimeActivity}
@@ -624,6 +605,121 @@ function common_newstruct_cabi_fwd(B, orig, gutils, shadowR)
     return false
 end
 
+# Whether what `orig` constructs is known to be immutable.
+function newstruct_isimmutable(is_tuple::Bool, orig::LLVM.CallInst, offset::Int, enzyme_ctx::EnzymeContext)
+    is_tuple && return true
+    legal, T = absint(orig.arguments[offset], enzyme_ctx, true, false, true) #=partial, istracked, typetag=#
+    (legal && T isa Type) || return false
+    T = Base.unwrap_unionall(T)
+    return T isa DataType && !Base.isabstracttype(T) && !ismutabletype(T)
+end
+
+# The function `(primal, inactive, head, primals..., shadows...)` that returns the shadow of
+# what `orig` constructs under runtime activity (see `newstruct_rta_fwd!`): the `primal` if
+# `inactive`, and otherwise what `orig` constructs from the `shadows`, where the shadow of
+# operand `k` first goes through `fwd_inactive_field` if it is its primal and `tozero[k]`.
+function newstruct_rta_fwd_function(orig::LLVM.CallInst, offset::Int, tozero::Vector{Bool})
+    T_ops = LLVM.LLVMType[op.value_type for op in @view orig.arguments[(offset + 1):end]]
+    n = length(T_ops)
+    FT = LLVM.FunctionType(
+        orig.value_type,
+        LLVM.LLVMType[orig.value_type, LLVM.Int1Type(), orig.arguments[offset].value_type, T_ops..., T_ops...],
+    )
+    fn = LLVM.Function(orig.parent.parent.parent, "julia.enzyme.newstruct_fwd", FT)
+    fn.linkage = LLVM.Linkage.Internal
+    push!(fn.function_attributes, EnumAttribute(:alwaysinline))
+    params = collect(fn.parameters)
+    primal, inactive, head = params[1], params[2], params[3]
+    primals, shadows = params[4:(3 + n)], params[(4 + n):(3 + 2 * n)]
+
+    builder = IRBuilder()
+    position!(builder, LLVM.at_end(BasicBlock(fn, "entry")))
+    inactive_bb = BasicBlock(fn, "inactive")
+    active_bb = BasicBlock(fn, "active")
+    br!(builder, inactive, inactive_bb, active_bb)
+    position!(builder, LLVM.at_end(inactive_bb))
+    ret!(builder, primal)
+
+    position!(builder, LLVM.at_end(active_bb))
+    args = LLVM.Value[]
+    if offset != 1
+        push!(args, orig.operands[1])
+    end
+    push!(args, head)
+    for k in 1:n
+        shadow = shadows[k]
+        if tozero[k]
+            from_bb = builder.insert_block
+            zero_bb = BasicBlock(fn, "zero")
+            next_bb = BasicBlock(fn, "next")
+            br!(builder, icmp!(builder, LLVM.IntPredicate.EQ, primals[k], shadow), zero_bb, next_bb)
+            position!(builder, LLVM.at_end(zero_bb))
+            zeroed = emit_apply_generic!(
+                builder, LLVM.Value[unsafe_to_llvm(builder, fwd_inactive_field), primals[k], unsafe_to_llvm(builder, true)],
+            )
+            br!(builder, next_bb)
+            position!(builder, LLVM.at_end(next_bb))
+            shadow = phi!(builder, T_ops[k])
+            append!(LLVM.incoming(shadow), [(shadows[k], from_bb), (zeroed, zero_bb)])
+        end
+        push!(args, shadow)
+    end
+    res = LLVM.call!(builder, orig.called_type, orig.called_operand, args)
+    res.callconv = orig.callconv
+    ret!(builder, res)
+    return fn
+end
+
+# The shadow of what `orig` constructs under runtime activity, where an operand is inactive
+# if its shadow is its primal, as that of a constant operand is.
+# - If what is constructed is known to be immutable and every operand is inactive in every
+#   lane, the shadow is the primal: this marks the result as inactive in turn, and nothing
+#   is zeroed or allocated. All the lanes or none, since not every user of a batch of
+#   shadows tells its lanes apart.
+# - Otherwise the shadow is constructed from the shadows of the operands, where that of an
+#   inactive operand is what `fwd_inactive_field` makes of it.
+# Which of the two it is, is only known when the code runs, and a rule cannot branch within
+# the block it emits into: the choice is made in a function of its own, which is inlined.
+function newstruct_rta_fwd!(B, orig, gutils, is_tuple::Bool, offset, head, primals, icvs)
+    enzyme_ctx = enzyme_context()
+    world = enzyme_world()
+    width = get_width(gutils)
+    ops = @view orig.arguments[(offset + 1):end]
+
+    # The shadow of each operand in each lane, which for a constant operand is its primal.
+    lanes = [LLVM.Value[] for _ in 1:width]
+    for (k, op) in enumerate(ops)
+        shadow = icvs[k] ? primals[k] : invert_pointer(gutils, op, B)
+        for idx in 1:width
+            push!(lanes[idx], icvs[k] || width == 1 ? shadow : extract_value!(B, shadow, idx - 1))
+        end
+    end
+
+    immutable = newstruct_isimmutable(is_tuple, orig, offset, enzyme_ctx)
+    inactive = LLVM.ConstantInt(LLVM.Int1Type(), immutable)
+    if immutable
+        for lane in lanes, k in eachindex(primals)
+            if !icvs[k]
+                inactive = and!(B, inactive, icmp!(B, LLVM.IntPredicate.EQ, primals[k], lane[k]))
+            end
+        end
+    end
+
+    tozero = Bool[!fwd_inactive_field_isidentity(op, true, enzyme_ctx, world) for op in ops]
+    fn = newstruct_rta_fwd_function(orig, offset, tozero)
+    primal = new_from_original(gutils, orig)
+    shadowres = width == 1 ? nothing :
+        UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, orig.value_type)))
+    for idx in 1:width
+        tmp = LLVM.call!(B, fn.function_type, fn, LLVM.Value[primal, inactive, head, primals..., lanes[idx]...])
+        debug_from_orig!(gutils, tmp, orig)
+        # `B` inserts above the primal, which the call takes: move the primal above the first one.
+        idx == 1 && API.moveBefore(primal, tmp, B)
+        shadowres = width == 1 ? tmp : insert_value!(B, shadowres, tmp, idx - 1)
+    end
+    return shadowres
+end
+
 function common_newstruct_fwd(is_tuple::Bool, is_structt::Bool, offset, B, orig, gutils, normalR, shadowR)
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
@@ -646,43 +742,36 @@ function common_newstruct_fwd(is_tuple::Bool, is_structt::Bool, offset, B, orig,
     end
 
     enzyme_ctx = enzyme_context()
-    width = get_width(gutils)
     world = enzyme_world()
+    width = get_width(gutils)
     rta = get_runtime_activity(gutils)
 
     head = new_from_original(gutils, orig.arguments[offset])
     ops = @view orig.arguments[(offset + 1):end]
     icvs = Bool[is_constant_value(gutils, v) for v in ops]
-    abs_partial = [abs_typeof(v, enzyme_ctx, true) for v in ops]
     primals = LLVM.Value[new_from_original(gutils, o) for o in ops]
 
-    needs_const_zero = falses(length(ops))
-    for k in eachindex(ops)
-        if icvs[k]
-            found_partial, typ_partial, _ = abs_partial[k]
-            pass_through = found_partial && (
-                guaranteed_const_nongen(typ_partial, world) ||
-                    (rta && guaranteed_nonactive(typ_partial, world; AbstractIsMixed = true))
-            )
-            needs_const_zero[k] = !pass_through
-        end
+    if rta
+        shadowres = newstruct_rta_fwd!(B, orig, gutils, is_tuple, offset, head, primals, icvs)
+        unsafe_store!(shadowR, shadowres.ref)
+        return false
     end
 
-    fn_inact = any(needs_const_zero) ? unsafe_to_llvm(B, fwd_inactive_field) : nothing
-    rta_jl = any(needs_const_zero) ? unsafe_to_llvm(B, rta) : nothing
-    const_shadows = Vector{Union{Nothing, LLVM.Value}}(nothing, length(ops))
-    active_shadows = Vector{Union{Nothing, LLVM.Value}}(nothing, length(ops))
-    for k in eachindex(ops)
-        if icvs[k]
-            if needs_const_zero[k]
-                cal = emit_apply_generic!(B, LLVM.Value[fn_inact::LLVM.Value, primals[k], rta_jl::LLVM.Value])
-                debug_from_orig!(gutils, cal, orig)
-                const_shadows[k] = cal
-            else
-                const_shadows[k] = primals[k]
-            end
+    # Without runtime activity, the shadow of each operand. That of a constant operand is the
+    # same in every lane: its primal, with the differentiable data it stores inline zeroed
+    # (`fwd_inactive_field`).
+    shadows = LLVM.Value[]
+    for (k, op) in enumerate(ops)
+        if !icvs[k]
+            push!(shadows, invert_pointer(gutils, op, B))
+        elseif fwd_inactive_field_isidentity(op, false, enzyme_ctx, world)
+            push!(shadows, primals[k])
         else
-            active_shadows[k] = invert_pointer(gutils, ops[k], B)
+            zeroed = emit_apply_generic!(
+                B, LLVM.Value[unsafe_to_llvm(B, fwd_inactive_field), primals[k], unsafe_to_llvm(B, false)],
+            )
+            debug_from_orig!(gutils, zeroed, orig)
+            push!(shadows, zeroed)
         end
     end
 
@@ -695,12 +784,7 @@ function common_newstruct_fwd(is_tuple::Bool, is_structt::Bool, offset, B, orig,
         end
         push!(args, head)
         for k in eachindex(ops)
-            if icvs[k]
-                push!(args, const_shadows[k]::LLVM.Value)
-            else
-                sh = active_shadows[k]::LLVM.Value
-                push!(args, width == 1 ? sh : extract_value!(B, sh, idx - 1))
-            end
+            push!(args, icvs[k] || width == 1 ? shadows[k] : extract_value!(B, shadows[k], idx - 1))
         end
         tmp = LLVM.call!(B, orig.called_type, orig.called_operand, args)
         tmp.callconv = orig.callconv
