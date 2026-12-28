@@ -378,6 +378,33 @@ end
             @test_throws "only the process compiling it has" Compiler.check_aot_inline_module(mod)
         end
         LLVM.dispose(mod)
+
+        # Public `jl_*` trampoline declarations are rewritten to `ijl_*` (both renaming and
+        # merging into an existing `ijl_*` declaration).
+        T_pr12 = LLVM.PointerType(T_jlvalue, 12)
+        T_throw = LLVM.FunctionType(LLVM.VoidType(), LLVM.LLVMType[T_pr12])
+        mod = LLVM.Module("internalize_rename")
+        fn = LLVM.Function(mod, "f", T_throw)
+        B = entry_builder(fn)
+        LLVM.call!(B, T_throw, LLVM.Function(mod, "jl_throw", T_throw), LLVM.Value[fn.parameters[1]])
+        LLVM.ret!(B)
+        LLVM.dispose(B)
+        Compiler.internalize_julia_functions!(mod)
+        LLVM.verify(mod)
+        @test !haskey(mod.functions, "jl_throw") && haskey(mod.functions, "ijl_throw")
+        LLVM.dispose(mod)
+
+        mod = LLVM.Module("internalize_merge")
+        fn = LLVM.Function(mod, "f", T_throw)
+        B = entry_builder(fn)
+        LLVM.call!(B, T_throw, LLVM.Function(mod, "jl_throw", T_throw), LLVM.Value[fn.parameters[1]])
+        LLVM.call!(B, T_throw, LLVM.Function(mod, "ijl_throw", T_throw), LLVM.Value[fn.parameters[1]])
+        LLVM.ret!(B)
+        LLVM.dispose(B)
+        Compiler.internalize_julia_functions!(mod)
+        LLVM.verify(mod)
+        @test !haskey(mod.functions, "jl_throw") && length(collect(mod.functions["ijl_throw"].uses)) == 2
+        LLVM.dispose(mod)
     end
 end
 
@@ -490,6 +517,7 @@ end
         end
 
         # Compile every thunk while the image is generated.
+        const BUILD_PID = getpid()
         const AT_BUILD = results([1.0, 2.0], 3.0)
         end
         """
@@ -502,6 +530,7 @@ end
         push!(exec, "--pkgimages=yes")
         code = """
         using Enzyme, EnzymeInlineABIAOT
+        println(stdout, EnzymeInlineABIAOT.BUILD_PID, ' ', getpid())
         join(stdout, EnzymeInlineABIAOT.results([2.0, 3.0], 4.0), ' ')
         """
         expected = Float64[
@@ -518,6 +547,7 @@ end
         mktempdir() do load_path
             write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
             # The first process generates the package image, the second one only loads it.
+            build_pids = Int[]
             for _ in 1:2
                 out = IOBuffer()
                 err = IOBuffer()
@@ -526,14 +556,29 @@ end
                     "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
                 )
                 ok = success(pipeline(cmd; stdout = out, stderr = err))
-                ok || println(stderr, "InlineABI package image child failed:\n", String(take!(err)))
+                out_str = String(take!(out))
+                err_str = String(take!(err))
+                if !ok
+                    println(stderr, "InlineABI package image child failed:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
+                end
                 @test ok
                 if ok
-                    values = parse.(Float64, split(String(take!(out))))
-                    @test length(values) == length(expected)
-                    length(values) == length(expected) && @test values ≈ expected
+                    lines = split(chomp(out_str), '\n')
+                    if length(lines) != 2
+                        println(stderr, "Unexpected InlineABI package image output:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
+                    end
+                    @test length(lines) == 2
+                    if length(lines) == 2
+                        pids = parse.(Int, split(lines[1]))
+                        @test length(pids) == 2 && pids[1] != pids[2]
+                        push!(build_pids, pids[1])
+                        values = parse.(Float64, split(lines[2]))
+                        @test length(values) == length(expected)
+                        length(values) == length(expected) && @test values ≈ expected
+                    end
                 end
             end
+            @test length(build_pids) == 2 && build_pids[1] == build_pids[2]
         end
     end
 end

@@ -230,6 +230,32 @@ function relocate_c_globals!(slots::AOTValueSlots)
     return nothing
 end
 
+# On Windows (Julia 1.12+), `libjulia.dll.a` exports the public `jl_*` trampoline symbols only
+# as `__imp_jl_*` entries (without direct-call thunks), so `lld --disable-auto-import` fails
+# to link direct calls to `jl_throw`, `jl_errorf`, etc. Rewrite declarations of `jl_*` runtime
+# functions to their `ijl_*` entry points in `libjulia-internal`, matching Julia's codegen.
+function internalize_julia_functions!(mod::LLVM.Module)
+    hnd = unsafe_load(cglobal(:jl_libjulia_internal_handle, Ptr{Cvoid}))
+    for f in collect(mod.functions)
+        LLVM.isdeclaration(f) || continue
+        name = f.name
+        startswith(name, "jl_") || continue
+        iname = "i" * name
+        Libdl.dlsym(hnd, iname; throw_error = false) === nothing && continue
+        if isempty(f.uses)
+            LLVM.erase!(f)
+        elseif haskey(mod.functions, iname)
+            target = mod.functions[iname]
+            rep = f.value_type == target.value_type ? target : LLVM.const_pointercast(target, f.value_type)
+            replace_uses!(f, rep)
+            LLVM.erase!(f)
+        else
+            f.name = iname
+        end
+    end
+    return nothing
+end
+
 # Julia's code generator writes the address of a C function or global that it resolved into
 # the code, and `restore_lookups` the address of each function that it knows by name. Refer to
 # each through the slot of its symbol instead. An address that is no symbol stays, which
@@ -294,6 +320,7 @@ function prepare_aot_inline_values!(mod::LLVM.Module, meta)::Vector{Any}
     relocate_baked_values!(slots)
     relocate_library_symbols!(slots)
     relocate_c_globals!(slots)
+    internalize_julia_functions!(mod)
     relocate_c_addresses!(slots)
 
     return slots.values
