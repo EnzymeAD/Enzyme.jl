@@ -152,19 +152,103 @@ function c_symbol_address(name::AbstractString, library::AbstractString)::Ptr{Cv
     end
 end
 
+# Find the nearest exported symbol at or before `ptr` in a PE image mapped at `base`.
+# Used on Windows, where there is no `dladdr` and `jl_lookup_code_address` requires debug info
+# and does not cover data globals.
+function pe_export_symbol(base::Ptr{Cvoid}, ptr::Ptr{Cvoid})::Union{Nothing, Tuple{String, Int}}
+    base_addr = UInt(base)
+    target_addr = UInt(ptr)
+    (base_addr != 0 && target_addr >= base_addr) || return nothing
+    rva = target_addr - base_addr
+    rva <= typemax(UInt32) || return nothing
+
+    # IMAGE_DOS_HEADER: e_magic ("MZ") at 0x00, e_lfanew at 0x3c.
+    unsafe_load(Ptr{UInt16}(base)) == 0x5a4d || return nothing
+    lfanew = UInt(unsafe_load(Ptr{UInt32}(base + 0x3c)))
+    # IMAGE_NT_HEADERS: Signature ("PE\0\0") at +0, SizeOfOptionalHeader at +20, OptionalHeader at +24.
+    unsafe_load(Ptr{UInt32}(base + lfanew)) == 0x00004550 || return nothing
+    opt_size = UInt(unsafe_load(Ptr{UInt16}(base + lfanew + 20)))
+    opt = base + lfanew + 24
+    opt_size >= 60 || return nothing
+    magic = unsafe_load(Ptr{UInt16}(opt))
+    dir_off = if magic == 0x010b # PE32
+        UInt(96)
+    elseif magic == 0x020b # PE32+
+        UInt(112)
+    else
+        return nothing
+    end
+    opt_size >= dir_off + 8 || return nothing
+    size_of_image = UInt(unsafe_load(Ptr{UInt32}(opt + 56)))
+    rva < size_of_image || return nothing
+    num_dirs = unsafe_load(Ptr{UInt32}(opt + dir_off - 4))
+    num_dirs >= 1 || return nothing
+    export_rva = UInt(unsafe_load(Ptr{UInt32}(opt + dir_off)))
+    export_size = UInt(unsafe_load(Ptr{UInt32}(opt + dir_off + 4)))
+    (export_rva != 0 && export_size >= 40 && export_rva + export_size <= size_of_image) || return nothing
+
+    # IMAGE_EXPORT_DIRECTORY: NumberOfFunctions (+20), NumberOfNames (+24),
+    # AddressOfFunctions (+28), AddressOfNames (+32), AddressOfNameOrdinals (+36).
+    exp = base + export_rva
+    num_funcs = UInt(unsafe_load(Ptr{UInt32}(exp + 20)))
+    num_names = UInt(unsafe_load(Ptr{UInt32}(exp + 24)))
+    funcs_rva = UInt(unsafe_load(Ptr{UInt32}(exp + 28)))
+    names_rva = UInt(unsafe_load(Ptr{UInt32}(exp + 32)))
+    ords_rva = UInt(unsafe_load(Ptr{UInt32}(exp + 36)))
+    (funcs_rva != 0 && names_rva != 0 && ords_rva != 0) || return nothing
+    (
+        funcs_rva + 4 * num_funcs <= size_of_image &&
+            names_rva + 4 * num_names <= size_of_image &&
+            ords_rva + 2 * num_names <= size_of_image
+    ) || return nothing
+    funcs = Ptr{UInt32}(base + funcs_rva)
+    names = Ptr{UInt32}(base + names_rva)
+    ords = Ptr{UInt16}(base + ords_rva)
+
+    best_off = typemax(UInt)
+    best_name_rva = UInt(0)
+    for i in 1:Int(num_names)
+        ord = UInt(unsafe_load(ords, i))
+        ord < num_funcs || continue
+        func_rva = UInt(unsafe_load(funcs, Int(ord) + 1))
+        func_rva == 0 && continue
+        # Forwarded exports point to a "DLL.Symbol" string inside the export directory.
+        export_rva <= func_rva < export_rva + export_size && continue
+        func_rva <= rva || continue
+        off = rva - func_rva
+        if off < best_off
+            name_rva = UInt(unsafe_load(names, i))
+            (name_rva != 0 && name_rva < size_of_image) || continue
+            best_off = off
+            best_name_rva = name_rva
+            off == 0 && break
+        end
+    end
+    best_name_rva == 0 && return nothing
+    name = unsafe_string(Ptr{UInt8}(base + best_name_rva))
+    isempty(name) && return nothing
+    return (name, Int(best_off))
+end
+
 # The library that holds the address `ptr`, the nearest symbol of it before `ptr`, and the
 # distance of `ptr` from that symbol. `nothing` if no library holds `ptr`.
 function library_symbol(ptr::Ptr{Cvoid})::Union{Nothing, Tuple{String, String, Int}}
     @static if Sys.iswindows()
         # GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
         handle = Ref{Ptr{Cvoid}}(C_NULL)
-        ccall(:GetModuleHandleExW, stdcall, Cint, (UInt32, Ptr{Cvoid}, Ptr{Ptr{Cvoid}}), UInt32(0x06), ptr, handle) != 0 || return nothing
-        # There is no `dladdr`: take the name that a backtrace gives a function.
-        frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)::Core.SimpleVector
-        isempty(frames) && return nothing
-        name = String((frames[end]::Core.SimpleVector)[1]::Symbol)
-        isempty(name) && return nothing
-        return (Libdl.dlpath(handle[]), name, 0)
+        ccall(
+            (:GetModuleHandleExW, "kernel32"),
+            stdcall,
+            Cint,
+            (UInt32, Ptr{Cvoid}, Ptr{Ptr{Cvoid}}),
+            UInt32(0x06),
+            ptr,
+            handle,
+        ) != 0 || return nothing
+        found = pe_export_symbol(handle[], ptr)
+        found === nothing && return nothing
+        name, offset = found
+        return (Libdl.dlpath(handle[]), name, offset)
     else
         info = Ref(DlInfo(C_NULL, C_NULL, C_NULL, C_NULL))
         ccall(:dladdr, Cint, (Ptr{Cvoid}, Ref{DlInfo}), ptr, info) != 0 || return nothing

@@ -344,7 +344,7 @@ end
 
         # The addresses that Julia's code generator and `restore_lookups` write into the
         # code: a function of Julia's runtime and one of another library, and a place in a
-        # global of the runtime, which only `dladdr` finds the symbol of.
+        # global of the runtime.
         gc_enable = cglobal(:jl_gc_enable)
         blas = Libdl.dlsym(Libdl.dlopen(blaslib), blasfunc)
         options = cglobal(:jl_options)
@@ -353,7 +353,7 @@ end
         B = entry_builder(fn)
         LLVM.call!(B, T_fn, address(gc_enable, T_fn))
         LLVM.call!(B, T_fn, address(blas, T_fn))
-        Sys.iswindows() || LLVM.load!(B, T_i8, address(options + 1, T_i8))
+        LLVM.load!(B, T_i8, address(options + 1, T_i8))
         LLVM.ret!(B)
         LLVM.dispose(B)
         @test_throws "only the process compiling it has" Compiler.check_aot_inline_module(mod)
@@ -362,8 +362,52 @@ end
         LLVM.verify(mod)
         Compiler.check_aot_inline_module(mod)
         resolved = Set(Compiler.c_symbol_address(String(sym), lib) for (_, sym, lib) in Compiler.aot_symbol_slots(mod))
-        @test resolved == Set(Sys.iswindows() ? [gc_enable, blas] : [gc_enable, blas, options])
+        @test resolved == Set([gc_enable, blas, options])
         LLVM.dispose(mod)
+
+        # PE32+ in-memory export table resolution (used on Windows): exact match, offset into
+        # a preceding symbol, and skipping forwarded exports pointing inside the export table.
+        pe = zeros(UInt8, 0x0300)
+        pe_u16!(off, v) = unsafe_store!(Ptr{UInt16}(pointer(pe) + off), UInt16(v))
+        pe_u32!(off, v) = unsafe_store!(Ptr{UInt32}(pointer(pe) + off), UInt32(v))
+        pe_str!(off, s) = copyto!(pe, off + 1, Vector{UInt8}(s * "\0"), 1, ncodeunits(s) + 1)
+        GC.@preserve pe begin
+            pe_u16!(0x00, 0x5a4d) # MZ
+            pe_u32!(0x3c, 0x40)   # e_lfanew
+            pe_u32!(0x40, 0x00004550) # PE\0\0
+            pe_u16!(0x40 + 20, 0x80)  # SizeOfOptionalHeader
+            opt = 0x40 + 24
+            pe_u16!(opt, 0x020b)        # PE32+
+            pe_u32!(opt + 56, length(pe)) # SizeOfImage
+            pe_u32!(opt + 108, 1)       # NumberOfRvaAndSizes
+            pe_u32!(opt + 112, 0x0100)   # Export RVA
+            pe_u32!(opt + 116, 0x80)    # Export Size (0x100..0x180)
+            exp = 0x0100
+            pe_u32!(exp + 20, 3) # NumberOfFunctions
+            pe_u32!(exp + 24, 3) # NumberOfNames
+            pe_u32!(exp + 28, 0x0180) # AddressOfFunctions
+            pe_u32!(exp + 32, 0x0190) # AddressOfNames
+            pe_u32!(exp + 36, 0x01a0) # AddressOfNameOrdinals
+            pe_u32!(0x0180, 0x0200) # ord 0 -> foo
+            pe_u32!(0x0184, 0x0130) # ord 1 -> forwarded string inside export dir
+            pe_u32!(0x0188, 0x0240) # ord 2 -> bar
+            pe_u32!(0x0190, 0x01b0) # "foo"
+            pe_u32!(0x0194, 0x01b8) # "fwd"
+            pe_u32!(0x0198, 0x01c0) # "bar"
+            pe_u16!(0x01a0, 0)
+            pe_u16!(0x01a2, 1)
+            pe_u16!(0x01a4, 2)
+            pe_str!(0x0130, "OTHER.fwd")
+            pe_str!(0x01b0, "foo")
+            pe_str!(0x01b8, "fwd")
+            pe_str!(0x01c0, "bar")
+            base = Ptr{Cvoid}(pointer(pe))
+            @test Compiler.pe_export_symbol(base, base + 0x0200) == ("foo", 0)
+            @test Compiler.pe_export_symbol(base, base + 0x0205) == ("foo", 5)
+            @test Compiler.pe_export_symbol(base, base + 0x0240) == ("bar", 0)
+            @test Compiler.pe_export_symbol(base, base + 0x0130) === nothing
+            @test Compiler.pe_export_symbol(base, base + 0x01f0) === nothing
+        end
 
         # An address that is no symbol of a library stays, and the module is refused.
         mod = LLVM.Module("unknown")
