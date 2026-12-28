@@ -8968,14 +8968,16 @@ end
 The ABI a thunk requested with `ABI` is compiled under in this process.
 
 `FFIABI` calls the derivative through the address the JIT gave it, which is baked into the
-code of the caller. When generating a system image (`--output-o --output-incremental=no`,
-including `juliac` with or without `--trim`), that address is dead in the resulting binary.
-`InlineABI` links the derivative into the caller's `Base.llvmcall` IR instead, so the AOT
-compiler emits it alongside the caller; it stands in for `FFIABI` during system image
-generation. Other ABIs are kept as requested.
+code of the caller. When generating an image, that address is dead where the image is loaded:
+in the binary of a system image (`--output-o --output-incremental=no`, including `juliac`
+with or without `--trim`), and in each process that loads the package image of a package
+that differentiates while it precompiles. `InlineABI` links the derivative into the caller's
+`Base.llvmcall` IR instead, so the AOT compiler emits it alongside the caller; it stands in
+for `FFIABI` while an image is generated, if the code can go into one (see
+`generating_relocatable_output`). Other ABIs are kept as requested.
 """
 @inline function aot_abi(@nospecialize(ABI::Type))
-    if ABI <: FFIABI && generating_sysimage()
+    if ABI <: FFIABI && generating_relocatable_output()
         return InlineABI
     end
     return ABI

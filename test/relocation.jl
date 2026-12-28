@@ -454,19 +454,24 @@ end
 
 # The thunks of a package that differentiates while it precompiles, in a process that loads
 # its image. Needs code that can go into an image from Julia's code generator, which wrote the
-# addresses of Julia values into the code before 1.11.
-@testset "InlineABI thunks in a package image" begin
+# addresses of Julia values into the code before 1.11. Once with the `InlineABI` requested, and
+# once with the default ABI, which the `InlineABI` stands in for while an image is generated
+# (see `Enzyme.Compiler.aot_abi`, and issue #681).
+@testset "Thunks in a package image: $abi_name" for (abi_name, pkg, rev, fwd) in (
+        ("InlineABI", "EnzymeInlineABIAOT", "set_abi(Reverse, InlineABI)", "set_abi(Forward, InlineABI)"),
+        ("default ABI", "EnzymeDefaultABIAOT", "Reverse", "Forward"),
+    )
     if !(Enzyme.Compiler.HAS_GPUCOMPILER_2 && GPUCompiler.supports_relocatable_ir())
-        @info "InlineABI package image test skipped: Julia's code generator does not emit relocatable IR" VERSION
+        @info "Package image test skipped: Julia's code generator does not emit relocatable IR" VERSION
     else
         # Julia 1.14 before beta3 cannot differentiate tasks and locks (see `runtests.jl`).
         with_tasks = !(v"1.14-" <= VERSION < v"1.14.0-beta3")
         pkg_src = """
-        module EnzymeInlineABIAOT
+        module $pkg
         using Enzyme, LinearAlgebra
 
-        const R = set_abi(Reverse, InlineABI)
-        const F = set_abi(Forward, InlineABI)
+        const R = $rev
+        const F = $fwd
 
         function gradient(f::F, x::Vector{Float64}) where {F}
             g = zero(x)
@@ -538,8 +543,13 @@ end
             return sum(y)
         end
 
+        # The function of issue #681: a named tuple, and its derivative as one.
+        named(θ) = θ.α^2
+        d_named(s::Float64) = only(Enzyme.autodiff(R, named, Active((α = s,))))[1].α
+
         function results(x::Vector{Float64}, s::Float64)
             res = Float64[]
+            push!(res, d_named(s))
             append!(res, gradient(alloc_fn, x))
             push!(res, d_harmonic(s))
             push!(res, try
@@ -563,6 +573,7 @@ end
         # Compile every thunk while the image is generated.
         const BUILD_PID = getpid()
         const AT_BUILD = results([1.0, 2.0], 3.0)
+        const BUILD_ABI = string(nameof(Enzyme.Compiler.aot_abi(Enzyme.FFIABI)))
         end
         """
         build_relevant(arg::AbstractString) = !(
@@ -573,11 +584,12 @@ end
         exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
         push!(exec, "--pkgimages=yes")
         code = """
-        using Enzyme, EnzymeInlineABIAOT
-        println(stdout, EnzymeInlineABIAOT.BUILD_PID, ' ', getpid())
-        join(stdout, EnzymeInlineABIAOT.results([2.0, 3.0], 4.0), ' ')
+        using Enzyme, $pkg
+        println(stdout, $pkg.BUILD_PID, ' ', getpid(), ' ', $pkg.BUILD_ABI)
+        join(stdout, $pkg.results([2.0, 3.0], 4.0), ' ')
         """
         expected = Float64[
+            2 * 4.0,
             (2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (2.0, 3.0))...,
             (cos(4.0) * 4.0 - sin(4.0)) / 4.0^2,
             1.0,
@@ -589,7 +601,7 @@ end
         ]
         with_tasks && append!(expected, [8.0, 4.0, 6.0])
         mktempdir() do load_path
-            write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
+            write(joinpath(load_path, pkg * ".jl"), pkg_src)
             # The first process generates the package image, the second one only loads it.
             build_pids = Int[]
             for _ in 1:2
@@ -603,19 +615,24 @@ end
                 out_str = String(take!(out))
                 err_str = String(take!(err))
                 if !ok
-                    println(stderr, "InlineABI package image child failed:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
+                    println(stderr, "Package image child failed:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
                 end
                 @test ok
                 if ok
                     lines = split(chomp(out_str), '\n')
                     if length(lines) != 2
-                        println(stderr, "Unexpected InlineABI package image output:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
+                        println(stderr, "Unexpected package image output:\n--- stdout ---\n", out_str, "\n--- stderr ---\n", err_str)
                     end
                     @test length(lines) == 2
                     if length(lines) == 2
-                        pids = parse.(Int, split(lines[1]))
-                        @test length(pids) == 2 && pids[1] != pids[2]
-                        push!(build_pids, pids[1])
+                        fields = split(lines[1])
+                        @test length(fields) == 3
+                        if length(fields) == 3
+                            pids = parse.(Int, fields[1:2])
+                            @test pids[1] != pids[2]
+                            push!(build_pids, pids[1])
+                            @test fields[3] == "InlineABI"
+                        end
                         values = parse.(Float64, split(lines[2]))
                         @test length(values) == length(expected)
                         length(values) == length(expected) && @test values ≈ expected
@@ -625,4 +642,10 @@ end
             @test length(build_pids) == 2 && build_pids[1] == build_pids[2]
         end
     end
+end
+
+@testset "The ABI of a thunk outside of an image" begin
+    @test Enzyme.Compiler.aot_abi(Enzyme.FFIABI) === Enzyme.FFIABI
+    @test Enzyme.Compiler.aot_abi(Enzyme.InlineABI) === Enzyme.InlineABI
+    @test Enzyme.Compiler.aot_abi(Enzyme.NonGenABI) === Enzyme.NonGenABI
 end
