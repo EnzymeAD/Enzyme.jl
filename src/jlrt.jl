@@ -4,8 +4,8 @@
     is_device_triple(triple::String)
 
 Whether `triple` names a GPU/accelerator target. Such modules have no Julia
-runtime, so exceptions have to go through GPUCompiler's `gpu_report_exception`
-family instead of `jl_throw`.
+runtime, so exceptions have to go through GPUCompiler (see `emit_exception_site!`)
+or its `gpu_report_exception` family instead of `jl_throw`.
 """
 function is_device_triple(triple::String)
     # NOTE: Metal (air64-apple-macosx) is deliberately not listed here yet; it has
@@ -1368,6 +1368,41 @@ function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
     return call!(B, exc.function_type, exc, args)
 end
 
+"""
+    exception_site_job()
+
+The job of the running compilation if its back-end reports device exceptions by throw
+site (`GPUCompiler.uses_exception_sites`), and `nothing` otherwise. Such a back-end does
+not provide the `gpu_report_exception` family.
+"""
+function exception_site_job()
+    @static if isdefined(GPUCompiler, :uses_exception_sites)
+        isassigned(ENZYME_CONTEXT) || return nothing
+        job = enzyme_context().primal_job
+        job !== nothing && GPUCompiler.uses_exception_sites(job) && return job
+    end
+    return nothing
+end
+
+"""
+    emit_exception_site!(job, B, name, reason, orig)
+
+Report an exception called `name` by its throw site, at the location of `orig`, and trap.
+"""
+function emit_exception_site!(@nospecialize(job::CompilerJob), B::LLVM.IRBuilder, name::String, reason::String, @nospecialize(orig::Union{Nothing, LLVM.Instruction}))
+    mod = B.insert_block.parent.parent
+    trap = LLVM.Function(mod, LLVM.Intrinsic("llvm.trap"))
+    ct = call!(B, trap.function_type, trap)
+    if orig !== nothing
+        ct.debug_location = orig.debug_location
+    end
+    IRBuilder() do builder
+        position!(builder, LLVM.before(ct))
+        GPUCompiler.emit_exception_site!(job, builder, name, reason, ct)
+    end
+    return ct
+end
+
 function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), string::Union{String, LLVM.Value, Tuple{String, Core.MethodInstance, UInt}}, @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
     current_bb = B.insert_block
     fn = current_bb.parent
@@ -1377,11 +1412,17 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
     if stringv isa Tuple
         stringv = stringv[1]
     end
-    if !isa(stringv, LLVM.Value)
+
+    site_job = exception_site_job()
+    if site_job === nothing && !isa(stringv, LLVM.Value)
         stringv = globalstring_ptr!(B, stringv, "enz_exception")
     end
 
-    ct = if is_device_triple(mod.triple)
+    ct = if site_job !== nothing
+        # Only a constant message can be part of a throw site.
+        reason = stringv isa String ? stringv : ""
+        emit_exception_site!(site_job, B, Base.string(nameof(errty)), reason, orig)
+    elseif is_device_triple(mod.triple)
         if string isa Tuple
             errty = errty.name.wrapper{Nothing, Nothing}
         end

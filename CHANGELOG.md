@@ -13,6 +13,10 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
+### Fixed
+
+- Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
+
 
 ## v0.13.224 - 2026-12-16
 
@@ -146,6 +150,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4144]: https://github.com/EnzymeAD/Enzyme.jl/issues/4144
 [#4150]: https://github.com/EnzymeAD/Enzyme.jl/issues/4150
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
+[#4154]: https://github.com/EnzymeAD/Enzyme.jl/issues/4154
 [#4156]: https://github.com/EnzymeAD/Enzyme.jl/issues/4156
 [#4157]: https://github.com/EnzymeAD/Enzyme.jl/issues/4157
 [#4164]: https://github.com/EnzymeAD/Enzyme.jl/issues/4164
