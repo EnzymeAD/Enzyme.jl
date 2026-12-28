@@ -496,7 +496,7 @@ function get_base_and_offset(@nospecialize(larg::LLVM.Value); offsetAllowed::Boo
             continue
         end
         if isa(larg, LLVM.GetElementPtrInst) &&
-                all(Base.Fix2(isa, LLVM.ConstantInt), larg.operands[2:end])
+                all(Base.Fix2(isa, LLVM.ConstantInt), @view larg.operands[2:end])
             dl = larg.parent.parent.parent.datalayout
             val = LLVM.constant_offset(Int, larg, dl)
             if val !== nothing && (offsetAllowed || val == 0)
@@ -561,11 +561,11 @@ indices) off a pointer of known type `Ptr{T}`, whose variable index always moves
 by whole elements of `T`, return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inner`
 is the constant byte offset into the element. Otherwise `(false, nothing, nothing, 0)`.
 """
-function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
-    indices = arg.operands[2:end]
+function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.PHIInst})
+    indices = @view arg.operands[2:end]
     (
         length(indices) >= 1 && indices[1].value_type isa LLVM.IntegerType &&
-            all(Base.Fix2(isa, LLVM.ConstantInt), indices[2:end])
+            all(Base.Fix2(isa, LLVM.ConstantInt), @view indices[2:end])
     ) || return (false, nothing, nothing, 0)
     # The pointer being indexed may itself be a constant-offset gep off of the
     # typed base (e.g. after licm hoists the `-sizeof(T)` memoryref adjustment
@@ -586,7 +586,7 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     end
     sz > 0 || return (false, nothing, nothing, 0)
     idx = indices[1]
-    rest = LLVM.Value[indices[2:end]...]
+    rest = LLVM.Value[op for op in @view indices[2:end]]
 
     source_type = arg.source_element_type
     base_ptr = arg.operands[1]
@@ -642,7 +642,7 @@ Only non-atomic memory is accepted. The elements of an `AtomicMemory` can carry 
 thus the size of `T` is not the distance between elements. A memory of an inline `Union`
 is not accepted either, since its selector bytes follow the elements.
 """
-function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.PHIInst})
     @static if VERSION < v"1.11-"
         return (false, nothing, nothing)
     else
@@ -662,7 +662,7 @@ const TypesNotToDisect = Set{Type}([BigFloat])
 
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
-        partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
+        partial::Bool = false, seenphis::Set{LLVM.PHIInst} = Set{LLVM.PHIInst}()
     )::Union{Tuple{Bool, Type, GPUCompiler.ArgumentCC}, Tuple{Bool, Nothing, Nothing}}
     if (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived))
         ce, _ = get_base_and_offset(arg; offsetAllowed = false, inttoptr = true)
@@ -1219,7 +1219,7 @@ function abs_typeof(
         end
     end
 
-    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
+    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), @view arg.operands[2:end])
         legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
         if legal && inner == 0
             return (true, typ, byref)
@@ -1265,7 +1265,7 @@ function abs_typeof(
             push!(seenphis2, arg)
             for op in ops
                 tmp = abs_typeof(op, enzyme_ctx, partial, seenphis2)
-                if resvals == nothing
+                if resvals === nothing
                     resvals = tmp
                 else
                     if tmp[1] == false || resvals[1] == false
@@ -1282,7 +1282,7 @@ function abs_typeof(
                     end
                 end
             end
-            if resvals != nothing
+            if resvals !== nothing
                 return resvals
             end
         end
@@ -1318,7 +1318,7 @@ function abs_cstring(@nospecialize(arg::LLVM.Value))::Tuple{Bool, String}
         if ce.opcode == LLVM.Opcode.AddrSpaceCast || ce.opcode == LLVM.Opcode.BitCast || ce.opcode == LLVM.Opcode.IntToPtr
             ce = ce.operands[1]
         elseif ce.opcode == LLVM.Opcode.GetElementPtr
-            if all(is_zero, ce.operands[2:end])
+            if all(is_zero, @view ce.operands[2:end])
                 ce = ce.operands[1]
             else
                 break

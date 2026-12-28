@@ -4982,7 +4982,10 @@ function fixup_metadata!(f::LLVM.Function)
     for param in f.parameters
         if isa(param.value_type, LLVM.PointerType)
             # collect all uses of the pointer
-            worklist = Vector{LLVM.Instruction}(collect(param.users))
+            worklist = LLVM.Instruction[]
+            for u in param.users
+                push!(worklist, u::LLVM.Instruction)
+            end
             while !isempty(worklist)
                 value = popfirst!(worklist)
 
@@ -4999,7 +5002,9 @@ function fixup_metadata!(f::LLVM.Function)
                 if isa(value, LLVM.BitCastInst) ||
                         isa(value, LLVM.GetElementPtrInst) ||
                         isa(value, LLVM.AddrSpaceCastInst)
-                    append!(worklist, collect(value.users))
+                    for u in value.users
+                        push!(worklist, u::LLVM.Instruction)
+                    end
                 end
 
                 # IMPORTANT NOTE: if we ever want to inline functions at the LLVM level,
@@ -6496,7 +6501,7 @@ function lower_convention(
                         legal = false
                         break
                     end
-                    for op in u.operands[2:end]
+                    for op in @view u.operands[2:end]
                         if !isa(op, LLVM.ConstantInt)
                             legal = false
                             break
@@ -6817,7 +6822,7 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
         for u in v.uses
             user = u.user
             if isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.BitCastInst) ||
-                    (isa(user, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), user.operands[2:end]))
+                    (isa(user, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), @view user.operands[2:end]))
                 push!(todo, user)
                 continue
             end

@@ -582,7 +582,7 @@ end
         struct FakeDict{K, V} <: AbstractDict{K, V} end
         Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state = 1) = nothing
 
-        for (name, (f, types)) in llvmbc_specs
+        for (name, (f, types)) in vcat(llvmbc_specs, sret_sizeof_specs)
             isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
         end
         if isvalid_code(bt_probe...)
@@ -716,14 +716,109 @@ end
         isempty(abstract_mis) && error("enzyme_abstract_call_known failed to compile")
 
         struct FakeCmp end
+        # Check abstract EnzymeInterpreter specializations against `>=` and `!=`:
+        # concrete EnzymeInterpreter{Nothing} specializations on Julia 1.12-1.13.5
+        # also pull Compiler.try_resolve_finalizer! (`>=(::Any, 4)`, fixed in
+        # julia#66068), and on Julia <= 1.13.6 pull Compiler.narrow_opaque_closure!
+        # (`!=(::Any, ::Any)`, fixed in julia#66030).
         Base.:(>=)(::FakeCmp, ::Int) = false
-        all(isvalid_mi, all_mis) || error("Invalidated enzyme_abstract_call_known after >=")
+        all(isvalid_mi, abstract_mis) || error("Invalidated abstract enzyme_abstract_call_known after >=")
+        if VERSION < v"1.12-" || VERSION >= v"1.13.6"
+            all(isvalid_mi, all_mis) || error("Invalidated enzyme_abstract_call_known after >=")
+        end
 
-        # Check abstract EnzymeInterpreter specializations against `!=`: concrete
-        # EnzymeInterpreter{Nothing} specializations on Julia <= 1.13.6 also pull
-        # Compiler.narrow_opaque_closure! (`!=(::Any, ::Any)`, fixed in julia#66030).
         Base.:(!=)(::FakeCmp, ::Nothing) = true
         all(isvalid_mi, abstract_mis) || error("Invalidated abstract enzyme_abstract_call_known after !=")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "Julia 1.10-1.14 cross-version invalidations" begin
+    # Verify create_fresh_codeinfo produces the exact ssaflags vector type without conversion.
+    ci = Enzyme.create_fresh_codeinfo(identity, LineNumberNode(1, :test), UInt(1), Any[:f], Any[:(return nothing)])
+    @test typeof(ci.ssaflags) === fieldtype(Core.CodeInfo, :ssaflags)
+    @test length(ci.ssaflags) == 1
+
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        shadow_probe = (ts -> Enzyme.API.EnzymeGetShadowType(1, ts[1]), (Vector{LLVM.LLVMType},))
+        fresh_ci_probe = (
+            (world, slots, code) -> Enzyme.create_fresh_codeinfo(identity, LineNumberNode(1, :test), world, slots, code),
+            (UInt, Vector{Any}, Vector{Any}),
+        )
+        specs = Any[
+            "abs_typeof" => (
+                (vs, ctx) -> Enzyme.Compiler.abs_typeof(vs[1], ctx),
+                (Vector{LLVM.Value}, Enzyme.EnzymeContext),
+            ),
+            "EnzymeGetShadowType" => shadow_probe,
+            "memcpy_alloca_to_loadstore" => (
+                Enzyme.Compiler.memcpy_alloca_to_loadstore,
+                (LLVM.Module, UInt, Enzyme.EnzymeContext),
+            ),
+            "fixup_metadata!" => (Enzyme.Compiler.fixup_metadata!, (LLVM.Function,)),
+            "create_fresh_codeinfo" => fresh_ci_probe,
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        # Verify fixup_metadata! and create_fresh_codeinfo do not depend on Base.copyto_axcheck!
+        for (name, (f, types)) in [
+            "fixup_metadata!" => (Enzyme.Compiler.fixup_metadata!, (LLVM.Function,)),
+            "create_fresh_codeinfo" => fresh_ci_probe,
+        ]
+            ir = string(first(code_typed(f, types))[1])
+            occursin("copyto_axcheck!", ir) && error("$name unexpectedly calls Base.copyto_axcheck!")
+        end
+
+        invalidated = String[]
+
+        struct FakeDict{K, V} <: AbstractDict{K, V} end
+        Base.iterate(::Base.KeySet{<:Any, <:FakeDict}, state = 1) = nothing
+        for (name, (f, types)) in specs
+            isvalid_code(f, types) || push!(invalidated, "$name (KeySet)")
+        end
+
+        struct FakePtrArr{T} <: AbstractVector{T} end
+        Base.cconvert(::Type{Ptr{T}}, ::FakePtrArr{T}) where {T} = Ptr{T}(C_NULL)
+        for (name, (f, types)) in specs
+            isvalid_code(f, types) || push!(invalidated, "$name (cconvert Ptr)")
+        end
+
+        struct FakeShow end
+        Base.show(io::IO, ::Type{FakeShow}) = print(io, "FakeShow")
+        for (name, (f, types)) in specs
+            isvalid_code(f, types) || push!(invalidated, "$name (show Type)")
+        end
+
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
     """
     cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
     out = IOBuffer()

@@ -320,7 +320,7 @@ function unfold_root_phi_loads!(f::LLVM.Function)::Bool
             for u in phi.uses
                 inst = u.user
                 if isa(inst, LLVM.GetElementPtrInst) && root_block_after(inst, bb) &&
-                        inst.operands[1] == phi && all(isa(op, LLVM.ConstantInt) for op in inst.operands[2:end])
+                        inst.operands[1] == phi && all(isa(op, LLVM.ConstantInt) for op in @view inst.operands[2:end])
                     for u2 in inst.uses
                         ld = u2.user
                         if !(root_load_in(ld, inst, inst.parent, T_prjlvalue))
@@ -387,7 +387,7 @@ function unfold_root_phi_loads!(f::LLVM.Function)::Bool
                         ptr = v
                         if gep !== nothing
                             elty = gep.source_element_type
-                            inds = LLVM.Value[op for op in gep.operands[2:end]]
+                            inds = LLVM.Value[op for op in @view gep.operands[2:end]]
                             ptr = if gep.inbounds
                                 inbounds_gep!(builder, elty, v, inds)
                             else
@@ -933,7 +933,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                         end
                         src.metadata["enzyme_type"] = to_md(ec, ctx)
                         if EmitTypeNames[]
-                            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+                            src.metadata["enzymejl_source_type_$(_safe_string(world, source_typ))"] = MDNode(LLVM.Metadata[])
                         end
                         src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                         mark_load_dereferenceable!(src, source_typ, byref, enzyme_ctx)
@@ -1313,7 +1313,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
 
     if isa(v, LLVM.GetElementPtrInst) && all(
             x -> (isa(x, LLVM.ConstantInt) && LLVM.isnull(x)),
-            v.operands[2:end],
+            @view(v.operands[2:end]),
         )
         v2, off, skipload =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
@@ -2109,7 +2109,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                         position!(B, LLVM.after(st))
                         op1 = inst.operands[1]
                         cst = addrspacecast!(B, op1, LLVM.isopaque(op1.value_type) ? LLVM.PointerType(Derived) : LLVM.PointerType(op1.value_type.element_type))
-                        gep2 = gep!(B, st.source_element_type, cst, st.operands[2:end])
+                        gep2 = gep!(B, st.source_element_type, cst, LLVM.Value[op for op in @view st.operands[2:end]])
                         for st2 in torem
                             if isa(st2, LLVM.StoreInst)
                                 st2.operands[2] = gep2
@@ -2594,7 +2594,7 @@ function gep_path(gty::LLVM.LLVMType, path::Vector{Cuint}, gep::LLVM.GetElementP
         end
         push!(path, 0)
     end
-    for v in gep.operands[3:end]
+    for v in @view gep.operands[3:end]
         idx = convert(Int64, v)
         0 <= idx <= typemax(Cuint) || return nothing
         push!(path, Cuint(idx))
@@ -2650,7 +2650,7 @@ function prop_global!(g::LLVM.GlobalVariable)
             continue
         end
         if isa(var, LLVM.GetElementPtrInst)
-            if all(isa(v, LLVM.ConstantInt) for v in var.operands[2:end])
+            if all(isa(v, LLVM.ConstantInt) for v in @view var.operands[2:end])
                 if LLVM.isnull(var.operands[2])
                     newpath = gep_path(g.global_value_type, path, var)
                     if newpath !== nothing
