@@ -232,6 +232,7 @@ function prepare!(mod)
     # Julia runs on it and the Enzyme pipeline does not. Mark the return roots and
     # preserve safepoint memory effects here also.
     Compiler.preserve_safepoint_effects!(mod)
+    Compiler.decay_tracked_geps!(mod)
     if Compiler.RETURN_ROOTS_ATTRIBUTE
         for f in mod.functions
             Compiler.mark_return_roots!(f)

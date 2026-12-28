@@ -1731,3 +1731,46 @@ end
         @test !occursin("ijl_svec_fill", ir)
     end
 end
+
+@testset "decay_tracked_geps!" begin
+    Compiler = Enzyme.Compiler
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, Compiler.Tracked)
+        T_slot = LLVM.PointerType(T_prjlvalue, Compiler.Tracked)
+        T_i8 = LLVM.Int8Type()
+        T_i8_tracked = LLVM.PointerType(T_i8, Compiler.Tracked)
+        T_i8_derived = LLVM.PointerType(T_i8, Compiler.Derived)
+        T_word = LLVM.IntType(8 * sizeof(Int))
+
+        mod = LLVM.Module("tracked_gep")
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_prjlvalue, LLVM.LLVMType[T_slot, T_word]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            g1 = LLVM.inbounds_gep!(B, T_prjlvalue, fn.parameters[1], LLVM.Value[fn.parameters[2]])
+            v = LLVM.load!(B, T_prjlvalue, g1)
+            g2 = LLVM.gep!(B, T_prjlvalue, fn.parameters[1], LLVM.Value[LLVM.ConstantInt(T_word, 1)])
+            g3 = LLVM.inbounds_gep!(B, T_prjlvalue, g2, LLVM.Value[LLVM.ConstantInt(T_word, 1)])
+            LLVM.store!(B, v, g3)
+            bc = LLVM.bitcast!(B, g2, T_i8_tracked)
+            LLVM.memset!(B, bc, LLVM.ConstantInt(T_i8, 0), LLVM.ConstantInt(T_word, 8), 0)
+            dc = LLVM.addrspacecast!(B, bc, T_i8_derived)
+            LLVM.store!(B, LLVM.ConstantInt(T_i8, 1), dc)
+            LLVM.ret!(B, v)
+        end
+
+        @test Compiler.decay_tracked_geps!(mod)
+        @test !Compiler.decay_tracked_geps!(mod)
+        LLVM.verify(mod)
+        has_tracked_gep = any(fn.blocks) do bb
+            any(bb.instructions) do inst
+                inst isa LLVM.GetElementPtrInst &&
+                    inst.operands[1].value_type isa LLVM.PointerType &&
+                    inst.operands[1].value_type.addrspace == Compiler.Tracked
+            end
+        end
+        @test !has_tracked_gep
+        LLVM.run!(GPUCompiler.GCInvariantVerifierPass(strong = true), mod)
+        LLVM.dispose(mod)
+    end
+end
