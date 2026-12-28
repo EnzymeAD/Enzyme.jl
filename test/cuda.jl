@@ -564,3 +564,32 @@ end
         @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
     end
 end
+
+@testset "frozen compiler world" begin
+    ext = Base.get_extension(Enzyme, :EnzymeCUDAExt)
+    @test ext !== nothing
+    GPUCompiler = Enzyme.Compiler.GPUCompiler
+    @static if isdefined(Enzyme.Compiler.GPUCompiler, :FrozenWorld)
+        w_ext = Base.@atomic :acquire ext.initialization_world.world
+        w_cpu = Base.@atomic :acquire Enzyme.Compiler.initialization_world.world
+        @test w_ext != 0
+        @test w_ext >= w_cpu
+        f = () -> return
+        parent_job = Enzyme.EnzymeCore.compiler_job_from_backend(CUDA.CUDABackend(), typeof(f), Tuple{})
+        target = GPUCompiler.nest_target(Enzyme.Compiler.EnzymeTarget(), parent_job.config.target)
+        params = GPUCompiler.nest_params(
+            Enzyme.Compiler.EnzymeCompilerParams(
+                Tuple{Const{typeof(f)}},
+                Enzyme.API.DEM_ReverseModeCombined,
+                1, Const{Nothing}, true, true, (false,), false, false,
+                Enzyme.Compiler.UnknownTapeType, Enzyme.FFIABI, false, false, false,
+            ),
+            parent_job.config.params,
+        )
+        job = GPUCompiler.CompilerJob(
+            parent_job.source,
+            GPUCompiler.CompilerConfig(target, params; kernel = false, toplevel = false),
+        )
+        @test GPUCompiler.compiler_world(job) === ext.initialization_world
+    end
+end
