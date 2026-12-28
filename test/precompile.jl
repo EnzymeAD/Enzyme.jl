@@ -3,14 +3,17 @@ using Enzyme, Test
 # Enzyme keeps what it compiles in globals of its own, and a thunk is held as the address of
 # the code the JIT emitted for it. Neither survives the process that produced it, so a
 # package that differentiates while it precompiles writes an image that refers to a dead
-# session (EnzymeAD/Enzyme.jl#1549). What follows pins down which parts of that already work
-# and which do not: the `@test_broken` cases are what precompilation support has to fix, and
-# the plain `@test` cases are what it must not regress.
+# session (EnzymeAD/Enzyme.jl#1549, EnzymeAD/Enzyme.jl#681). What follows pins down what
+# Enzyme does about each.
 #
-# One of them Enzyme can already keep out of an image, and does: the caches its own workload
-# fills are emptied before the image is written. What no cache can help with is an address
-# baked into code that was compiled during precompilation, which is what the remaining broken
-# cases are.
+# The caches its own workload fills are emptied before the image is written. The address of a
+# thunk, baked into code that was compiled during precompilation, is what no cache can help
+# with: the `InlineABI` stands in for the default ABI while an image is generated (see
+# `Enzyme.Compiler.aot_abi`), which compiles the thunk into the image along with its caller.
+# That needs code that can go into an image from Julia's code generator, which wrote the
+# addresses of Julia values into the code before 1.11: the cases are still broken there.
+const RELOCATABLE_THUNKS = Enzyme.Compiler.HAS_GPUCOMPILER_2 &&
+    Enzyme.Compiler.GPUCompiler.supports_relocatable_ir()
 
 # Write the packages into a directory of their own and put it first on the child's load
 # path. The depot is the one this test runs under, so the packages precompile next to the
@@ -150,15 +153,19 @@ end
             end
         end
 
-        # Differentiating again from a loaded image is what does not work yet. The thunk the
-        # package image refers to was compiled by the process that precompiled it, so the
-        # call goes to an address that means nothing here and the child dies on it.
+        # Differentiating again from a loaded image: the thunk the package image refers to
+        # was compiled by the process that precompiled it. Called through its address, which
+        # means nothing here, the child dies on it.
         call_code = """
         using Enzyme, EnzymePrecompileAtBuild
         print(EnzymePrecompileAtBuild.rev(3.0), " ", EnzymePrecompileAtBuild.fwd(3.0))
         """
         ok, fields = run_child(load_path, call_code)
-        @test_broken ok
+        if RELOCATABLE_THUNKS
+            @test ok
+        else
+            @test_broken ok
+        end
         if ok
             rev3, fwd3 = fields
             @test parse(Float64, rev3) ≈ rev_at_3
@@ -316,8 +323,8 @@ end
 
         # An emptied cache is not the whole of it. The workload differentiates a function
         # that stays in Enzyme, and the thunk that call goes through was compiled while
-        # Enzyme precompiled, so Enzyme's own image bakes in an address of that session just
-        # as a package image does. Asking for that derivative again calls it.
+        # Enzyme precompiled, so Enzyme's own image holds it just as a package image does.
+        # Asking for that derivative again calls it.
         workload_code = """
         using Enzyme
         mods = [getfield(Enzyme, n) for n in names(Enzyme; all = true) if
@@ -333,6 +340,9 @@ end
         ok, fields = run_child(load_path, workload_code)
         if ok && fields == ["none"]
             @test_skip ok
+        elseif RELOCATABLE_THUNKS
+            @test ok
+            @test parse(Float64, only(fields)) ≈ 2 * 2.0
         else
             @test_broken ok
         end
