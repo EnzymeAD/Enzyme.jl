@@ -695,6 +695,14 @@ struct InlineThunk{Mod, Name, N}
     values::NTuple{N, Any}
 end
 
+# Construct `InlineThunk{Mod, Name, N}` from a `Tuple` without going through
+# `Base.convert(::Type{<:NTuple{N, Any}}, ::Tuple)` -> `Base.ntuple(::Val{N})`
+# when `N` is not known statically in `_link`.
+@generated function InlineThunk{Mod, Name}(values::T) where {Mod, Name, T <: Tuple}
+    N = fieldcount(T)
+    return :(InlineThunk{Mod, Name, $N}(values))
+end
+
 # The module, the name of the function in it, and the number of Julia values of the thunk of
 # an `InlineABI`: an `InlineThunk`, or a `Val` of the first two outside of AOT compilation.
 inline_thunk_params(::Type{InlineThunk{Mod, Name, N}}) where {Mod, Name, N} =
@@ -8693,10 +8701,9 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
             return CompileResult(Val((mod_sym, adj_sym)), Val((mod_sym, prim_sym)), TapeType, edges, activity_deps)
         end
         vals = Tuple(aot_values)
-        n = length(vals)
         return CompileResult(
-            InlineThunk{mod_sym, adj_sym, n}(vals),
-            InlineThunk{mod_sym, prim_sym, n}(vals),
+            InlineThunk{mod_sym, adj_sym}(vals)::InlineThunk,
+            InlineThunk{mod_sym, prim_sym}(vals)::InlineThunk,
             TapeType,
             edges,
             activity_deps
