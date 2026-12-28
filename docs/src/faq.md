@@ -849,16 +849,17 @@ this while the program is built: the program throws a `MethodError` when it gets
 
 Known limitations:
 
-- The `__init__` of three modules that Enzyme loads do not pass the trim verifier in released
-  versions: that of Pkg's REPL extension (Pkg is loaded via LazyArtifacts, REPL via
-  GPUCompiler; tracked in [JuliaC.jl#230](https://github.com/JuliaLang/JuliaC.jl/pull/230)),
-  that of GPUCompiler itself (tracked in
-  [GPUCompiler.jl#1199](https://github.com/JuliaGPU/GPUCompiler.jl/pull/1199)), and, from
-  Julia 1.13 on, that of `REPL.History` (fixed by
+- In Julia 1.12's bundled `juliac.jl` and in released versions of `JuliaC.jl`, three calls
+  reached by loading Enzyme do not pass the trim verifier: the `__init__` of Pkg's REPL
+  extension (Pkg is loaded via LazyArtifacts, REPL via GPUCompiler; tracked in
+  [JuliaC.jl#230](https://github.com/JuliaLang/JuliaC.jl/pull/230)), `Base.ttyhascolor` on
+  Unix (called by `GPUCompiler.__init__` to check whether `stderr` supports color), and, from
+  Julia 1.13 on, `REPL.History.__init__` (the latter two are fixed by
   [JuliaC.jl#228](https://github.com/JuliaLang/JuliaC.jl/pull/228), which is in no release
-  yet). Until those fixes are released, replace them in your program the way
-  `juliac-trim-stdlib.jl` replaces `Pkg.__init__`. This works in a program that is a file, not
-  in one that is a package, which cannot change another module while it precompiles.
+  yet). Until those fixes are in the `juliac` you use, patch them in your program the way
+  `juliac-trim-base.jl` and `juliac-trim-stdlib.jl` patch `Base` and stdlibs. This works in a
+  program that is a file, not in one that is a package, which cannot change another module
+  while it precompiles.
 
   ```julia
   using Enzyme
@@ -868,8 +869,9 @@ Known limitations:
           REPLExt = Base.get_extension(Pkg, :REPLExt)
           REPLExt === nothing || @eval REPLExt __init__() = Base.time_ns()
       end
-      GPUCompiler = Base.maybe_root_module(Base.PkgId(Base.UUID("61eb1bfa-7361-4325-ad38-22787b887f55"), "GPUCompiler"))
-      GPUCompiler === nothing || @eval GPUCompiler __init__() = Base.time_ns()
+      if !Sys.iswindows()
+          @eval Base ttyhascolor() = !(get(ENV, "TERM", "") in ("", "dumb"))
+      end
       REPL = Base.maybe_root_module(Base.PkgId(Base.UUID("3fa0cd96-eef1-5676-8a61-b3b8758bbffb"), "REPL"))
       if REPL !== nothing && isdefined(REPL, :History)
           @eval REPL.History __init__() = Base.time_ns()
