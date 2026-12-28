@@ -572,6 +572,13 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     # out of the loop), so look through any such constant offsets here.
     base, base_offset = get_base_and_offset(arg.operands[1])
     legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
+    if legal && byref != GPUCompiler.BITS_VALUE
+        ptrty = inline_memory_data_ptr(base, base_offset, typ)
+        if ptrty !== nothing
+            typ, byref = ptrty, GPUCompiler.BITS_VALUE
+            base_offset -= MEMORY_INLINE_DATA_OFFSET
+        end
+    end
     (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
     etyp = eltype(typ)
     Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
@@ -631,6 +638,70 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     return (false, nothing, nothing, 0)
 end
 
+# Byte offset of inline element storage in `jl_genericmemory_t`
+# (`JL_SMALL_BYTE_ALIGNMENT` in Julia's `julia.h`, 16 on both 32- and 64-bit).
+const MEMORY_INLINE_DATA_OFFSET = 16
+
+function memory_data_ptr_type(@nospecialize(MT::Type))
+    @static if VERSION < v"1.11-"
+        return nothing
+    else
+        (
+            MT isa DataType && MT <: GenericMemory && Base.isconcretetype(MT) &&
+                MT.parameters[1] === :not_atomic
+        ) || return nothing
+        ET = MT.parameters[2]
+        # The selector bytes of an inline `Union` follow all the elements.
+        (Base.isconcretetype(ET) || !Base.allocatedinline(ET)) || return nothing
+        return Ptr{ET}
+    end
+end
+
+function is_inline_memory_alloc(@nospecialize(v::LLVM.Value))::Bool
+    while true
+        if isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst)
+            v = v.operands[1]
+        elseif isa(v, LLVM.ConstantExpr) && (v.opcode == LLVM.Opcode.BitCast || v.opcode == LLVM.Opcode.AddrSpaceCast)
+            v = v.operands[1]
+        elseif isa(v, LLVM.CallInst) && isa(v.called_operand, LLVM.Function) && v.called_operand.name == "julia.pointer_from_objref"
+            v = v.operands[1]
+        else
+            break
+        end
+    end
+    if isa(v, LLVM.AllocaInst)
+        return true
+    end
+    if isa(v, LLVM.CallInst)
+        fn = v.called_operand
+        if isa(fn, LLVM.Function)
+            return fn.name == "julia.gc_alloc_obj"
+        end
+    end
+    return false
+end
+
+"""
+    inline_memory_data_ptr(base, offset, MT)
+
+If `base` is an inline `GenericMemory` allocation (an `AllocaInst` from Julia's `AllocOpt`,
+or `julia.gc_alloc_obj`) of concrete non-atomic type `MT` and `offset >= 16` points into
+its inline element buffer, return `Ptr{eltype(MT)}`. Otherwise `nothing`.
+
+Non-inline `GenericMemory` objects store an `owner` pointer at offset 16 on 64-bit
+platforms, so arbitrary `GenericMemory` bases are excluded.
+"""
+function inline_memory_data_ptr(@nospecialize(base::LLVM.Value), offset::Int, @nospecialize(MT::Type))
+    @static if VERSION < v"1.11-"
+        return nothing
+    else
+        offset >= MEMORY_INLINE_DATA_OFFSET || return nothing
+        ptrty = memory_data_ptr_type(MT)
+        (ptrty !== nothing && is_inline_memory_alloc(base)) || return nothing
+        return ptrty
+    end
+end
+
 """
     abs_typeof_memory_data(mem, enzyme_ctx, partial, seenphis)
 
@@ -647,14 +718,10 @@ function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Unio
         return (false, nothing, nothing)
     else
         legal, MT, _ = abs_typeof(mem, enzyme_ctx, partial, seenphis)
-        (
-            legal && MT isa DataType && MT <: GenericMemory && Base.isconcretetype(MT) &&
-                MT.parameters[1] === :not_atomic
-        ) || return (false, nothing, nothing)
-        ET = eltype(MT)
-        # The selector bytes of an inline `Union` follow all the elements.
-        (Base.isconcretetype(ET) || !Base.allocatedinline(ET)) || return (false, nothing, nothing)
-        return (true, Ptr{ET}, GPUCompiler.BITS_VALUE)
+        legal || return (false, nothing, nothing)
+        ptrty = memory_data_ptr_type(MT)
+        ptrty === nothing && return (false, nothing, nothing)
+        return (true, ptrty, GPUCompiler.BITS_VALUE)
     end
 end
 
@@ -978,6 +1045,13 @@ function abs_typeof(
         end
         larg, offset = get_base_and_offset(arg.operands[1])
         legal, typ, byref = abs_typeof(larg, enzyme_ctx, false, seenphis)
+        if legal && byref != GPUCompiler.BITS_VALUE
+            ptrty = inline_memory_data_ptr(larg, offset, typ)
+            if ptrty !== nothing
+                typ, byref = ptrty, GPUCompiler.BITS_VALUE
+                offset -= MEMORY_INLINE_DATA_OFFSET
+            end
+        end
         if !legal && isa(larg, LLVM.GetElementPtrInst)
             # e.g. `gep {ptr, i64}, %arrayptr, i64 %i, i32 1`: a field of an
             # array element, at an offset `inner` into the element.
@@ -1219,10 +1293,27 @@ function abs_typeof(
         end
     end
 
-    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
-        legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
-        if legal && inner == 0
-            return (true, typ, byref)
+    if isa(arg, LLVM.GetElementPtrInst)
+        if all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
+            @static if VERSION >= v"1.11-"
+                base, offset = get_base_and_offset(arg)
+                if offset >= MEMORY_INLINE_DATA_OFFSET && is_inline_memory_alloc(base)
+                    legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
+                    ptrty = (legal && byref != GPUCompiler.BITS_VALUE) ? memory_data_ptr_type(typ) : nothing
+                    if ptrty !== nothing
+                        ET = ptrty.parameters[1]
+                        sz = Base.allocatedinline(ET) ? Base.aligned_sizeof(ET) : sizeof(Ptr{Cvoid})
+                        if sz > 0 && (offset - MEMORY_INLINE_DATA_OFFSET) % sz == 0
+                            return (true, ptrty, GPUCompiler.BITS_VALUE)
+                        end
+                    end
+                end
+            end
+        else
+            legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
+            if legal && inner == 0
+                return (true, typ, byref)
+            end
         end
     end
 

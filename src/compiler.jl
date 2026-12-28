@@ -6751,6 +6751,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         end
         return nothing
     end
+    if byref != GPUCompiler.BITS_VALUE
+        ptrty = inline_memory_data_ptr(base, offset, jTy)
+        if ptrty !== nothing
+            ET = ptrty.parameters[1]
+            jTy = Base.allocatedinline(ET) ? ptrty : Ptr{Ptr{Cvoid}}
+            byref = GPUCompiler.BITS_VALUE
+            offset -= MEMORY_INLINE_DATA_OFFSET
+        end
+    end
     if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
         if Base.isconcretetype(ET)

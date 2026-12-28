@@ -203,4 +203,162 @@ end
             @test gc_loaded_type(Memory{Union{Int, Float64}})[1] == false
         end
     end
+
+    # Julia's AllocOpt promotes a small inline `Memory{T}` to an alloca (keeping
+    # `enzymejl_gc_alloc_rt`) and rewrites `julia.gc_loaded(mem, gep %mem, 16)` to
+    # `julia.gc_loaded(null, gep %alloca, 16)`.
+    function inline_memory_gep_test(@nospecialize(MT::Type), offset::Int; gc_loaded::Bool = false, from_arg::Bool = false, nbytes::Int = 8)
+        mod = LLVM.Module("inline_mem")
+        LLVM.datalayout!(mod, "e-i64:64-f64:64")
+        i8 = LLVM.Int8Type()
+        i64 = LLVM.Int64Type()
+        ptrty = LLVM.PointerType(i8)
+        T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), 10)
+        T_derived = LLVM.PointerType(i8, 13)
+        fn = if from_arg
+            f = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue]))
+            add_parmtype!(f, 1, MT, Enzyme.Compiler.GPUCompiler.MUT_REF)
+            f
+        else
+            LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+        end
+        val = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            base = if from_arg
+                LLVM.addrspacecast!(B, LLVM.parameters(fn)[1], ptrty)
+            else
+                slot = LLVM.alloca!(B, LLVM.ArrayType(i64, 8))
+                addr = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(MT)))
+                slot.metadata["enzymejl_gc_alloc_rt"] = LLVM.MDNode(LLVM.Metadata[LLVM.MDString(addr)])
+                slot
+            end
+            gep = LLVM.gep!(B, i8, base, LLVM.Value[LLVM.ConstantInt(i64, offset)])
+            v = if gc_loaded
+                gcl_ty = LLVM.FunctionType(T_derived, [T_prjlvalue, ptrty])
+                gcl = LLVM.Function(mod, "julia.gc_loaded", gcl_ty)
+                LLVM.call!(B, gcl_ty, gcl, LLVM.Value[LLVM.null(T_prjlvalue), gep])
+            else
+                gep
+            end
+            LLVM.ret!(B)
+            v
+        end
+        world = Base.get_world_counter()
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(world)
+        tyres = Enzyme.Compiler.abs_typeof(val, enzyme_ctx)
+        entries = Enzyme.Compiler.memtransfer_entries(world, val, nbytes, enzyme_ctx, 0, 0)
+        LLVM.dispose(mod)
+        return tyres, entries
+    end
+
+    @testset "Inline stack-promoted GenericMemory data pointers" begin
+        LLVM.Context() do ctx
+            if fieldoffset(TruetypeIntFloat, 2) == 8 && sizeof(TruetypeIntFloat) == 16
+                # Element-aligned offsets (>= 16) into a stack-promoted Memory{T}
+                for gc_loaded in (false, true)
+                    tyres, entries = inline_memory_gep_test(Memory{TruetypeIntFloat}, 16; gc_loaded)
+                    @test tyres == (true, Ptr{TruetypeIntFloat}, Enzyme.Compiler.GPUCompiler.BITS_VALUE)
+                    @test entries == [(Enzyme.API.DT_Integer, 0)]
+
+                    tyres, entries = inline_memory_gep_test(Memory{TruetypeIntFloat}, 32; gc_loaded)
+                    @test tyres == (true, Ptr{TruetypeIntFloat}, Enzyme.Compiler.GPUCompiler.BITS_VALUE)
+                    @test entries == [(Enzyme.API.DT_Integer, 0)]
+                end
+                # Offset into the middle of an element: not a `Ptr{T}`, but memtransfer_entries knows the field
+                tyres, entries = inline_memory_gep_test(Memory{TruetypeIntFloat}, 24)
+                @test tyres[1] == false
+                @test entries == [(Enzyme.API.DT_Double, 0)]
+                # Offset into the 16-byte GenericMemory header is not inline element data
+                tyres, entries = inline_memory_gep_test(Memory{TruetypeIntFloat}, 8)
+                @test tyres[1] == false
+                @test entries === nothing
+                # Arbitrary (possibly non-inline) Memory argument may hold an owner pointer at offset 16
+                tyres, entries = inline_memory_gep_test(Memory{TruetypeIntFloat}, 16; from_arg = true)
+                @test tyres[1] == false
+                @test entries === nothing
+                # AtomicMemory, inline Union, and zero-sized elements are rejected
+                @test inline_memory_gep_test(AtomicMemory{TruetypeIntFloat}, 16; gc_loaded = true)[1][1] == false
+                @test inline_memory_gep_test(Memory{Union{Int, Float64}}, 16; gc_loaded = true)[1][1] == false
+                @test inline_memory_gep_test(Memory{Nothing}, 16; gc_loaded = true)[1][1] == false
+            end
+            # Boxed (non-inline) elements are stored as pointers, not inline struct fields
+            tyres, entries = inline_memory_gep_test(Memory{Vector{Float64}}, 16; nbytes = sizeof(Ptr{Cvoid}))
+            @test tyres == (true, Ptr{Vector{Float64}}, Enzyme.Compiler.GPUCompiler.BITS_VALUE)
+            @test entries == [(Enzyme.API.DT_Pointer, 0)]
+        end
+    end
+end
+
+# End-to-end regression for Enzyme.jl#4440: overwriting a stack-promoted constant-filled
+# vector whose fill loop unrolls to integer stores past `MaxIntOffset`.
+function overwrite_filled_vec(p, init, ::Val{N}, X) where {N}
+    v = init(N)
+    @inbounds for i in 1:N
+        v[i] = p[1] * X[i] + p[2]^2
+    end
+    return sum(abs2, v)
+end
+
+function overwrite_filled_view(p, ::Val{N}, X) where {N}
+    v = ones(N)
+    w = @view v[3:N]
+    @inbounds for i in 1:length(w)
+        w[i] = p[1] * X[i] + p[2]^2
+    end
+    return sum(abs2, w)
+end
+
+function overwrite_filled_tuple(p, ::Val{N}, X) where {N}
+    v = fill((1.0, 7), N)
+    @inbounds for i in 1:N
+        v[i] = (p[1] * X[i] + p[2]^2, i)
+    end
+    s = 0.0
+    @inbounds for i in 1:N
+        s += v[i][1]^2
+    end
+    return s
+end
+
+@testset "Overwriting stack-promoted constant-filled vectors (#4440)" begin
+    twos(n) = fill(2.0, n)
+    ones32(n) = ones(Float32, n)
+    for N in (36, 37)
+        X = [sin(1.3i) for i in 1:N]
+        p = [0.6, -0.9]
+        v = p[1] .* X .+ p[2]^2
+        ex = [2 * sum(v .* X), 4 * p[2] * sum(v)]
+        for init in (zeros, ones, twos)
+            d = zeros(2)
+            @test_logs min_level = Base.CoreLogging.Warn autodiff(
+                Reverse, Const(overwrite_filled_vec), Active, Duplicated(p, d), Const(init), Const(Val(N)), Const(X)
+            )
+            @test d ≈ ex
+        end
+        # Float32 variant
+        X32 = Float32.(X)
+        p32 = Float32.(p)
+        v32 = p32[1] .* X32 .+ p32[2]^2
+        ex32 = Float32[2 * sum(v32 .* X32), 4 * p32[2] * sum(v32)]
+        d32 = zeros(Float32, 2)
+        @test_logs min_level = Base.CoreLogging.Warn autodiff(
+            Reverse, Const(overwrite_filled_vec), Active, Duplicated(p32, d32), Const(ones32), Const(Val(N)), Const(X32)
+        )
+        @test d32 ≈ ex32
+        # View into stack-promoted filled vector
+        Xw = X[1:(N - 2)]
+        vw = p[1] .* Xw .+ p[2]^2
+        exw = [2 * sum(vw .* Xw), 4 * p[2] * sum(vw)]
+        dw = zeros(2)
+        @test_logs min_level = Base.CoreLogging.Warn autodiff(
+            Reverse, Const(overwrite_filled_view), Active, Duplicated(p, dw), Const(Val(N)), Const(X)
+        )
+        @test dw ≈ exw
+        # Mixed tuple elements (N * 16 > MaxTypeOffset = 500)
+        dt = zeros(2)
+        @test_logs min_level = Base.CoreLogging.Warn autodiff(
+            Reverse, Const(overwrite_filled_tuple), Active, Duplicated(p, dt), Const(Val(N)), Const(X)
+        )
+        @test dt ≈ ex
+    end
 end
