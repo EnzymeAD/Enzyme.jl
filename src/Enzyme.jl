@@ -170,6 +170,7 @@ end
 # nothing can compile a derivative, so nothing needs the compiler set up.
 has_codegen() = Base.libllvm_path() !== nothing
 
+import GPUCompiler
 import LLVM
 using ScopedValues: ScopedValue, @with
 include("api.jl")
@@ -226,6 +227,9 @@ mutable struct EnzymeContext
     # `@cfunction` callbacks so they stay in the compiler's world (e.g. a `FrozenWorld` or
     # a generator's `primary_world`) rather than jumping to the latest world.
     compiler_world::UInt
+    # The `CompilerJob` of the primal, or `nothing` before it is known. `Compiler.emit_error`
+    # reports errors in device code the way its back-end expects.
+    primal_job::Union{Nothing, GPUCompiler.CompilerJob}
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -239,7 +243,8 @@ mutable struct EnzymeContext
         Any[],
         true,
         Base.IdSet{Any}(),
-        ccall(:jl_get_tls_world_age, UInt, ())
+        ccall(:jl_get_tls_world_age, UInt, ()),
+        nothing
     )
 end
 

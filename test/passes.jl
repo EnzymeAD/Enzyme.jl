@@ -1454,6 +1454,37 @@ end
     @test !occursin("julia.gc_alloc_obj", ir)
 end
 
+# A back-end that reports exceptions by throw site does not provide `gpu_report_exception`
+# and the functions that go with it (#4154).
+struct ExceptionSiteParams <: GPUCompiler.AbstractCompilerParams end
+@static if isdefined(GPUCompiler, :uses_exception_sites)
+    GPUCompiler.uses_exception_sites(@nospecialize(job::GPUCompiler.CompilerJob{<:Any, ExceptionSiteParams})) = true
+
+    @testset "emit_error with exception sites" begin
+        world = Base.get_world_counter()
+        config = GPUCompiler.CompilerConfig(GPUCompiler.GCNCompilerTarget(; dev_isa = "gfx1030"), ExceptionSiteParams(); debug_level = 1)
+        ctx = Enzyme.Compiler.EnzymeContext(world)
+        ctx.primal_job = GPUCompiler.CompilerJob(GPUCompiler.methodinstance(typeof(identity), Tuple{Int}, world), config, world)
+        ir = LLVM.Context() do _
+            mod = LLVM.Module("gcn")
+            mod.triple = "amdgcn-amd-amdhsa"
+            f = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+            LLVM.IRBuilder() do B
+                LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f, "entry")))
+                Enzyme.@with Enzyme.ENZYME_CONTEXT => ctx Enzyme.Compiler.emit_error(B, nothing, "boom")
+                LLVM.unreachable!(B)
+            end
+            LLVM.verify(mod)
+            string(mod)
+        end
+        @test occursin("@gpu_exception_site(", ir)
+        @test occursin("boom", ir)
+        @test occursin("call void @llvm.trap()", ir)
+        @test !occursin("gpu_report_exception", ir)
+        @test !occursin("gpu_signal_exception", ir)
+    end
+end
+
 @testset "preserve_safepoint_effects!" begin
     LLVM.Context() do ctx
         mod = LLVM.Module("safepoint_effects")

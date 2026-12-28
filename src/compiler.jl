@@ -6916,6 +6916,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         entry_abi = :specfunc,
     )
     primal_job = CompilerJob(primal, primal_config, job.world)
+    enzyme_ctx.primal_job = primal_job
     @safe_debug "Emit LLVM with" primal_job
     GPUCompiler.prepare_job!(primal_job)
     mod, meta = emit_unresolved_llvm(primal_job)
@@ -7680,7 +7681,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                             cf = tmp.called_operand
                             if isa(cf, LLVM.Function)
                                 nm = cf.name
-                                if nm == "gpu_signal_exception" ||
+                                if nm == "gpu_exception_site" ||
+                                        nm == "gpu_signal_exception" ||
                                         nm == "gpu_report_exception" ||
                                         nm == "ijl_throw" ||
                                         nm == "jl_throw"
