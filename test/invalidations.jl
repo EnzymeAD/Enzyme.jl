@@ -617,4 +617,62 @@ end
     @test ok
 end
 
+@testset "_link InlineThunk >= invalidations" begin
+    t = Enzyme.Compiler.InlineThunk{:mod, :fn}((1, "a"))
+    @test t isa Enzyme.Compiler.InlineThunk{:mod, :fn, 2}
+    @test t.values == (1, "a")
+    @test Enzyme.Compiler.InlineThunk{:mod, :fn}(()) isa Enzyme.Compiler.InlineThunk{:mod, :fn, 0}
+
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_mi(mi::Core.MethodInstance)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        enzymeJobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        sig = (
+            enzymeJobT,
+            LLVM.Module,
+            Vector{Any},
+            String,
+            String,
+            DataType,
+            String,
+            Vector{Any},
+            Vector{Any},
+        )
+        precompile(Enzyme.Compiler._link, sig)
+        mis = Core.MethodInstance[]
+        for m in methods(Enzyme.Compiler._link)
+            for s in Base.specializations(m)
+                s !== nothing && isvalid_mi(s) && push!(mis, s)
+            end
+        end
+        isempty(mis) && error("_link failed to compile")
+
+        struct FakeCmp end
+        Base.:(>=)(::FakeCmp, ::Int) = false
+
+        all(isvalid_mi, mis) || error("Invalidated Enzyme.Compiler._link")
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
