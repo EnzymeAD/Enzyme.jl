@@ -1,10 +1,12 @@
 # `InlineABI` thunks that go into an image: a package image, or the output of `juliac`.
 #
 # The code of such a thunk must hold nothing that only the process compiling it has. Julia
-# relocates the Julia values that are arguments of the `Base.llvmcall` of the thunk, and
-# resolves a `cglobal` where the code runs: `prepare_aot_inline_values!` makes the code of
-# the thunk load every address from a slot, `enzyme_call` fills the slots that way
-# (`bind_aot_slots!`), and `check_aot_inline_module` refuses a module with an address left.
+# relocates the Julia values that the `Base.llvmcall` of the thunk is given, with its module
+# (see `LLVMCALL_GLOBAL_SLOTS`) or as arguments, and resolves a `cglobal` where the code runs:
+# `prepare_aot_inline_values!` makes the code of the thunk load every address from a slot,
+# `enzyme_call` has Julia bind the slots of the values (`bound_aot_values!`) and fills the
+# other slots from arguments (`bind_aot_slots!`), and `check_aot_inline_module` refuses a
+# module with an address left.
 
 # The slots of an `InlineABI` module compiled for an image (see `prepare_aot_inline_values!`).
 # A slot is a word-sized global that the code loads an address from, as it does from the slots
@@ -23,7 +25,9 @@ end
 AOTValueSlots(mod::LLVM.Module) =
     AOTValueSlots(mod, Any[], IdDict{Any, Int}(), LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[])))
 
-aot_value_slot_name(k::Int) = "enzyme_aot_val_" * string(k)
+const AOT_VALUE_SLOT_PREFIX = "enzyme_aot_val_"
+
+aot_value_slot_name(k::Int) = AOT_VALUE_SLOT_PREFIX * string(k)
 
 const AOT_SYMBOL_SLOT_PREFIX = "enzyme_aot_sym\$"
 
@@ -63,6 +67,77 @@ function redirect_slot_to_aot_value!(slots::AOTValueSlots, gv::LLVM.GlobalVariab
     end
     LLVM.erase!(gv)
     return nothing
+end
+
+# Whether `Base.llvmcall` takes the Julia values its module refers to: given
+# `(mod, entry, globals)`, Julia binds each `@llvmcall_jl_global_<i>` that the module declares
+# to a read-only slot holding `globals[i + 1]`, which it roots and relocates itself.
+# Julia 1.13.6 has this; 1.14 does not yet.
+const LLVMCALL_GLOBAL_SLOTS = v"1.13.6" <= VERSION < v"1.14-"
+
+# The values of the `InlineABI` modules that this process compiled for an image, and that
+# Julia binds to their code, by the text of the module (see `mark_aot_value_slots!`). The
+# table is what keeps the values alive until `enzyme_call` hands them to Julia.
+const aot_module_values = Dict{Symbol, Vector{Any}}()
+const aot_module_values_lock = ReentrantLock()
+
+"""
+    mark_aot_value_slots!(mod, vals)
+
+Write the address of each of the values `vals` of the `InlineABI` module `mod` (see
+[`prepare_aot_inline_values!`](@ref)) into its slot.
+
+Where Julia binds the values of a module to its code (`LLVMCALL_GLOBAL_SLOTS`), a thunk is
+no more than the text of its module, and `enzyme_call` finds the values by that text
+(`aot_module_values`). The addresses make the text say which values it means: as long as the
+table holds them, two modules of this process with different values differ in their text.
+`enzyme_call` takes the addresses out again ([`bound_aot_values!`](@ref)), so none reaches the
+image.
+"""
+function mark_aot_value_slots!(mod::LLVM.Module, vals::Vector{Any})
+    for (k, val) in enumerate(vals)
+        haskey(mod.globals, aot_value_slot_name(k)) || continue
+        gv = mod.globals[aot_value_slot_name(k)]
+        addr = LLVM.ConstantInt(UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), val)))
+        gv.initializer = LLVM.const_inttoptr(addr, gv.global_value_type)
+        gv.linkage = LLVM.API.LLVMPrivateLinkage
+        gv.constant = true
+    end
+    return nothing
+end
+
+"""
+    bound_aot_values!(mod, text, name) -> Union{Nothing, Tuple}
+
+Have Julia bind the values of the `InlineABI` module `mod` to its code: turn each slot that
+holds the address of its value (see [`mark_aot_value_slots!`](@ref)) into the declaration
+that `Base.llvmcall` binds to the value, `@llvmcall_jl_global_<k - 1>` for the `k`-th one, and
+return the values for it. `nothing` if no slot holds an address. `text` is the text of the
+module as its thunk has it, and `name` the function of it that is called.
+
+Only the process that compiled the module has its values, and the addresses mean nothing to
+another one. That one runs the code that this process generated for a call of the thunk,
+which the image carries, and has nothing to generate that code from: this throws there, and
+Julia's compiler, which only tried to specialize the call further, keeps to the code of the
+image.
+"""
+function bound_aot_values!(mod::LLVM.Module, text::Symbol, name::Symbol)::Union{Nothing, Tuple}
+    vals = nothing
+    for gv in collect(mod.globals)
+        slot = gv.name
+        (startswith(slot, AOT_VALUE_SLOT_PREFIX) && !LLVM.isdeclaration(gv)) || continue
+        if vals === nothing
+            vals = @lock aot_module_values_lock get(aot_module_values, text, nothing)
+            vals === nothing && error(
+                lazy"Enzyme: the derivative $name was compiled into an image by a process that did not compile this call of it. Only that process knows the Julia values the code refers to: call the derivative while the image is generated, or compile it where it is called."
+            )
+        end
+        k = parse(Int, slot[(ncodeunits(AOT_VALUE_SLOT_PREFIX) + 1):end])
+        gv.linkage = LLVM.API.LLVMExternalLinkage
+        gv.initializer = nothing
+        gv.name = "llvmcall_jl_global_" * string(k - 1)
+    end
+    return vals === nothing ? nothing : Tuple(vals)
 end
 
 # Whether the constant `addr` can be an address of this process: neither a small integer nor
@@ -363,14 +438,16 @@ their slots.
 
 - Julia values: the slots of Julia's code generator, `ejl_*` globals, and values written in by
   address (`unsafe_to_llvm` without a name) become loads from numbered slots
-  `@enzyme_aot_val_1` .. `@enzyme_aot_val_N`. `enzyme_call` passes the values into
+  `@enzyme_aot_val_1` .. `@enzyme_aot_val_N`. `enzyme_call` gives the values to
   `Base.llvmcall`, so Julia's AOT compiler serializes and relocates them into the image.
 - C symbols: `ejlstr\$`/`ejlptr\$` declarations, globals of Julia's runtime, and addresses of
   C functions and globals written into the code become loads from slots
   `@enzyme_aot_sym\$<symbol>\$<library>`, which `enzyme_call` fills with `cglobal`.
 
-[`bind_aot_slots!`](@ref) connects the slots to the arguments of the `llvmcall`, and
-[`check_aot_inline_module`](@ref) checks that nothing of the process is left.
+Julia binds the slots of the values that the `llvmcall` is given with its module
+([`bound_aot_values!`](@ref)), [`bind_aot_slots!`](@ref) connects the other slots to the
+arguments of the `llvmcall`, and [`check_aot_inline_module`](@ref) checks that nothing of the
+process is left.
 """
 function prepare_aot_inline_values!(mod::LLVM.Module, meta)::Vector{Any}
     slots = AOTValueSlots(mod)

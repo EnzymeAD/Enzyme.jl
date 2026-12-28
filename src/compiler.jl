@@ -685,11 +685,15 @@ abstract type AbstractThunk{FA, RT, TT, Width} end
 """
     InlineThunk{Mod, Name, N}
 
-An `InlineABI` thunk together with the `N` Julia values its LLVM module `Mod` references
-through `@enzyme_aot_val_1` .. `@enzyme_aot_val_N` slots. Passing those values into
-`Base.llvmcall` as Julia arguments lets Julia's AOT compiler serialize and relocate them
-into an image instead of baking build-process addresses or relying on the ORC JIT's
-`ejl_*` symbol table.
+An `InlineABI` thunk compiled for an image. Its LLVM module `Mod` refers to Julia values
+through `@enzyme_aot_val_1` .. slots, in place of addresses of the build process or of the
+`ejl_*` symbol table of the ORC JIT. `enzyme_call` hands the values to `Base.llvmcall`, and
+Julia's AOT compiler serializes and relocates them into the image.
+
+Where `Base.llvmcall` takes the values of its module (`LLVMCALL_GLOBAL_SLOTS`), the thunk
+holds nothing, as outside of an image: `enzyme_call` finds the values by the module (see
+`mark_aot_value_slots!`). Elsewhere the thunk holds the `N` values, and `enzyme_call` passes
+them to `Base.llvmcall` as arguments.
 """
 struct InlineThunk{Mod, Name, N}
     values::NTuple{N, Any}
@@ -703,8 +707,9 @@ end
     return :(InlineThunk{Mod, Name, $N}(values))
 end
 
-# The module, the name of the function in it, and the number of Julia values of the thunk of
-# an `InlineABI`: an `InlineThunk`, or a `Val` of the first two outside of AOT compilation.
+# The module, the name of the function in it, and the number of Julia values held by the
+# thunk of an `InlineABI`: an `InlineThunk`, or a `Val` of the first two outside of AOT
+# compilation.
 inline_thunk_params(::Type{InlineThunk{Mod, Name, N}}) where {Mod, Name, N} =
     (Mod::Symbol, Name::Symbol, N::Int)
 inline_thunk_params(::Type{Val{V}}) where {V} = (V[1]::Symbol, V[2]::Symbol, 0)
@@ -8370,6 +8375,8 @@ const DumpLLVMCall = Ref(false)
 
     # The library symbols an AOT thunk calls through slots, as `cglobal` takes them.
     aot_symbols = Tuple{Symbol, String}[]
+    # The Julia values of an AOT thunk that Julia binds to its slots (see `bound_aot_values!`).
+    aot_globals = nothing
 
     ensure_compiler_init!()
     ts_ctx = JuliaContext()
@@ -8472,8 +8479,9 @@ const DumpLLVMCall = Ref(false)
         # With `InlineABI` the code of the thunk is linked in below, and Julia inlines it into
         # the caller. That code needs a pgcstack, so take the one of the caller as an argument.
         inline_abi = PT <: InlineThunk || isghosttype(PT) || Core.Compiler.isconstType(PT)
-        # The slots of an AOT thunk (see `prepare_aot_inline_values!`), each filled from a
-        # trailing argument: the Julia values of the thunk, then its library symbols.
+        # The slots of an AOT thunk (see `prepare_aot_inline_values!`) that are filled from a
+        # trailing argument each: the Julia values that the thunk holds, then its library
+        # symbols.
         aot_slot_names = String[]
         if inline_abi
             pushfirst!(llvmtys, convert(LLVMType, Ptr{Cvoid}))
@@ -8485,6 +8493,7 @@ const DumpLLVMCall = Ref(false)
                 push!(llvmtys, T_prjlvalue)
                 push!(aot_slot_names, aot_value_slot_name(k))
             end
+            aot_globals = bound_aot_values!(submod, submod_sym, subname_sym)
             for (slot_name, fname, lib) in aot_symbol_slots(submod)
                 push!(llvmtys, convert(LLVMType, Ptr{Cvoid}))
                 push!(aot_slot_names, slot_name)
@@ -8664,7 +8673,8 @@ const DumpLLVMCall = Ref(false)
             )
         end
     else
-        # The values and library symbols of an AOT thunk, which fill its slots.
+        # The values that an AOT thunk holds and its library symbols, which fill its slots.
+        # Julia fills the slots of the values that it is given along with the module.
         _, _, n_aot_vals = inline_thunk_params(PT)::Tuple{Symbol, Symbol, Int}
         slot_types = DataType[]
         slot_exprs = Expr[]
@@ -8672,6 +8682,7 @@ const DumpLLVMCall = Ref(false)
             push!(slot_types, Any)
             push!(slot_exprs, :(Core.getfield(fptr.values, $k)))
         end
+        llvmcall_mod = aot_globals === nothing ? :(($ir, $fn)) : :(($ir, $fn, $(QuoteNode(aot_globals))))
         for (fname, lib) in aot_symbols
             push!(slot_types, Ptr{Cvoid})
             push!(slot_exprs, Expr(:call, :cglobal, isempty(lib) ? QuoteNode(fname) : Expr(:tuple, QuoteNode(fname), lib)))
@@ -8679,7 +8690,7 @@ const DumpLLVMCall = Ref(false)
         return quote
             Base.@_inline_meta
             Base.llvmcall(
-                ($ir, $fn),
+                $llvmcall_mod,
                 $combinedReturn,
                 Tuple{Ptr{Cvoid}, $(types...), $(slot_types...)},
                 current_pgcstack(),
@@ -8696,13 +8707,23 @@ end
 
 function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any}, aot_values::Union{Nothing, Vector{Any}} = nothing)
     if job.config.params.ABI <: InlineABI
+        # Where Julia binds the values of an AOT thunk to its code, `enzyme_call` finds them by
+        # the module, which says which they are, and the thunk holds none.
+        if aot_values !== nothing && LLVMCALL_GLOBAL_SLOTS
+            mark_aot_value_slots!(mod, aot_values)
+        end
         mod_sym = Symbol(mod)
         adj_sym = Symbol(adjoint_name)
         prim_sym = Symbol(primal_name)
         if aot_values === nothing
             return CompileResult(Val((mod_sym, adj_sym)), Val((mod_sym, prim_sym)), TapeType, edges, activity_deps)
         end
-        vals = Tuple(aot_values)
+        vals = if LLVMCALL_GLOBAL_SLOTS
+            @lock aot_module_values_lock aot_module_values[mod_sym] = aot_values
+            ()
+        else
+            Tuple(aot_values)
+        end
         return CompileResult(
             InlineThunk{mod_sym, adj_sym}(vals)::InlineThunk,
             InlineThunk{mod_sym, prim_sym}(vals)::InlineThunk,
@@ -8919,6 +8940,8 @@ function clear_caches!()
     empty!(autodiff_cache)
     empty!(Enzyme.tape_cache)
     empty!(Enzyme.captured_constants)
+    # The values of the modules compiled for an image, which this session alone looks up.
+    @lock aot_module_values_lock empty!(aot_module_values)
 
     # Which rules apply, with the worlds of this session the answers hold in.
     clear_rule_caches!()

@@ -242,7 +242,8 @@ end
 # `juliac`) can end up in the image, so its code must hold no address of the process that
 # compiled it. `prepare_aot_inline_values!` makes the code load each such address from a slot,
 # which the `llvmcall` of the thunk fills where the code runs: with a Julia value that Julia
-# relocates as an argument, or with what `cglobal` resolves.
+# relocates, as a value of the module of the `llvmcall` where Julia binds those and as an
+# argument that the thunk holds otherwise, or with what `cglobal` resolves.
 
 # The steps of that on modules built by hand.
 @testset "slots in place of the addresses of a process" begin
@@ -308,6 +309,36 @@ end
         @test length(slots.values) == 1 && slots.values[1] === val
         @test haskey(mod.globals, Compiler.aot_value_slot_name(1))
         Compiler.check_aot_inline_module(mod)
+        LLVM.dispose(mod)
+
+        # Where Julia binds the values of a module to its code, the slot of a value holds its
+        # address until `enzyme_call` hands the values to Julia, which it finds by the text of
+        # the module.
+        mod = LLVM.Module("bound")
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_pjlvalue))
+        B = entry_builder(fn)
+        slots = Compiler.AOTValueSlots(mod)
+        LLVM.ret!(B, LLVM.load!(B, T_pjlvalue, Compiler.aot_value_slot!(slots, val)))
+        LLVM.dispose(B)
+        Compiler.mark_aot_value_slots!(mod, slots.values)
+        LLVM.verify(mod)
+        text = Symbol(string(mod))
+        @test occursin(string(UInt(pointer_from_objref(val))), String(text))
+        LLVM.dispose(mod)
+        # A process that did not compile the module has its text and not its values.
+        mod = parse(LLVM.Module, String(text))
+        @test_throws "compiled into an image" Compiler.bound_aot_values!(mod, text, :f)
+        LLVM.dispose(mod)
+        mod = parse(LLVM.Module, String(text))
+        @lock Compiler.aot_module_values_lock Compiler.aot_module_values[text] = slots.values
+        @test Compiler.bound_aot_values!(mod, text, :f) === (val,)
+        @lock Compiler.aot_module_values_lock delete!(Compiler.aot_module_values, text)
+        LLVM.verify(mod)
+        @test !haskey(mod.globals, Compiler.aot_value_slot_name(1))
+        @test LLVM.isdeclaration(mod.globals["llvmcall_jl_global_0"])
+        Compiler.check_aot_inline_module(mod)
+        # A module without a value has nothing to bind, in any process.
+        @test Compiler.bound_aot_values!(mod, text, :f) === nothing
         LLVM.dispose(mod)
 
         # A call into a library, by the name of the library or by the address of that name:
@@ -547,6 +578,16 @@ end
         named(θ) = θ.α^2
         d_named(s::Float64) = only(Enzyme.autodiff(R, named, Active((α = s,))))[1].α
 
+        # A thunk that is held as an object, compiled and called while the image is generated.
+        const EARLY = Enzyme.autodiff_thunk(F, Const{typeof(scaled)}, Duplicated, Duplicated{Float64})
+        early(x::Float64) = EARLY(Const(scaled), Duplicated(x, 1.0))[1]
+
+        # One that is compiled while the image is generated, and called only where the image
+        # is loaded.
+        @noinline cubed(x) = _inner_scale(x) * x * x
+        const LATE = Enzyme.autodiff_thunk(F, Const{typeof(cubed)}, Duplicated, Duplicated{Float64})
+        late(x::Float64) = LATE(Const(cubed), Duplicated(x, 1.0))[1]
+
         function results(x::Vector{Float64}, s::Float64)
             res = Float64[]
             push!(res, d_named(s))
@@ -559,6 +600,7 @@ end
                 e isa DomainError ? 1.0 : 0.0
             end)
             push!(res, derivative(scaled, s))
+            push!(res, early(s))
             append!(res, gradient(blas_dot, x))
             append!(res, gradient(blas_gemv, x))
             append!(res, gradient(push_fn, x))
@@ -583,9 +625,23 @@ end
         )
         exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
         push!(exec, "--pkgimages=yes")
+        # Where Julia binds the values of a thunk to its code (`LLVMCALL_GLOBAL_SLOTS`), the
+        # thunk holds nothing, and only the process that compiled it, which has the values,
+        # can generate the code of a call of it: a process that loads the image runs the code
+        # that the image has.
         code = """
         using Enzyme, $pkg
-        println(stdout, $pkg.BUILD_PID, ' ', getpid(), ' ', $pkg.BUILD_ABI)
+        # A call that this process compiles, of a derivative of the image. Its argument is a
+        # constant, which Julia's compiler tries to specialize the call of the thunk for.
+        fresh() = Enzyme.autodiff($pkg.R, $pkg.scaled, Active(4.0))[1][1]
+        # The image has no code for a call of this thunk.
+        late = try
+            string($pkg.late(4.0))
+        catch err
+            err isa ErrorException && occursin("compiled into an image", err.msg) || rethrow()
+            "uncompiled"
+        end
+        println(stdout, $pkg.BUILD_PID, ' ', getpid(), ' ', $pkg.BUILD_ABI, ' ', sizeof($pkg.EARLY), ' ', fresh(), ' ', late)
         join(stdout, $pkg.results([2.0, 3.0], 4.0), ' ')
         """
         expected = Float64[
@@ -593,6 +649,7 @@ end
             (2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (2.0, 3.0))...,
             (cos(4.0) * 4.0 - sin(4.0)) / 4.0^2,
             1.0,
+            2 * 2.5 * 4.0,
             2 * 2.5 * 4.0,
             4.0, 6.0,
             4.0, 6.0,
@@ -626,12 +683,20 @@ end
                     @test length(lines) == 2
                     if length(lines) == 2
                         fields = split(lines[1])
-                        @test length(fields) == 3
-                        if length(fields) == 3
+                        @test length(fields) == 6
+                        if length(fields) == 6
                             pids = parse.(Int, fields[1:2])
                             @test pids[1] != pids[2]
                             push!(build_pids, pids[1])
                             @test fields[3] == "InlineABI"
+                            bound = Enzyme.Compiler.LLVMCALL_GLOBAL_SLOTS
+                            @test (fields[4] == "0") == bound
+                            @test parse(Float64, fields[5]) ≈ 2 * 2.5 * 4.0
+                            if bound
+                                @test fields[6] == "uncompiled"
+                            else
+                                @test parse(Float64, fields[6]) ≈ 3 * 2.5 * 4.0^2
+                            end
                         end
                         values = parse.(Float64, split(lines[2]))
                         @test length(values) == length(expected)
