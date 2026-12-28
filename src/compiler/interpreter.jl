@@ -1577,7 +1577,7 @@ else
             )
             invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
         else
-            if interp.handler != nothing
+            if interp.handler !== nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
             end
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
@@ -1779,7 +1779,8 @@ function enzyme_abstract_call_known(
 
 
             if widenconst(argtypes[3]) <: Base._InitialValue &&
-                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
+                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} &&
+                    (ndims(bcty)::Int >= 2) &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
                 arginfo2 = ArgInfo(
@@ -1840,7 +1841,7 @@ function enzyme_abstract_call_known(
             end
         end
     end
-    if interp.handler != nothing
+    if interp.handler !== nothing
         return interp.handler(interp, f, arginfo, si, sv, max_methods)
     end
 
