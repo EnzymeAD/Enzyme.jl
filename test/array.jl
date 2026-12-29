@@ -461,3 +461,53 @@ end
 @testset "Shadow of an isbits-Union array" begin
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
+
+function vcat_mixed_sumsq(u, c)
+    return sum(abs2, vcat(c, u))
+end
+
+function vcat_mixed_3_sumsq(c1, u, c2)
+    return sum(abs2, vcat(c1, u, c2))
+end
+
+vcat_pair(u, c) = vcat(c, u)
+
+@testset "vcat with mixed Const and Duplicated vectors" begin
+    c = [1.0, 2.0, 3.0]
+    u = [4.0, 5.0]
+    du = zero(u)
+    autodiff(Reverse, Const(vcat_mixed_sumsq), Active, Duplicated(u, du), Const(c))
+    @test du ≈ [8.0, 10.0]
+
+    res_fwd = autodiff(Forward, Const(vcat_mixed_sumsq), Duplicated(u, [1.0, 2.0]), Const(c))
+    @test res_fwd[1] ≈ 8.0 * 1.0 + 10.0 * 2.0
+
+    du3 = zero(u)
+    autodiff(
+        Reverse, Const(vcat_mixed_3_sumsq), Active, Const(c), Duplicated(u, du3), Const([6.0])
+    )
+    @test du3 ≈ [8.0, 10.0]
+
+    uc = ComplexF64[1.0 + 2.0im, 3.0 - 1.0im]
+    duc = zero(uc)
+    autodiff(
+        Reverse, Const(vcat_mixed_sumsq), Active, Duplicated(uc, duc), Const(ComplexF64[])
+    )
+    @test duc ≈ 2 .* uc
+
+    du_b1, du_b2 = zero(u), zero(u)
+    fwd_b, rev_b = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(vcat_pair)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+        Const{Vector{Float64}},
+    )
+    tape_b, pr_b, sh_b = fwd_b(Const(vcat_pair), BatchDuplicated(u, (du_b1, du_b2)), Const(c))
+    @test pr_b == [1.0, 2.0, 3.0, 4.0, 5.0]
+    sh_b[1] .= [0.0, 0.0, 0.0, 1.0, 0.0]
+    sh_b[2] .= [0.0, 0.0, 0.0, 0.0, 2.0]
+    rev_b(Const(vcat_pair), BatchDuplicated(u, (du_b1, du_b2)), Const(c), tape_b)
+    @test du_b1 ≈ [1.0, 0.0]
+    @test du_b2 ≈ [0.0, 2.0]
+end

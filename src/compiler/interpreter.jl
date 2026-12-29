@@ -1365,6 +1365,36 @@ const LinearArrayOrSubArray = Union{Array, SubArray{<:Any, <:Any, <:Array, <:Any
     end
 end
 
+@inline _vcat_len(a::Vector) = length(a)
+@inline _vcat_len(a::Vector, rest::Vector...) = length(a) + _vcat_len(rest...)
+
+@inline function _vcat_fill!(arr::Vector{T}, nd::Int, a::Vector{T}) where {T}
+    na = length(a)
+    @assert nd + na <= 1 + length(arr) "Concurrent modification of arrays?"
+    unsafe_copyto!(arr, nd, a, 1, na)
+    return arr
+end
+
+@inline function _vcat_fill!(arr::Vector{T}, nd::Int, a::Vector{T}, rest::Vector{T}...) where {T}
+    na = length(a)
+    @assert nd + na <= 1 + length(arr) "Concurrent modification of arrays?"
+    unsafe_copyto!(arr, nd, a, 1, na)
+    return _vcat_fill!(arr, nd + na, rest...)
+end
+
+# The redirect in `abstract_call_known` is only valid once inlined, so this shim
+# must stay `@inline`. Unrolling homogeneous `vcat(::Vector{T}...)` over small
+# fixed argument counts avoids the `for a in arrays` loop PHI that merges
+# `Const` and `Duplicated` input vectors into a single SSA pointer.
+@inline override_vcat(a1::Vector{T}, a2::Vector{T}, rest::Vector{T}...) where {T} =
+    vcat_vectors(a1, a2, rest...)
+
+function vcat_vectors(a1::Vector{T}, a2::Vector{T}, rest::Vector{T}...) where {T}
+    n = _vcat_len(a1, a2, rest...)
+    arr = Vector{T}(undef, n)
+    return _vcat_fill!(arr, 1, a1, a2, rest...)
+end
+
 # The redirect in `abstract_call_known` is only valid once inlined, so this shim
 # must stay `@inline`. The body lives in a separate, not-inlined function so that
 # callers such as `Base._mapreduce_dim`, which only pass `f` along, stay small
@@ -1820,6 +1850,30 @@ function enzyme_abstract_call_known(
                 )
 
                 return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduce, arginfo2, si, vtypes, sv, max_methods)
+            end
+        end
+
+        if f === Base.vcat && 3 <= length(argtypes) <= 17
+            t1 = widenconst(argtypes[2])
+            if t1 isa DataType && isconcretetype(t1) &&
+                    t1.name === (Base.unwrap_unionall(Array)::DataType).name &&
+                    length(t1.parameters) == 2 &&
+                    t1.parameters[2] === 1
+                all_same_vec = true
+                for i in 3:length(argtypes)
+                    if widenconst(argtypes[i]) !== t1
+                        all_same_vec = false
+                        break
+                    end
+                end
+                if all_same_vec
+                    arginfo2 = ArgInfo(
+                        fargs isa Nothing ? nothing :
+                            [:(Enzyme.Compiler.Interpreter.override_vcat), fargs[2:end]...],
+                        [Core.Const(Enzyme.Compiler.Interpreter.override_vcat), argtypes[2:end]...],
+                    )
+                    return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.override_vcat, arginfo2, si, vtypes, sv, max_methods)
+                end
             end
         end
 
