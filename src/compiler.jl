@@ -6889,9 +6889,9 @@ end
 function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     @assert output == :llvm
 
+    job = job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams}
     config = job.config
-
-    params = config.params::EnzymeCompilerParams
+    params = config.params
 
     enzyme_ctx = enzyme_context()
 
@@ -6942,7 +6942,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     primal_job = CompilerJob(primal, primal_config, job.world)
     enzyme_ctx.primal_job = primal_job
     @safe_debug "Emit LLVM with" primal_job
-    GPUCompiler.prepare_job!(primal_job)
+    Enzyme._invoke_current_world(GPUCompiler.prepare_job!, primal_job)
     mod, meta = emit_unresolved_llvm(primal_job)
     # `emit_llvm` is not concretely inferred, so without this assertion every
     # subsequent use of `mod` (e.g. `LLVM.context(mod)`) is a dynamic dispatch
@@ -6952,7 +6952,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     make_slots_symbolic!(mod, enzyme_ctx)
     edges = enzyme_ctx.edges
 
-    primal_interp = GPUCompiler.get_interpreter(primal_job)
+    primal_interp = if primal_job isa CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}
+        GPUCompiler.get_interpreter(primal_job)
+    else
+        Enzyme._invoke_current_world(GPUCompiler.get_interpreter, primal_job)::Core.Compiler.AbstractInterpreter
+    end
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
         permit_inlining!(f)
@@ -7231,7 +7235,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
-        GPUCompiler.optimize_module!(primal_job, mod)
+        Enzyme._invoke_current_world(GPUCompiler.optimize_module!, primal_job, mod)
     end
 
     # The Julia pipeline above folds a phi of loaded roots into a load through a
