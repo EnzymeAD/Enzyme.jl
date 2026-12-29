@@ -716,7 +716,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
     end
 
-    if enzymejl_parmtype_ref == GPUCompiler.BITS_REF && enzymejl_parmtype !== nothing
+    if enzymejl_parmtype_ref === GPUCompiler.BITS_REF && enzymejl_parmtype !== nothing
         res = convert(LLVM.LLVMType, enzymejl_parmtype)
         if !LLVM.isopaque(vt)
             @assert vt.element_type == res

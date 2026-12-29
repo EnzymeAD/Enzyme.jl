@@ -113,7 +113,7 @@ Base.@nospecializeinfer function active_reg_recur(
         justActive,
         UnionSret,
         AbstractIsMixed,
-    )
+    )::ActivityState
 end
 
 @inline is_vararg_tup(x) = false
@@ -211,7 +211,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             justActive,
             UnionSret,
             AbstractIsMixed,
-        )
+        )::ActivityState
     end
 
     # Wrapped numbers are mutable references to their underlying value; they
@@ -229,7 +229,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed
@@ -260,7 +260,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed
@@ -286,7 +286,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed && is_vararg_tup(T)
@@ -330,7 +330,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                     justActive,
                     UnionSret,
                     AbstractIsMixed,
-                ) == AnyState
+                )::ActivityState === AnyState
                 return AnyState
             else
                 return DupState
@@ -368,12 +368,12 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
         else
             if justActive
                 return AnyState
             end
-            if active_reg_inner(T.a, seen, deps, justActive, UnionSret, false) !=
+            if active_reg_inner(T.a, seen, deps, justActive, UnionSret, false)::ActivityState !==
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -381,7 +381,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                     return DupState
                 end
             end
-            if active_reg_inner(T.b, seen, deps, justActive, UnionSret, false) !=
+            if active_reg_inner(T.b, seen, deps, justActive, UnionSret, false)::ActivityState !==
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -468,11 +468,11 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             AbstractIsMixed,
         )::ActivityState
 
-        if sub == AnyState
+        if sub === AnyState
             continue
         end
 
-        if sub == DupState && justActive
+        if sub === DupState && justActive
             continue
         end
 

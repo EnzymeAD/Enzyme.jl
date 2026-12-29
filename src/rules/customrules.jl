@@ -360,7 +360,7 @@ function enzyme_custom_setup_args(
     byval_tapes = LLVM.Value[]
 
     for arg in jlargs
-        @assert arg.cc != RemovedParam
+        @assert arg.cc !== RemovedParam
 
         if arg.rooted_typ !== nothing
             continue
@@ -369,11 +369,11 @@ function enzyme_custom_setup_args(
         roots = inline_roots_type(arg.typ)
         # TODO(wmoses,vchuravy) if a parameter is removed, it is not possible to know if it was byref or not, we will assume it is byref for now.
         # Note that getting this wrong can result in segfaults, invalid IR, or worse.
-        if arg.cc == GPUCompiler.BITS_VALUE
+        if arg.cc === GPUCompiler.BITS_VALUE
             roots = false
         end
 
-        if arg.cc == GPUCompiler.GHOST
+        if arg.cc === GPUCompiler.GHOST
             @assert roots == 0
             @assert guaranteed_const_nongen(arg.typ, world)
             if isKWCall && arg.arg_i == 2
@@ -523,7 +523,7 @@ function enzyme_custom_setup_args(
         # val will contain nothing
         ogval = val
         roots_cache = nothing
-        if arg.cc == GPUCompiler.BITS_REF
+        if arg.cc === GPUCompiler.BITS_REF
             @assert val.value_type == LLVM.PointerType(arty, Derived)
 
             if uncacheable[arg.codegen.i] != 0
@@ -715,7 +715,7 @@ function enzyme_custom_setup_args(
             siarty = LLVM.LLVMType(API.EnzymeGetShadowType(width, iarty))
 
             if mixed
-                @assert arg.cc == GPUCompiler.BITS_REF
+                @assert arg.cc === GPUCompiler.BITS_REF
             end
 
             ival = nothing
@@ -820,7 +820,7 @@ function enzyme_custom_setup_args(
                 n_shadow_roots = inline_roots_type(Ty)
                 n_primal_roots = inline_roots_type(arg.typ)
                 if n_primal_roots != 0
-                    @assert arg.cc != GPUCompiler.BITS_VALUE "Unimplemented: byval arguments with rooting on the type (but not call) not yet supported"
+                    @assert arg.cc !== GPUCompiler.BITS_VALUE "Unimplemented: byval arguments with rooting on the type (but not call) not yet supported"
                 end
 
                 sroots_ty = nothing
@@ -833,7 +833,7 @@ function enzyme_custom_setup_args(
                 T_jlvalue = LLVM.StructType(LLVMType[])
                 T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
-                if arg.cc == GPUCompiler.BITS_REF && !mixed
+                if arg.cc === GPUCompiler.BITS_REF && !mixed
                     @assert n_shadow_roots == (width + 1) * n_primal_roots
 
                     ptr_val = if !is_constant_value(gutils, op)
@@ -952,7 +952,7 @@ function enzyme_custom_setup_args(
 
                 if mixed
                     @assert !is_constant_value(gutils, op)
-                    @assert arg.cc == GPUCompiler.BITS_REF
+                    @assert arg.cc === GPUCompiler.BITS_REF
                     RefTy = arg.typ
                     if width != 1
                         RefTy = NTuple{Int(width), RefTy}

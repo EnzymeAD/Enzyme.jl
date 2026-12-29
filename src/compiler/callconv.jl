@@ -291,7 +291,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
     _, sret, returnRoots = get_return_info(RT)
     jlargs = classify_arguments(mi.specTypes, fn.function_type, sret !== nothing, returnRoots !== nothing, jit_gcstack_arg(), UInt64[], mi, world)
     for arg in jlargs
-        if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+        if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
             continue
         end
         pattrs = fn.parameter_attributes[arg.codegen.i]
