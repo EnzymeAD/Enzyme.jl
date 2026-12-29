@@ -157,4 +157,44 @@ const U0_test = [2.0]
         @test grad2 ≈ [16.0]
         @test U0_test ≈ [2.0]
     end
+
+    @testset "forward and reverse deepcopy rule edge cases" begin
+        # BatchDuplicatedNoNeed must deepcopy each batch shadow element
+        x = [1.0, 2.0]
+        dx1 = [3.0, 4.0]
+        dx2 = [5.0, 6.0]
+        res = Enzyme.autodiff(
+            Enzyme.Forward,
+            Enzyme.Const(Base.deepcopy),
+            Enzyme.BatchDuplicated,
+            Enzyme.BatchDuplicated(x, (dx1, dx2)),
+        )
+        @test res[1][1] ≈ dx1 && res[1][1] !== dx1
+        @test res[1][2] ≈ dx2 && res[1][2] !== dx2
+
+        # Const return in forward mode
+        @test Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(Base.deepcopy), Enzyme.Const, Enzyme.Const(x)) == ()
+        @test Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(Base.deepcopy), Enzyme.Const, Enzyme.Duplicated(x, dx1)) == ()
+        primal_const = Enzyme.autodiff(Enzyme.ForwardWithPrimal, Enzyme.Const(Base.deepcopy), Enzyme.Const, Enzyme.Const(x))
+        @test primal_const[1] ≈ x && primal_const[1] !== x
+        primal_dup = Enzyme.autodiff(Enzyme.ForwardWithPrimal, Enzyme.Const(Base.deepcopy), Enzyme.Const, Enzyme.Duplicated(x, dx1))
+        @test primal_dup[1] ≈ x && primal_dup[1] !== x
+
+        # Reverse rule with Const argument and Duplicated return (runtime-activity widening)
+        fc = Enzyme.Const(Base.deepcopy)
+        cfg_rev1 = EnzymeRules.RevConfig{true, true, 1, (false, false), true, false}()
+        @test EnzymeRules.reverse(cfg_rev1, fc, Enzyme.Duplicated{Vector{Float64}}, [1.0, 2.0], Enzyme.Const(x)) == (nothing,)
+
+        # Reverse rule with Active argument and Const return (width 1 and batched)
+        cfg_rev_c1 = EnzymeRules.RevConfig{false, false, 1, (false, false), false, false}()
+        cfg_rev_c2 = EnzymeRules.RevConfig{false, false, 2, (false, false), false, false}()
+        @test EnzymeRules.reverse(cfg_rev_c1, fc, Enzyme.Const{Float64}, nothing, Enzyme.Active(0.7)) == (0.0,)
+        @test EnzymeRules.reverse(cfg_rev_c2, fc, Enzyme.Const{Float64}, nothing, Enzyme.Active(0.7)) == ((0.0, 0.0),)
+
+        # Reverse rule with batched Active return and Const/Active argument
+        @test EnzymeRules.reverse(cfg_rev_c1, fc, Enzyme.Active(1.5), nothing, Enzyme.Active(0.7)) == (1.5,)
+        @test EnzymeRules.reverse(cfg_rev_c1, fc, Enzyme.Active(1.5), nothing, Enzyme.Const(0.7)) == (nothing,)
+        @test EnzymeRules.reverse(cfg_rev_c2, fc, (Enzyme.Active(1.5), Enzyme.Active(2.5)), nothing, Enzyme.Active(0.7)) == ((1.5, 2.5),)
+        @test EnzymeRules.reverse(cfg_rev_c2, fc, (Enzyme.Active(1.5), Enzyme.Active(2.5)), nothing, Enzyme.Const(0.7)) == (nothing,)
+    end
 end
