@@ -38,8 +38,12 @@ function build_env()
 end
 
 # `juliac.jl` ships in Julia 1.12; Windows builds want a compiler artifact this test does not
-# provide for.
-const CAN_RUN = VERSION >= v"1.12" && isfile(JULIAC) && !Sys.iswindows() && c_compiler() !== nothing
+# provide for. Relocating AOT `InlineABI` thunks into the image requires GPUCompiler 2.x with
+# relocatable IR support (see `Enzyme.Compiler.generating_relocatable_output`).
+const RELOCATABLE_THUNKS = Enzyme.Compiler.HAS_GPUCOMPILER_2 &&
+    Enzyme.Compiler.GPUCompiler.supports_relocatable_ir()
+const CAN_RUN = VERSION >= v"1.12" && isfile(JULIAC) && !Sys.iswindows() &&
+    c_compiler() !== nothing && RELOCATABLE_THUNKS
 
 const APP = """
 using Enzyme, LinearAlgebra
@@ -216,7 +220,7 @@ const EXPECTED = Float64[
 
 @testset "a program compiled by juliac --trim" begin
     if !CAN_RUN
-        @info "juliac test skipped" VERSION isfile(JULIAC) Sys.iswindows() c_compiler()
+        @info "juliac test skipped" VERSION isfile(JULIAC) Sys.iswindows() c_compiler() RELOCATABLE_THUNKS
     else
         mktempdir() do dir
             app = joinpath(dir, "app.jl")
@@ -227,12 +231,16 @@ const EXPECTED = Float64[
                 "JULIA_LOAD_PATH" => join([Base.active_project(), "@stdlib"], Sys.iswindows() ? ";" : ":"),
                 build_env()...,
             )
-            err = IOBuffer()
-            built = success(pipeline(build; stdout = devnull, stderr = err))
-            built || println(stderr, "juliac failed:\n", String(take!(err)))
+            build_out = IOBuffer()
+            build_err = IOBuffer()
+            built = success(pipeline(build; stdout = build_out, stderr = build_err))
+            if !built
+                println(stderr, "juliac failed:\n", String(take!(build_out)), String(take!(build_err)))
+            end
             @test built
             if built
                 out = IOBuffer()
+                err = IOBuffer()
                 ran = success(pipeline(`$exe`; stdout = out, stderr = err))
                 ran || println(stderr, "the trimmed program failed:\n", String(take!(err)))
                 @test ran
