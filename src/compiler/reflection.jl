@@ -126,6 +126,7 @@ function _enzyme_code_llvm_str(
         dump_module::Bool,
         debuginfo::Symbol,
     )::String
+    ensure_compiler_init!()
     return JuliaContext() do ctx
         entry_fn, ir = _reflect_compiled(job, second_stage)
         ts_mod = LLVM.ThreadSafeModule(ir)
@@ -179,6 +180,7 @@ enzyme_code_llvm(@nospecialize(func), @nospecialize(A), @nospecialize(types); kw
     enzyme_code_llvm(stdout, func, A, types; kwargs...)
 
 function _enzyme_code_native_str(@nospecialize(job::CompilerJob))::String
+    ensure_compiler_init!()
     return JuliaContext() do ctx
         _, mod = _reflect_compiled(job, true)
         str = String(LLVM.emit(JIT.get_tm(), mod, LLVM.CodeGenFileType.Assembly))

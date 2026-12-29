@@ -23,7 +23,10 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         if 10 <= addrspace <= 12
             return Any, true
         elseif LLVM.isopaque(Type)
-            return Core.LLVMPtr{Cvoid, Int(addrspace)}, false
+            # An opaque pointer in a tape may point to active cached values, so do
+            # not represent it as `Core.LLVMPtr{Cvoid}` (which activity analysis
+            # treats as guaranteed constant; Enzyme.jl#4330).
+            return Core.LLVMPtr{Any, Int(addrspace)}, false
         else
             e = Type.element_type
             if e isa LLVM.FunctionType

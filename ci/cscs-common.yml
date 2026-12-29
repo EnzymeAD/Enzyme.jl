@@ -25,7 +25,7 @@
       srun -n 1 $JULIA --color=yes -e '
         using Pkg
         Pkg.develop([PackageSpec(; path) for path in (".", "lib/EnzymeCore", "lib/EnzymeTestUtils")])
-        Pkg.add(PackageSpec(; name="AMDGPU", version="2.12"))
+        Pkg.add(PackageSpec(; name="AMDGPU", version="2.13"))
         Pkg.status()
         using AMDGPU
         AMDGPU.versioninfo()

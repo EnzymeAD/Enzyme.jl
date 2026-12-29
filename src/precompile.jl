@@ -5,8 +5,6 @@ using PrecompileTools: @setup_workload, @compile_workload
     f(x) = x^2
     end
 
-    Compiler.JIT.setup_globals()
-
     @compile_workload begin
         Enzyme.autodiff(Reverse, precompile_module.f, Active(2.0))
         # Reflection sits behind dynamic world-age boundaries (`invoke_compiler` /

@@ -351,7 +351,7 @@ function create_fresh_codeinfo(fn, source, world, slotnames, code)
     end
 
     ci.code = code
-    ci.ssaflags = UInt8[0x00 for i in 1:length(code)]   # Julia's native compilation pipeline (and its verifier) expects `ssaflags` to be the same length as `code`
+    ci.ssaflags = zeros(eltype(fieldtype(Core.CodeInfo, :ssaflags)), length(code))   # Julia's native compilation pipeline (and its verifier) expects `ssaflags` to be the same length as `code`
     @static if isdefined(Core, :DebugInfo)
     else
         for _ in 1:length(code)

@@ -1293,6 +1293,8 @@ end
     return v
 end
 
+const LinearArrayOrSubArray = Union{Array, SubArray{<:Any, <:Any, <:Array, <:Any, true}}
+
 @inline function override_bc_mapreduceimpl(
         f, op, A::Base.AbstractArrayOrBroadcasted,
         ifirst::Integer, ilast::Integer, blksize::Int
@@ -1575,7 +1577,7 @@ else
             )
             invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
         else
-            if interp.handler != nothing
+            if interp.handler !== nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
             end
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
@@ -1744,7 +1746,7 @@ function enzyme_abstract_call_known(
         end
 
         if f === Base.mapreduce_impl &&  length(argtypes) == 7
-            if widenconst(argtypes[4]) <: Array &&
+            if widenconst(argtypes[4]) <: LinearArrayOrSubArray &&
                     widenconst(argtypes[5]) <: Integer &&
                     widenconst(argtypes[6]) <: Integer &&
                     widenconst(argtypes[7]) <: Int
@@ -1760,7 +1762,7 @@ function enzyme_abstract_call_known(
 
         if f === Base._mapreduce &&  length(argtypes) == 5
             if widenconst(argtypes[4]) <: Base.IndexLinear &&
-                    widenconst(argtypes[5]) <: Array
+                    widenconst(argtypes[5]) <: LinearArrayOrSubArray
                 arginfo2 = ArgInfo(
                     fargs isa Nothing ? nothing :
                         [:(Enzyme.Compiler.Interpreter.override_bc_mapreduce), fargs[2:end]...],
@@ -1777,7 +1779,8 @@ function enzyme_abstract_call_known(
 
 
             if widenconst(argtypes[3]) <: Base._InitialValue &&
-                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
+                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} &&
+                    (ndims(bcty)::Int >= 2) &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
                 arginfo2 = ArgInfo(
@@ -1838,7 +1841,7 @@ function enzyme_abstract_call_known(
             end
         end
     end
-    if interp.handler != nothing
+    if interp.handler !== nothing
         return interp.handler(interp, f, arginfo, si, sv, max_methods)
     end
 

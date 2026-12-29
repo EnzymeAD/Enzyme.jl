@@ -12,21 +12,75 @@ else
 end
 
 """
-    mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref)
+    all_fields_initialized(T) -> Bool
+
+Return `true` when every field of the concrete `DataType` `T` (including fields
+of any inline non-primitive field types) is guaranteed to be initialized on any
+constructed instance of `T`, so tracked pointer fields cannot be `#undef` (null).
+"""
+function all_fields_initialized(@nospecialize(T::Type))::Bool
+    T isa DataType && Base.isconcretetype(T) || return false
+    Base.issingletontype(T) && return true
+    @static if VERSION >= v"1.11"
+        T <: GenericMemory && return false
+    end
+    fieldcount(T) > 0 || return false
+    T.name.n_uninitialized == 0 || return false
+    for i in 1:fieldcount(T)
+        ft = fieldtype(T, i)
+        if Base.allocatedinline(ft) && !Base.isprimitivetype(ft)
+            all_fields_initialized(ft) || return false
+        end
+    end
+    return true
+end
+
+function load_is_nonnull_field(inst::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    larg, _ = get_base_and_offset(inst.operands[1])
+    if isa(larg, LLVM.Argument)
+        fn = larg.parent
+        for (idx, param) in enumerate(fn.parameters)
+            param == larg || continue
+            for attr in collect(fn.parameter_attributes[idx])
+                if attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ"
+                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
+                    RT = Base.unsafe_pointer_to_objref(ptr)
+                    return RT isa DataType && !Base.issingletontype(RT) && all_fields_initialized(RT)
+                end
+            end
+            break
+        end
+    elseif !(isa(larg, LLVM.LoadInst) && larg.value_type isa LLVM.PointerType && larg.value_type.addrspace == Tracked)
+        return false
+    end
+    legal, parent_typ, pbyref = abs_typeof(larg, enzyme_ctx)
+    legal || return false
+    (pbyref == GPUCompiler.MUT_REF || pbyref == GPUCompiler.BITS_REF) || return false
+    parent_typ isa DataType && !Base.issingletontype(parent_typ) || return false
+    (!Base.ismutabletype(parent_typ) || (VERSION >= v"1.11" && parent_typ <: Array)) || return false
+    return all_fields_initialized(parent_typ)
+end
+
+"""
+    mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref, enzyme_ctx = nothing)
 
 Julia only marks a loaded pointer to a heap object as `dereferenceable` when
-it comes from a mutable struct's field; a field of an immutable struct gets no
+it comes from a mutable struct's field; a field of an immutable struct (or a
+split-roots parameter on Julia 1.12+, or a load recreated by GVN PRE) gets no
 such metadata. Enzyme's `abs_typeof` knows the exact Julia type of the loaded
 value, so if `inst` loads a tracked pointer to an object of the concrete type
-`source_typ` (`byref == MUT_REF`), mark it `dereferenceable_or_null` for that
-type's size, as Julia's codegen does in the mutable case. Whether it is also
-non-null is left to Julia's own `nonnull`, which it emits exactly when the
-field cannot be `#undef`; with both, LLVM may speculate loads through the
-pointer, which lets LICM hoist e.g. an array's `Memory` pointer out of loops
-it is not guaranteed to be loaded in, where Enzyme otherwise has to cache it
-per iteration.
+`source_typ` (`byref == MUT_REF`), mark it `dereferenceable` (plus `nonnull`)
+when the source field is guaranteed initialized, or `dereferenceable_or_null`
+otherwise. With both `nonnull` and `dereferenceable`, LLVM may speculate loads
+through the pointer, letting LICM hoist e.g. an array's `Memory` pointer out of
+loops where Enzyme otherwise has to cache it per iteration.
 """
-function mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref)::Bool
+function mark_load_dereferenceable!(
+        inst::LLVM.LoadInst,
+        @nospecialize(source_typ),
+        byref,
+        enzyme_ctx::Union{EnzymeContext, Nothing} = nothing,
+    )::Bool
     byref == GPUCompiler.MUT_REF || return false
     ty = inst.value_type
     (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return false
@@ -34,8 +88,31 @@ function mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_ty
     source_typ.layout == C_NULL && return false
     size = datatype_layoutsize(source_typ)
     size > 0 || return false
-    inst.metadata["dereferenceable_or_null"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
-    return true
+    align = Base.datatype_alignment(source_typ)
+    md = inst.metadata
+    is_nonnull = haskey(md, "nonnull") || load_is_nonnull_field(inst, enzyme_ctx)
+    changed = false
+    if align > 1 && !haskey(md, "align")
+        md["align"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(align)))])
+        changed = true
+    end
+    if is_nonnull
+        if !haskey(md, "nonnull")
+            md["nonnull"] = MDNode(LLVM.Metadata[])
+            changed = true
+        end
+        if !haskey(md, "dereferenceable")
+            if haskey(md, "dereferenceable_or_null")
+                delete!(md, "dereferenceable_or_null")
+            end
+            md["dereferenceable"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
+            changed = true
+        end
+    elseif !haskey(md, "dereferenceable") && !haskey(md, "dereferenceable_or_null")
+        md["dereferenceable_or_null"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
+        changed = true
+    end
+    return changed
 end
 
 """
@@ -53,10 +130,10 @@ function mark_loads_dereferenceable!(fn::LLVM.Function, enzyme_ctx::Union{Enzyme
     for bb in fn.blocks, inst in bb.instructions
         isa(inst, LLVM.LoadInst) || continue
         inst.value_type == T_prjlvalue || continue
-        (haskey(inst.metadata, "dereferenceable") || haskey(inst.metadata, "dereferenceable_or_null")) && continue
+        (haskey(inst.metadata, "dereferenceable") && haskey(inst.metadata, "nonnull") && haskey(inst.metadata, "align")) && continue
         legal, source_typ, byref = abs_typeof(inst, enzyme_ctx)
         legal || continue
-        changed |= mark_load_dereferenceable!(inst, source_typ, byref)
+        changed |= mark_load_dereferenceable!(inst, source_typ, byref, enzyme_ctx)
     end
     return changed
 end

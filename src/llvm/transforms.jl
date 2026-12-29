@@ -320,7 +320,7 @@ function unfold_root_phi_loads!(f::LLVM.Function)::Bool
             for u in phi.uses
                 inst = u.user
                 if isa(inst, LLVM.GetElementPtrInst) && root_block_after(inst, bb) &&
-                        inst.operands[1] == phi && all(isa(op, LLVM.ConstantInt) for op in inst.operands[2:end])
+                        inst.operands[1] == phi && all(isa(op, LLVM.ConstantInt) for op in @view inst.operands[2:end])
                     for u2 in inst.uses
                         ld = u2.user
                         if !(root_load_in(ld, inst, inst.parent, T_prjlvalue))
@@ -387,7 +387,7 @@ function unfold_root_phi_loads!(f::LLVM.Function)::Bool
                         ptr = v
                         if gep !== nothing
                             elty = gep.source_element_type
-                            inds = LLVM.Value[op for op in gep.operands[2:end]]
+                            inds = LLVM.Value[op for op in @view gep.operands[2:end]]
                             ptr = if gep.inbounds
                                 inbounds_gep!(builder, elty, v, inds)
                             else
@@ -933,10 +933,10 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                         end
                         src.metadata["enzyme_type"] = to_md(ec, ctx)
                         if EmitTypeNames[]
-                            src.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+                            src.metadata["enzymejl_source_type_$(_safe_string(world, source_typ))"] = MDNode(LLVM.Metadata[])
                         end
                         src.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
-                        mark_load_dereferenceable!(src, source_typ, byref)
+                        mark_load_dereferenceable!(src, source_typ, byref, enzyme_ctx)
 
                         @static if VERSION < v"1.11-"
                         else
@@ -1313,7 +1313,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
 
     if isa(v, LLVM.GetElementPtrInst) && all(
             x -> (isa(x, LLVM.ConstantInt) && LLVM.isnull(x)),
-            v.operands[2:end],
+            @view(v.operands[2:end]),
         )
         v2, off, skipload =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
@@ -2109,7 +2109,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                         position!(B, LLVM.after(st))
                         op1 = inst.operands[1]
                         cst = addrspacecast!(B, op1, LLVM.isopaque(op1.value_type) ? LLVM.PointerType(Derived) : LLVM.PointerType(op1.value_type.element_type))
-                        gep2 = gep!(B, st.source_element_type, cst, st.operands[2:end])
+                        gep2 = gep!(B, st.source_element_type, cst, LLVM.Value[op for op in @view st.operands[2:end]])
                         for st2 in torem
                             if isa(st2, LLVM.StoreInst)
                                 st2.operands[2] = gep2
@@ -2158,41 +2158,10 @@ function fix_decayaddr!(mod::LLVM.Module)
                 end
 
                 fop = st.operands[end]
-
-                intr = fop isa LLVM.Function ? fop.intrinsic : nothing
-
-                if intr == LLVM.Intrinsic("llvm.memcpy") ||
-                        intr == LLVM.Intrinsic("llvm.memmove") ||
-                        intr == LLVM.Intrinsic("llvm.memset")
-                    newvs = LLVM.Value[]
-                    for (i, v) in enumerate(st.arguments)
-                        if v == inst
-                            st.operands[i] = inst.operands[1]
-                            push!(newvs, inst.operands[1])
-                            continue
-                        end
-                        push!(newvs, v)
+                if is_mem_intrinsic(fop)
+                    @dispose nb = IRBuilder() begin
+                        replace_mem_intrinsic!(nb, st, inst, inst.operands[1])
                     end
-
-                    nb = IRBuilder()
-                    position!(nb, LLVM.before(st))
-                    if intr == LLVM.Intrinsic("llvm.memcpy")
-                        newi = memcpy!(nb, newvs[1], 0, newvs[2], 0, newvs[3])
-                    elseif intr == LLVM.Intrinsic("llvm.memmove")
-                        newi = memmove!(nb, newvs[1], 0, newvs[2], 0, newvs[3])
-                    else
-                        newi = memset!(nb, newvs[1], newvs[2], newvs[3], 0)
-                    end
-
-                    append!(newi.function_attributes, st.function_attributes)
-                    append!(newi.return_attributes, st.return_attributes)
-                    for i in 1:length(st.arguments)
-                        append!(newi.argument_attributes[i], st.argument_attributes[i])
-                    end
-
-                    API.EnzymeCopyMetadata(newi, st)
-
-                    erase!(st)
                     continue
                 end
 
@@ -2310,7 +2279,187 @@ function fix_decayaddr!(mod::LLVM.Module)
             erase!(inst)
         end
     end
+    decay_tracked_geps!(mod)
     return nothing
+end
+
+function is_mem_intrinsic(@nospecialize(fop::LLVM.Value))::Bool
+    fop isa LLVM.Function || return false
+    intr = fop.intrinsic
+    return intr == LLVM.Intrinsic("llvm.memcpy") ||
+        intr == LLVM.Intrinsic("llvm.memmove") ||
+        intr == LLVM.Intrinsic("llvm.memset")
+end
+
+function replace_mem_intrinsic!(
+        B::LLVM.IRBuilder,
+        st::LLVM.CallInst,
+        @nospecialize(old::LLVM.Value),
+        @nospecialize(rep::LLVM.Value),
+    )
+    intr = (st.operands[end]::LLVM.Function).intrinsic
+    args = LLVM.Value[v == old ? rep : v for v in st.arguments]
+    position!(B, LLVM.before(st))
+    newi = if intr == LLVM.Intrinsic("llvm.memcpy")
+        memcpy!(B, args[1], 0, args[2], 0, args[3])
+    elseif intr == LLVM.Intrinsic("llvm.memmove")
+        memmove!(B, args[1], 0, args[2], 0, args[3])
+    else
+        memset!(B, args[1], args[2], args[3], 0)
+    end
+    append!(newi.function_attributes, st.function_attributes)
+    append!(newi.return_attributes, st.return_attributes)
+    for i in 1:length(st.arguments)
+        append!(newi.argument_attributes[i], st.argument_attributes[i])
+    end
+    API.EnzymeCopyMetadata(newi, st)
+    erase!(st)
+    return newi
+end
+
+derived_pointer_type(@nospecialize(ty::LLVM.PointerType))::LLVM.PointerType =
+    LLVM.isopaque(ty) ? LLVM.PointerType(Derived) : LLVM.PointerType(ty.element_type, Derived)
+
+function can_decay_gep_uses(@nospecialize(val::LLVM.Value))::Bool
+    for u in val.uses
+        user = u.user
+        if user isa LLVM.LoadInst
+            continue
+        elseif user isa LLVM.StoreInst
+            # Rewriting the destination address is legal; storing a tracked interior
+            # pointer as a value is not.
+            user.operands[1] == val && return false
+            continue
+        elseif user isa LLVM.AtomicRMWInst
+            (user.operands[1] == val && user.operands[2] != val) || return false
+            continue
+        elseif user isa LLVM.AtomicCmpXchgInst
+            (user.operands[1] == val && user.operands[2] != val && user.operands[3] != val) || return false
+            continue
+        elseif user isa LLVM.GetElementPtrInst
+            (user.operands[1] == val && can_decay_gep_uses(user)) || return false
+            continue
+        elseif user isa LLVM.BitCastInst
+            ty = user.value_type
+            (ty isa LLVM.PointerType && ty.addrspace == Tracked && can_decay_gep_uses(user)) || return false
+            continue
+        elseif user isa LLVM.AddrSpaceCastInst
+            # Only casts to `Derived` can be folded away; `Derived -> 0/12` is rejected by
+            # `GCInvariantVerifierPass`.
+            ty = user.value_type
+            (ty isa LLVM.PointerType && ty.addrspace == Derived) || return false
+            continue
+        elseif user isa LLVM.CallInst
+            is_mem_intrinsic(user.operands[end]) || return false
+            args = user.arguments
+            (length(args) >= 4 && args[4] isa LLVM.ConstantInt && convert(UInt, args[4]) == 0) || return false
+            continue
+        else
+            return false
+        end
+    end
+    return true
+end
+
+function rebuild_gep!(B::LLVM.IRBuilder, gep::LLVM.GetElementPtrInst, @nospecialize(base::LLVM.Value))::LLVM.Value
+    idxs = LLVM.Value[gep.operands[i] for i in 2:length(gep.operands)]
+    new_gep = if LLVM.API.LLVMIsInBounds(gep) != 0
+        inbounds_gep!(B, gep.source_element_type, base, idxs, gep.name)
+    else
+        gep!(B, gep.source_element_type, base, idxs, gep.name)
+    end
+    API.EnzymeCopyMetadata(new_gep, gep)
+    return new_gep
+end
+
+function rewrite_decayed_users!(
+        B::LLVM.IRBuilder,
+        @nospecialize(old::LLVM.Value),
+        @nospecialize(rep::LLVM.Value),
+        erased::Set{LLVM.Instruction},
+    )
+    seen = Set{LLVM.Value}()
+    users = LLVM.Instruction[]
+    for u in old.uses
+        user = u.user
+        if user isa LLVM.Instruction && !(user in seen)
+            push!(seen, user)
+            push!(users, user)
+        end
+    end
+    for user in users
+        if user isa LLVM.LoadInst || user isa LLVM.AtomicRMWInst || user isa LLVM.AtomicCmpXchgInst
+            user.operands[1] = rep
+        elseif user isa LLVM.StoreInst
+            user.operands[2] = rep
+        elseif user isa LLVM.GetElementPtrInst
+            position!(B, LLVM.before(user))
+            new_gep = rebuild_gep!(B, user, rep)
+            rewrite_decayed_users!(B, user, new_gep, erased)
+            push!(erased, user)
+            erase!(user)
+        elseif user isa LLVM.BitCastInst
+            position!(B, LLVM.before(user))
+            new_bc = bitcast!(B, rep, derived_pointer_type(user.value_type::LLVM.PointerType), user.name)
+            API.EnzymeCopyMetadata(new_bc, user)
+            rewrite_decayed_users!(B, user, new_bc, erased)
+            push!(erased, user)
+            erase!(user)
+        elseif user isa LLVM.AddrSpaceCastInst
+            dst_ty = user.value_type::LLVM.PointerType
+            position!(B, LLVM.before(user))
+            replacement = rep.value_type == dst_ty ? rep : bitcast!(B, rep, dst_ty)
+            replace_uses!(user, replacement)
+            push!(erased, user)
+            erase!(user)
+        elseif user isa LLVM.CallInst
+            push!(erased, user)
+            replace_mem_intrinsic!(B, user, old, rep)
+        end
+    end
+    return nothing
+end
+
+# Julia's strong `GCInvariantVerifierPass` forbids `getelementptr` directly on a GC-tracked
+# (`addrspace(10)`) pointer, and at `-O0` an un-decayed interior tracked pointer can be
+# mistakenly rooted as a GC object by `LateLowerGCFrame`. Decay each tracked GEP base to
+# `Derived` (`addrspace(11)`) first and rewrite its users accordingly.
+function decay_tracked_geps!(mod::LLVM.Module)::Bool
+    changed = false
+    @dispose B = IRBuilder() begin
+        for f in mod.functions
+            geps = LLVM.GetElementPtrInst[]
+            for bb in f.blocks, inst in bb.instructions
+                if inst isa LLVM.GetElementPtrInst
+                    pty = inst.operands[1].value_type
+                    if pty isa LLVM.PointerType && pty.addrspace == Tracked
+                        push!(geps, inst)
+                    end
+                end
+            end
+            isempty(geps) && continue
+            erased = Set{LLVM.Instruction}()
+            for gep in geps
+                gep in erased && continue
+                if isempty(gep.uses)
+                    push!(erased, gep)
+                    erase!(gep)
+                    changed = true
+                    continue
+                end
+                can_decay_gep_uses(gep) || continue
+                position!(B, LLVM.before(gep))
+                base = gep.operands[1]
+                decayed = addrspacecast!(B, base, derived_pointer_type(base.value_type::LLVM.PointerType))
+                new_gep = rebuild_gep!(B, gep, decayed)
+                rewrite_decayed_users!(B, gep, new_gep, erased)
+                push!(erased, gep)
+                erase!(gep)
+                changed = true
+            end
+        end
+    end
+    return changed
 end
 
 function pre_attr!(mod::LLVM.Module, run_attr)
@@ -2445,7 +2594,7 @@ function gep_path(gty::LLVM.LLVMType, path::Vector{Cuint}, gep::LLVM.GetElementP
         end
         push!(path, 0)
     end
-    for v in gep.operands[3:end]
+    for v in @view gep.operands[3:end]
         idx = convert(Int64, v)
         0 <= idx <= typemax(Cuint) || return nothing
         push!(path, Cuint(idx))
@@ -2501,7 +2650,7 @@ function prop_global!(g::LLVM.GlobalVariable)
             continue
         end
         if isa(var, LLVM.GetElementPtrInst)
-            if all(isa(v, LLVM.ConstantInt) for v in var.operands[2:end])
+            if all(isa(v, LLVM.ConstantInt) for v in @view var.operands[2:end])
                 if LLVM.isnull(var.operands[2])
                     newpath = gep_path(g.global_value_type, path, var)
                     if newpath !== nothing
