@@ -154,10 +154,12 @@ struct UnrootedPhiArg
     flag::Bool
 end
 
+@noinline _box_copy(@nospecialize(x)) = x
+
 @noinline function unrooted_phi_sum(s::UnrootedPhiArg, n::Int)
     acc = 0.0
     for i in 1:n
-        t = s.flag ? deepcopy(s) : s
+        t = s.flag ? _box_copy(s)::UnrootedPhiArg : s
         acc += t.x
     end
     return acc + 2 * s.x

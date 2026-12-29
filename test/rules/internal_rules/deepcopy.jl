@@ -197,4 +197,142 @@ const U0_test = [2.0]
         @test EnzymeRules.reverse(cfg_rev_c2, fc, (Enzyme.Active(1.5), Enzyme.Active(2.5)), nothing, Enzyme.Active(0.7)) == ((1.5, 2.5),)
         @test EnzymeRules.reverse(cfg_rev_c2, fc, (Enzyme.Active(1.5), Enzyme.Active(2.5)), nothing, Enzyme.Const(0.7)) == (nothing,)
     end
+
+    @testset "isbitstype and isbitsunion deepcopy (issue #4451)" begin
+        struct BitsPair
+            x::Float64
+            k::Int
+        end
+
+        f_plain(p) = p[1]
+        f_scalar(p) = deepcopy(p[1])
+        f_tuple(p) = deepcopy((p[1], 1))[1]
+        f_struct(p) = deepcopy(BitsPair(p[1], 3)).x
+        f_union(c::Bool, p) = deepcopy(c ? p[1] : 1)::Float64
+        f_const_use(p) = (x = deepcopy(p[1]); x > 0 ? p[1] * 2.0 : p[1] * 3.0)
+        f_vararg(args...) = deepcopy(args...)
+
+        function check_zero_alloc()
+            p = [0.7]
+            dp = [0.0]
+            d = Duplicated(p, dp)
+            d_fwd = Duplicated(p, [1.0])
+
+            # Warmup
+            autodiff(Reverse, Const(f_scalar), Active, d)
+            autodiff(ReverseWithPrimal, Const(f_plain), Active, d)
+            autodiff(ReverseWithPrimal, Const(f_scalar), Active, d)
+            autodiff(Forward, Const(f_scalar), Duplicated, d_fwd)
+            autodiff(ForwardWithPrimal, Const(f_scalar), Duplicated, d_fwd)
+            autodiff(set_runtime_activity(Reverse), Const(f_scalar), Active, d)
+            autodiff(set_runtime_activity(Forward), Const(f_scalar), Duplicated, d_fwd)
+            autodiff(Reverse, Const(f_tuple), Active, d)
+            autodiff(Reverse, Const(f_struct), Active, d)
+            autodiff(Reverse, Const(f_union), Active, Const(true), d)
+
+            dp .= 0
+            @test (@allocated autodiff(Reverse, Const(f_scalar), Active, d)) == 0
+            @test dp ≈ [1.0]
+
+            dp .= 0
+            plain_rwp = @allocated autodiff(ReverseWithPrimal, Const(f_plain), Active, d)
+            dp .= 0
+            @test (@allocated autodiff(ReverseWithPrimal, Const(f_scalar), Active, d)) <= plain_rwp
+            @test dp ≈ [1.0]
+
+            @test autodiff(Forward, Const(f_scalar), Duplicated, d_fwd) == (1.0,)
+            @test (@allocated autodiff(Forward, Const(f_scalar), Duplicated, d_fwd)) == 0
+
+            @test autodiff(ForwardWithPrimal, Const(f_scalar), Duplicated, d_fwd) == (1.0, 0.7)
+            @test (@allocated autodiff(ForwardWithPrimal, Const(f_scalar), Duplicated, d_fwd)) == 0
+
+            dp .= 0
+            @test (@allocated autodiff(set_runtime_activity(Reverse), Const(f_scalar), Active, d)) == 0
+            @test dp ≈ [1.0]
+
+            @test autodiff(set_runtime_activity(Forward), Const(f_scalar), Duplicated, d_fwd) == (1.0,)
+            @test (@allocated autodiff(set_runtime_activity(Forward), Const(f_scalar), Duplicated, d_fwd)) == 0
+
+            dp .= 0
+            @test (@allocated autodiff(Reverse, Const(f_tuple), Active, d)) == 0
+            @test dp ≈ [1.0]
+
+            dp .= 0
+            @test (@allocated autodiff(Reverse, Const(f_struct), Active, d)) == 0
+            @test dp ≈ [1.0]
+
+            dp .= 0
+            @test (@allocated autodiff(Reverse, Const(f_union), Active, Const(true), d)) == 0
+            @test dp ≈ [1.0]
+
+            return nothing
+        end
+        check_zero_alloc()
+
+        # Const-used deepcopy, batched modes, top-level deepcopy, vararg splat
+        p = [0.7]
+        dp = [0.0]
+        autodiff(Reverse, Const(f_const_use), Active, Duplicated(p, dp))
+        @test dp ≈ [2.0]
+        @test autodiff(Forward, Const(f_const_use), Duplicated, Duplicated(p, [1.0])) == (2.0,)
+
+        dp1, dp2 = [0.0], [0.0]
+        autodiff(Reverse, Const(f_scalar), Active, BatchDuplicated(p, (dp1, dp2)))
+        @test dp1 ≈ [1.0] && dp2 ≈ [1.0]
+        @test autodiff(Forward, Const(f_scalar), BatchDuplicated, BatchDuplicated(p, ([1.0], [2.0]))) == ((var"1" = 1.0, var"2" = 2.0),)
+
+        @test autodiff(Reverse, Const(Base.deepcopy), Active, Active(0.7)) == ((1.0,),)
+        @test autodiff(Forward, Const(Base.deepcopy), Duplicated, Duplicated(0.7, 1.0)) == (1.0,)
+        @test autodiff(Forward, Const(Base.deepcopy), Duplicated, Const(0.7)) == (0.0,)
+
+        @test autodiff(Reverse, Const(f_vararg), Active, Active(0.7)) == ((1.0,),)
+
+        # Mixed bits + non-bits union still uses the deepcopy rule
+        f_mixed_union(c::Bool, p) = c ? deepcopy(c ? p[1] : p)::Float64 : sum(deepcopy(c ? p[1] : p)::Vector{Float64})
+        dp .= 0
+        autodiff(Reverse, Const(f_mixed_union), Active, Const(false), Duplicated(p, dp))
+        @test dp ≈ [1.0]
+
+        # Custom user EnzymeRules on Base.deepcopy for an isbitstype are still honoured
+        struct CustomRuleBits
+            x::Float64
+        end
+        function EnzymeRules.augmented_primal(
+                cfg::EnzymeRules.RevConfig,
+                ::Const{typeof(Base.deepcopy)},
+                ::Type{RT},
+                x::Active{CustomRuleBits},
+            ) where {RT}
+            primal = EnzymeRules.needs_primal(cfg) ? x.val : nothing
+            return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+        end
+        function EnzymeRules.reverse(
+                cfg::EnzymeRules.RevConfig,
+                ::Const{typeof(Base.deepcopy)},
+                dret::Active{CustomRuleBits},
+                tape,
+                x::Active{CustomRuleBits},
+            )
+            return (CustomRuleBits(7.0 * dret.val.x),)
+        end
+        function EnzymeRules.forward(
+                cfg::EnzymeRules.FwdConfig,
+                ::Const{typeof(Base.deepcopy)},
+                RT::Type{<:Duplicated},
+                x::Duplicated{CustomRuleBits},
+            )
+            return EnzymeRules.forward_rule_return_type(cfg, RT)(x.val, CustomRuleBits(7.0 * x.dval.x))
+        end
+        function EnzymeRules.forward(
+                cfg::EnzymeRules.FwdConfig,
+                ::Const{typeof(Base.deepcopy)},
+                ::Type{<:DuplicatedNoNeed},
+                x::Duplicated{CustomRuleBits},
+            )
+            return CustomRuleBits(7.0 * x.dval.x)
+        end
+        f_custom_rule(x) = deepcopy(CustomRuleBits(x)).x
+        @test autodiff(Reverse, Const(f_custom_rule), Active, Active(0.7)) == ((7.0,),)
+        @test autodiff(Forward, Const(f_custom_rule), Duplicated, Duplicated(0.7, 1.0)) == (7.0,)
+    end
 end
