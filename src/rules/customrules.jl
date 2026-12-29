@@ -953,22 +953,25 @@ function enzyme_custom_setup_args(
                 if mixed
                     @assert !is_constant_value(gutils, op)
                     @assert arg.cc == GPUCompiler.BITS_REF
-                    RefTy = arg.typ
-                    if width != 1
-                        RefTy = NTuple{Int(width), RefTy}
+                    # The rule gets a `MixedDuplicated{T}` with one `Base.RefValue{T}`, or a
+                    # `BatchMixedDuplicated{T, width}` with `width` boxes of type `Base.RefValue{T}`.
+                    # Each box is one GC root after the roots of the primal value.
+                    if n_shadow_roots != 0
+                        @assert n_shadow_roots == n_primal_roots + width
                     end
-                    llrty = convert(LLVMType, RefTy)
-                    RefTy = Base.RefValue{RefTy}
-                    refal0 = refal = emit_allocobj!(B, RefTy, "mixed")
-                    refal = bitcast!(
-                        B,
-                        refal,
-                        LLVM.PointerType(llrty, refal.value_type.addrspace),
-                    )
+                    llrty = convert(LLVMType, arg.typ)
+                    RefTy = Base.RefValue{arg.typ}
 
                     ptr_val = ival
-                    ival = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, llrty)))
+                    ival = (width == 1) ? nothing : UndefValue(siarty)
                     for idx in 1:width
+                        refal0 = emit_allocobj!(B, RefTy, "mixed")
+                        refal = bitcast!(
+                            B,
+                            refal0,
+                            LLVM.PointerType(llrty, refal0.value_type.addrspace),
+                        )
+
                         ev = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
                         ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
                         ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
@@ -976,29 +979,25 @@ function enzyme_custom_setup_args(
                             sroots = (width == 1) ? roots_ival : extract_value!(B, roots_ival, idx - 1)
                             ld = recombine_value!(B, ld, sroots)
                         end
-                        ival = (width == 1) ? ld : insert_value!(B, ival, ld, idx - 1)
+                        store!(B, ld, refal)
+                        emit_writebarrier!(B, get_julia_inner_types(B, refal0, ld))
+
+                        if n_shadow_roots != 0
+                            rptr = inbounds_gep!(
+                                B,
+                                sroots_ty,
+                                shadow_roots,
+                                [
+                                    LLVM.ConstantInt(LLVM.IntType(64), 0),
+                                    LLVM.ConstantInt(LLVM.IntType(32), n_primal_roots + idx - 1),
+                                ]
+                            )
+                            store!(B, refal0, rptr)
+                        end
+
+                        ival = (width == 1) ? refal0 : insert_value!(B, ival, refal0, idx - 1)
+                        push!(mixeds, (ev, arg.typ, refal))
                     end
-                    store!(B, ival, refal)
-
-                    emit_writebarrier!(B, get_julia_inner_types(B, refal0, ival))
-
-                    if n_shadow_roots != 0
-                        @assert n_shadow_roots == n_primal_roots + 1
-
-                        rptr = inbounds_gep!(
-                            B,
-                            LLVM.ArrayType(T_prjlvalue, n_primal_roots),
-                            shadow_roots,
-                            [
-                                LLVM.ConstantInt(LLVM.IntType(64), 0),
-                                LLVM.ConstantInt(LLVM.IntType(32), n_shadow_roots - 1),
-                            ]
-                        )
-                        store!(B, refal0, rptr)
-                    end
-
-                    ival = refal0
-                    push!(mixeds, (ptr_val, arg.typ, refal))
                 end
 
                 @assert ival !== nothing
@@ -3294,18 +3293,10 @@ function enzyme_custom_common_rev(
             idx += 1
         end
 
+        # Each entry is one lane: copy the box of the rule back to the shadow of that lane.
         for (ptr_val, argTyp, refal) in mixeds
-            RefTy = argTyp
-            if width != 1
-                RefTy = NTuple{Int(width), RefTy}
-            end
-            curs = load!(B, convert(LLVMType, RefTy), refal, "rules_mixed_prestore")
-
-            for idx in 1:width
-                evp = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
-                evcur = (width == 1) ? curs : extract_value!(B, curs, idx - 1)
-                store_nonjl_types!(B, evcur, evp)
-            end
+            cur = load!(B, convert(LLVMType, argTyp), refal, "rules_mixed_prestore")
+            store_nonjl_types!(B, cur, ptr_val)
         end
     end
 
