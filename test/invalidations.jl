@@ -1098,4 +1098,69 @@ end
     @test ok
 end
 
+@testset "@record_dep hooks do not invalidate active_reg_inner" begin
+    code = raw"""
+        import Enzyme
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        specs = [
+            "active_reg_inner" => (
+                Enzyme.Compiler.active_reg_inner,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+            "active_reg_recur" => (
+                Enzyme.Compiler.active_reg_recur,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeDevicePtr{T} end
+        Base.eltype(::Type{FakeDevicePtr{T}}) where {T} = T
+        Enzyme.Compiler.active_reg_nothrow(FakeDevicePtr{Float64}) === Enzyme.Compiler.AnyState ||
+            error("expected AnyState before is_mutable_array extension")
+        Enzyme.Compiler.active_reg_nothrow(Float64) === Enzyme.Compiler.ActiveState ||
+            error("expected ActiveState for Float64")
+
+        Enzyme.Compiler.is_mutable_array(::Type{<:FakeDevicePtr}) = true
+
+        struct FakeInactiveType end
+        Enzyme.EnzymeRules.inactive_type(::Type{FakeInactiveType}) = true
+
+        Enzyme.Compiler.active_reg_nothrow(FakeDevicePtr{Float64}) === Enzyme.Compiler.DupState ||
+            error("expected DupState after is_mutable_array extension")
+        Enzyme.Compiler.active_reg_nothrow(FakeInactiveType) === Enzyme.Compiler.AnyState ||
+            error("expected AnyState after inactive_type extension")
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
