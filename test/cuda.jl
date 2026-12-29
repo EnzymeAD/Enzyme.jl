@@ -563,6 +563,42 @@ end
         @test refcount(dx) == 1
         @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
     end
+
+    @testset "constant with runtime activity (#3370)" begin
+        c = CUDA.ones(Float64, 4)
+        x = CUDA.ones(Float64, 2)
+        dx = CUDA.zeros(Float64, 2)
+        f(p) = sum(reshape(p.c, 2, :)) * sum(p.x)
+        autodiff(set_runtime_activity(Reverse), f, Active, Duplicated((; c, x), (; c, x = dx)))
+        GC.gc(true)
+        CUDA.reclaim()
+        @test refcount(c) == 1
+
+        c2 = CUDA.ones(Float64, 4)
+        g(a, b) = a * sum(reshape(b, 2, :))
+        autodiff(set_runtime_activity(Reverse), g, Active, Active(2.0), Const(c2))
+        GC.gc(true)
+        CUDA.reclaim()
+        @test refcount(c2) == 1
+    end
+
+    @testset "unsafe_free! in forward and reverse mode" begin
+        function free_view(a)
+            v = reshape(a, 2, :)
+            s = sum(v)
+            CUDA.unsafe_free!(v)
+            return s
+        end
+
+        x = CUDA.ones(Float64, 4)
+        dx = CUDA.zeros(Float64, 4)
+        autodiff(Reverse, free_view, Active, Duplicated(x, dx))
+        @test Array(dx) == ones(4)
+        GC.gc(true)
+        CUDA.reclaim()
+        @test refcount(x) == 1
+        @test refcount(dx) == 1
+    end
 end
 
 # Errors in differentiated device code are reported by throw site (#4154).

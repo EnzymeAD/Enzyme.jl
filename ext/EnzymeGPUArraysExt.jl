@@ -342,53 +342,312 @@ function EnzymeRules.reverse(
     return (nothing, nothing, nothing)
 end
 
-# GPUArrays counts the arrays that share a buffer in `rc.count`, a `Threads.Atomic{Int}`.
-# That type is inactive, so the `retain` done by `view` and `reshape` (through
-# `copy(::DataRef)`) updates only the primal count. The shadow array that the view makes
-# still gets the finalizer (see the rule for `Base.finalizer`), and that finalizer releases
-# the shadow buffer. Retain the shadow buffer too, else it is freed while still in use.
-_retain_shadow(::Const) = nothing
-function _retain_shadow(rc::Duplicated)
-    rc.dval !== rc.val && GPUArrays.retain(rc.dval)
-    return nothing
+#=
+Ownership and reference-counting rules for `GPUArrays.DataRef` and
+`AbstractGPUArray` allocations.
+
+`GPUArrays` tracks shared device buffers with `RefCounted{D}`, whose
+`count::Threads.Atomic{Int}` is inactive (`guaranteed_const`), and per-array
+`DataRef{D}(rc, freed, cached)` handles released by `unsafe_free!` (both from
+GC finalizers and synchronously for temporary buffers). Differentiating through
+those internals fails in three ways:
+
+1. `DataRef(finalizer, ref)` shares the inactive `Threads.Atomic{Int}(1)`
+   across primal and shadow `RefCounted`s (double-free on GC), and backends
+   without an `(::UndefInitializer, ...)` rule (e.g. `JLArray`, `oneArray`) can
+   even share the backing buffer when it is `Vector{UInt8}`.
+2. `copy(::DataRef)` (used by `view`, `reshape`, `reinterpret`) only increments
+   the primal refcount, while shadow arrays still get finalizers. Intercepting
+   `copy(::DataRef)` rather than `GPUArrays.retain` lets us match `retain`
+   1-to-1 with every `DataRef` actually constructed (`needs_primal` /
+   `needs_shadow` / `width`), covering `Duplicated`, `BatchDuplicated`,
+   runtime-aliased `Duplicated(c, c)`, and statically `Const(c)` under
+   `set_runtime_activity`.
+3. `unsafe_free!` mirrors `freed = true` to the shadow `DataRef` without
+   releasing its `RefCounted` (permanent leak in forward mode) and frees
+   buffers before the reverse pass runs (use-after-free in reverse mode).
+=#
+
+@inline function _fwd_return(config, primal, shadow)
+    return if needs_primal(config) && needs_shadow(config)
+        width(config) == 1 ? Duplicated(primal, shadow) : BatchDuplicated(primal, shadow)
+    elseif needs_shadow(config)
+        shadow
+    elseif needs_primal(config)
+        primal
+    else
+        nothing
+    end
 end
-function _retain_shadow(rc::BatchDuplicated)
-    for drc in rc.dval
-        drc !== rc.val && GPUArrays.retain(drc)
+
+@inline function _check_const_dataref(config, ref::Const, op::String)
+    if needs_shadow(config) && !EnzymeRules.runtime_activity(config)
+        throw(
+            Enzyme.Compiler.EnzymeRuntimeActivityError{String, Nothing, Nothing}(
+                "Cannot create an active shadow from a constant GPU array in `$op` without runtime activity.",
+                nothing,
+                nothing,
+            ),
+        )
     end
     return nothing
+end
+@inline _check_const_dataref(config, ::Annotation, ::String) = nothing
+
+## `Base.copy(::DataRef)`
+
+@inline _copy_dataref_lane(ref::Const, ::Val{N}, ::Int) where {N} = copy(ref.val)
+@inline _copy_dataref_lane(ref::Annotation, ::Val{N}, i::Int) where {N} =
+    copy(_bget(ref.dval, Val(N), i))
+
+@inline function _copy_dataref_shadows(config, ref)
+    needs_shadow(config) || return nothing
+    N = width(config)
+    N == 1 && return _copy_dataref_lane(ref, Val(1), 1)
+    return ntuple(Val(N)) do i
+        Base.@_inline_meta
+        _copy_dataref_lane(ref, Val(N), i)
+    end
 end
 
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
-        func::Const{typeof(GPUArrays.retain)},
-        ::Type{<:Const},
-        rc::Annotation{<:GPUArrays.RefCounted},
-    )
-    func.val(rc.val)
-    _retain_shadow(rc)
-    return nothing
+        ::Const{typeof(Base.copy)},
+        ::Type{RT},
+        ref::Annotation{<:GPUArrays.DataRef},
+    ) where {RT}
+    _check_const_dataref(config, ref, "copy(::GPUArrays.DataRef)")
+    primal = needs_primal(config) ? copy(ref.val) : nothing
+    shadow = _copy_dataref_shadows(config, ref)
+    return _fwd_return(config, primal, shadow)
 end
 
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
-        func::Const{typeof(GPUArrays.retain)},
+        ::Const{typeof(Base.copy)},
+        ::Type{RT},
+        ref::Annotation{<:GPUArrays.DataRef},
+    ) where {RT}
+    _check_const_dataref(config, ref, "copy(::GPUArrays.DataRef)")
+    primal = needs_primal(config) ? copy(ref.val) : nothing
+    shadow = _copy_dataref_shadows(config, ref)
+    return EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(Base.copy)},
+        ::Type{RT},
+        tape,
+        ref::Annotation{<:GPUArrays.DataRef},
+    ) where {RT}
+    return (nothing,)
+end
+
+## `GPUArrays.DataRef(finalizer, ref)`
+
+@inline function _dataref_shadow(config, fin, primal, ref::Const)
+    N = width(config)
+    if N == 1
+        return needs_primal(config) ? copy(primal) : GPUArrays.DataRef(fin, ref.val)
+    end
+    base = needs_primal(config) ? primal : GPUArrays.DataRef(fin, ref.val)
+    return ntuple(Val(N)) do i
+        Base.@_inline_meta
+        (!needs_primal(config) && i == 1) ? base : copy(base)
+    end
+end
+
+@inline function _dataref_shadow(config, fin, primal, ref::Annotation{D}) where {D}
+    N = width(config)
+    need_p = needs_primal(config) && !(ref isa DuplicatedNoNeed || ref isa BatchDuplicatedNoNeed)
+    if N == 1
+        return (need_p && ref.dval === ref.val) ? copy(primal) : GPUArrays.DataRef(fin, ref.dval)
+    end
+    dvals = ref.dval
+    DR = isconcretetype(D) ? GPUArrays.DataRef{D} : GPUArrays.DataRef
+    out = Vector{DR}(undef, N)
+    @inbounds for i in 1:N
+        dref = dvals[i]
+        if need_p && dref === ref.val
+            out[i] = copy(primal)
+        else
+            found = 0
+            for j in 1:(i - 1)
+                if dvals[j] === dref
+                    found = j
+                    break
+                end
+            end
+            out[i] = found > 0 ? copy(out[found]) : GPUArrays.DataRef(fin, dref)
+        end
+    end
+    return ntuple(Val(N)) do i
+        Base.@_inline_meta
+        @inbounds out[i]
+    end
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        ::Const{Type{GPUArrays.DataRef}},
+        ::Type{RT},
+        fin::Annotation,
+        ref::Annotation,
+    ) where {RT}
+    _check_const_dataref(config, ref, "GPUArrays.DataRef")
+    primal = needs_primal(config) ? GPUArrays.DataRef(fin.val, ref.val) : nothing
+    shadow = needs_shadow(config) ? _dataref_shadow(config, fin.val, primal, ref) : nothing
+    return _fwd_return(config, primal, shadow)
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        ::Const{Type{GPUArrays.DataRef}},
+        ::Type{RT},
+        fin::Annotation,
+        ref::Annotation,
+    ) where {RT}
+    _check_const_dataref(config, ref, "GPUArrays.DataRef")
+    primal = needs_primal(config) ? GPUArrays.DataRef(fin.val, ref.val) : nothing
+    shadow = needs_shadow(config) ? _dataref_shadow(config, fin.val, primal, ref) : nothing
+    return EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{Type{GPUArrays.DataRef}},
+        ::Type{RT},
+        tape,
+        fin::Annotation,
+        ref::Annotation,
+    ) where {RT}
+    dfin = if fin isa Active
+        N = width(config)
+        N == 1 ? Enzyme.make_zero(fin.val) : ntuple(_ -> Enzyme.make_zero(fin.val), Val(N))
+    else
+        nothing
+    end
+    return (dfin, nothing)
+end
+
+## `GPUArrays.unsafe_free!`
+
+const _Freeable = @static if isdefined(GPUArrays, :AbstractGPUSparseArray)
+    Union{GPUArrays.DataRef, AbstractGPUArray, GPUArrays.AbstractGPUSparseArray}
+else
+    Union{GPUArrays.DataRef, AbstractGPUArray}
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(GPUArrays.unsafe_free!)},
         ::Type{<:Const},
-        rc::Annotation{<:GPUArrays.RefCounted},
+        x::Annotation{<:_Freeable},
     )
-    func.val(rc.val)
-    _retain_shadow(rc)
+    if !(x isa DuplicatedNoNeed || x isa BatchDuplicatedNoNeed)
+        func.val(x.val)
+    end
+    if x isa Duplicated || x isa DuplicatedNoNeed
+        func.val(x.dval)
+    elseif x isa BatchDuplicated || x isa BatchDuplicatedNoNeed
+        foreach(func.val, x.dval)
+    end
+    return nothing
+end
+
+# In reverse mode, do not early-free primal or shadow buffers during the forward
+# pass: the reverse pass may read a taped primal or accumulate into the shadow.
+# GC finalizers will release both once forward and reverse finish.
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(GPUArrays.unsafe_free!)},
+        ::Type{<:Const},
+        x::Annotation{<:_Freeable},
+    )
     return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
 end
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
-        func::Const{typeof(GPUArrays.retain)},
+        func::Const{typeof(GPUArrays.unsafe_free!)},
         ::Type{<:Const},
         tape,
-        rc::Annotation{<:GPUArrays.RefCounted},
+        x::Annotation{<:_Freeable},
     )
     return (nothing,)
+end
+
+## `AbstractGPUArray(::UndefInitializer, ...)`
+
+# Bytewise zeroing matches CPU shadow allocations and works for arbitrary
+# `isbits` element types (including structs mixing floats with integers).
+@inline function _zeroed_gpu_shadow(ctor, uval, primargs)
+    shadow = ctor(uval, primargs...)
+    T = eltype(shadow)
+    if isbitstype(T) && sizeof(T) > 0 && !isempty(shadow)
+        v = vec(shadow)
+        bytes = reinterpret(UInt8, v)
+        fill!(bytes, 0x00)
+        bytes isa AbstractGPUArray && bytes !== v && bytes !== shadow && GPUArrays.unsafe_free!(bytes)
+        v isa AbstractGPUArray && v !== shadow && GPUArrays.unsafe_free!(v)
+    end
+    return shadow
+end
+
+@inline function _zeroed_gpu_shadows(config, ofn, uval, primargs)
+    needs_shadow(config) || return nothing
+    N = width(config)
+    N == 1 && return _zeroed_gpu_shadow(ofn.val, uval.val, primargs)
+    return ntuple(Val(N)) do _
+        Base.@_inline_meta
+        _zeroed_gpu_shadow(ofn.val, uval.val, primargs)
+    end
+end
+
+# Keep `config` untyped and `args...` varargs to avoid method ambiguities with
+# backend-specific rules (e.g. `CUDACore`, `AMDGPU`, `Metal`).
+function EnzymeRules.forward(
+        config,
+        ofn::Const{<:Type{AT}},
+        ::Type{RT},
+        uval::Annotation{UndefInitializer},
+        args...,
+    ) where {AT <: AbstractGPUArray, RT}
+    primargs = map(arg -> arg.val, args)
+    primal = needs_primal(config) ? ofn.val(uval.val, primargs...) : nothing
+    shadow = _zeroed_gpu_shadows(config, ofn, uval, primargs)
+    return _fwd_return(config, primal, shadow)
+end
+
+function EnzymeRules.augmented_primal(
+        config,
+        ofn::Const{<:Type{AT}},
+        ::Type{RT},
+        uval::Annotation{UndefInitializer},
+        args...,
+    ) where {AT <: AbstractGPUArray, RT}
+    primargs = map(arg -> arg.val, args)
+    primal = needs_primal(config) ? ofn.val(uval.val, primargs...) : nothing
+    shadow = _zeroed_gpu_shadows(config, ofn, uval, primargs)
+    return EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+end
+
+function EnzymeRules.reverse(
+        config,
+        ofn::Const{<:Type{AT}},
+        ::Type{RT},
+        tape,
+        uval::Annotation{UndefInitializer},
+        args::Vararg{Annotation, N},
+    ) where {AT <: AbstractGPUArray, RT, N}
+    return ntuple(_ -> nothing, Val(N + 1))
+end
+
+function EnzymeRules.noalias(
+        ::Type{AT}, ::UndefInitializer, args...
+    ) where {AT <: AbstractGPUArray}
+    return nothing
 end
 
 end # module
