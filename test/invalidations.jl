@@ -668,12 +668,12 @@ end
         Base.cconvert(::Type{Cstring}, ::FakeString) = Cstring(C_NULL)
 
         invalidated = [
-            "$name (cconvert)" for (name, (f, types)) in vcat(llvmbc_specs, validation_specs) if !isvalid_code(f, types)
+            "$name (cconvert)" for (name, (f, types)) in vcat(llvmbc_specs, sret_sizeof_specs, validation_specs) if !isvalid_code(f, types)
         ]
 
         Base.thisind(::FakeString, i::Int) = i
 
-        for (name, (f, types)) in llvmbc_specs
+        for (name, (f, types)) in vcat(llvmbc_specs, sret_sizeof_specs)
             isvalid_code(f, types) || push!(invalidated, "$name (thisind)")
         end
         if isvalid_code(bt_probe...)
