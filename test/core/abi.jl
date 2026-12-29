@@ -757,3 +757,78 @@ end
     @test Enzyme.Compiler.get_return_info(Tuple{Vararg{Any, N}} where {N}) == (Any, nothing, nothing)
     @test Enzyme.Compiler.get_return_info(Tuple{Vector{T}, T} where {T}) == (Any, nothing, nothing)
 end
+
+@testset "ReverseSplitWithPrimal non-concrete inferred return unboxing" begin
+    # Non-concrete inferred return (`Any`) returning a boxed concrete `Vector{Float64}`:
+    # `create_abi_wrapper` must keep the boxed `jl_value_t*` without attempting `convert(LLVMType, Vector{Float64})`.
+    f_vec(x) = Base.inferencebarrier(Float64[x[1]^2, x[2]^2, x[3]^2])
+
+    x = [2.0, 3.0, 4.0]
+    dx = zeros(3)
+    fwd1, rev1 = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_vec)},
+        Duplicated{Vector{Float64}},
+        Duplicated{Vector{Float64}},
+    )
+    tape1, primal1, shadow1 = fwd1(Const(f_vec), Duplicated(x, dx))
+    @test primal1 == [4.0, 9.0, 16.0]
+    shadow1 .= [1.0, 2.0, 3.0]
+    rev1(Const(f_vec), Duplicated(x, dx), tape1)
+    @test dx ≈ [4.0, 12.0, 24.0]
+
+    dx1, dx2 = zeros(3), zeros(3)
+    fwd2, rev2 = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    tape2, primal2, shadow2 = fwd2(Const(f_vec), BatchDuplicated(x, (dx1, dx2)))
+    @test primal2 == [4.0, 9.0, 16.0]
+    shadow2[1] .= [1.0, 0.0, 0.0]
+    shadow2[2] .= [0.0, 1.0, 1.0]
+    rev2(Const(f_vec), BatchDuplicated(x, (dx1, dx2)), tape2)
+    @test dx1 ≈ [4.0, 0.0, 0.0]
+    @test dx2 ≈ [0.0, 6.0, 8.0]
+
+    # Non-concrete Union return returning a boxed concrete `Vector{Float64}`
+    @noinline function f_union_vec(z::Vector{Float64}, flag::Bool)
+        return flag ? Float64[z[1]^2, z[2]^2, z[3]^2] : Int[1, 2, 3]
+    end
+    dx_u1, dx_u2 = zeros(3), zeros(3)
+    fwd_u, rev_u = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_union_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+        Const{Bool},
+    )
+    tape_u, primal_u, shadow_u = fwd_u(Const(f_union_vec), BatchDuplicated(x, (dx_u1, dx_u2)), Const(true))
+    @test primal_u == [4.0, 9.0, 16.0]
+    shadow_u[1] .= [1.0, 0.0, 0.0]
+    shadow_u[2] .= [0.0, 1.0, 1.0]
+    rev_u(Const(f_union_vec), BatchDuplicated(x, (dx_u1, dx_u2)), Const(true), tape_u)
+    @test dx_u1 ≈ [4.0, 0.0, 0.0]
+    @test dx_u2 ≈ [0.0, 6.0, 8.0]
+
+    # Non-concrete inferred return (`Any`) returning an unboxed concrete aggregate
+    # with width > 1: each shadow lane `pv` must be unboxed independently without
+    # clobbering `eval`.
+    @noinline f_any_unboxed(z::Vector{Float64}) = Base.inferencebarrier((Float64[z[1]^2, z[2]^2], z[3]^2))
+    dx_s1, dx_s2 = zeros(3), zeros(3)
+    fwd_s, rev_s = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_any_unboxed)},
+        BatchDuplicated{Tuple{Vector{Float64}, Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    tape_s, primal_s, shadow_s = fwd_s(Const(f_any_unboxed), BatchDuplicated(x, (dx_s1, dx_s2)))
+    @test primal_s == ([4.0, 9.0], 16.0)
+    @test length(shadow_s) == 2
+    shadow_s[1][1] .= [1.0, 0.0]
+    shadow_s[2][1] .= [0.0, 2.0]
+    rev_s(Const(f_any_unboxed), BatchDuplicated(x, (dx_s1, dx_s2)), tape_s)
+    @test dx_s1 ≈ [4.0, 0.0, 0.0]
+    @test dx_s2 ≈ [0.0, 12.0, 0.0]
+end
