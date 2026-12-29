@@ -113,3 +113,21 @@ function EnzymeRules.reverse(
     dxs = map(Base.Fix2(_hypotreverse, (w, dret, n)), xs)
     return (dx, dy, dz, dxs...)
 end
+
+# Base's complex `sinpi`, `cospi`, and `sincospi` shortcut integer and half-integer
+# real parts to constant expressions, which zeroes the real-part derivative there.
+EnzymeRules.@easy_rule(
+    Base.sinpi(z::Complex),
+    (oftype(real(float(z)), π) * Base.cospi(z),),
+)
+
+EnzymeRules.@easy_rule(
+    Base.cospi(z::Complex),
+    (-oftype(real(float(z)), π) * Base.sinpi(z),),
+)
+
+EnzymeRules.@easy_rule(
+    Base.sincospi(z::Complex),
+    (oftype(real(Ω[1]), π) * Ω[2],),
+    (-oftype(real(Ω[1]), π) * Ω[1],),
+)
