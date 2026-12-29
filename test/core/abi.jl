@@ -503,6 +503,80 @@ end
     tf_mut = v -> (tf.a[1] *= v[1]; tf.a[1] + tf.b[1])
     @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, tf_mut, Active, Duplicated(x, zero(x)))
     @test tf.a == [2.0]
+
+    # Readonly closure calling a multi-use / recursive `sret`-returning callee (`ComplexF64`).
+    @noinline function _sret_col_dot(V::Matrix{ComplexF64}, q::Matrix{ComplexF64}, c::Int)
+        z = zero(ComplexF64)
+        for i in axes(q, 1)
+            z += conj(V[i, c]) * q[i, c]
+        end
+        return z
+    end
+    function _sret_col_sumsq(q::Matrix{ComplexF64}, V::Matrix{ComplexF64})
+        k = size(q, 2)
+        z = sum(c -> _sret_col_dot(V, q, c), 1:k)
+        return 1 - abs2(z) / k^2
+    end
+    V_ro = ComplexF64[1 0; 0 1]
+    Q_ro = ComplexF64[0.6 + 0.2im 0.1 - 0.3im; -0.2 + 0.4im 0.8 - 0.1im]
+    dQ_ro = zero(Q_ro)
+    dQ_const = zero(Q_ro)
+    let V = V_ro
+        f_sret_ro(q) = _sret_col_sumsq(q, V)
+        autodiff(set_runtime_activity(Reverse), f_sret_ro, Active, Duplicated(Q_ro, dQ_ro))
+        autodiff(set_runtime_activity(Reverse), Const(f_sret_ro), Active, Duplicated(Q_ro, dQ_const))
+        @test dQ_ro ≈ dQ_const
+
+        # Readonly closure that calls an `sret`-returning callee and mutates a separate argument.
+        @noinline function _mut_out!(out::Vector{Float64}, z::ComplexF64)
+            out[1] += real(z)
+            return nothing
+        end
+        function f_sret_mut_arg!(out, q)
+            z = _sret_col_dot(V, q, 1) + _sret_col_dot(V, q, 2)
+            _mut_out!(out, z)
+            return nothing
+        end
+        out = [0.0]
+        dout = [1.0]
+        dQ_arg = zero(Q_ro)
+        dQ_arg_const = zero(Q_ro)
+        autodiff(set_runtime_activity(Reverse), f_sret_mut_arg!, Const, Duplicated(out, dout), Duplicated(Q_ro, dQ_arg))
+        out .= 0.0
+        dout .= 1.0
+        autodiff(set_runtime_activity(Reverse), Const(f_sret_mut_arg!), Const, Duplicated(out, dout), Duplicated(Q_ro, dQ_arg_const))
+        @test dQ_arg ≈ dQ_arg_const
+    end
+
+    # A multi-use `sret`-returning callee that DOES mutate a captured array must still throw.
+    @noinline function _sret_mut_col_dot(V::Matrix{ComplexF64}, q::Matrix{ComplexF64}, c::Int)
+        V[1, c] += q[1, c]
+        return V[1, c] * q[1, c]
+    end
+    V_mut = copy(V_ro)
+    let V = V_mut
+        f_sret_mut(q) = real(_sret_mut_col_dot(V, q, 1) + _sret_mut_col_dot(V, q, 2))
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(
+            set_runtime_activity(Reverse), f_sret_mut, Active, Duplicated(Q_ro, zero(Q_ro))
+        )
+    end
+    @test V_mut == V_ro
+
+    # A callee returning a captured array via `sret` whose result is then mutated must still throw.
+    @noinline _sret_return_pair(a::Vector{Float64}, b::Vector{Float64}) = (a, b)
+    a_esc = [2.0]
+    let a = a_esc
+        f_esc(z) = begin
+            p1, _ = _sret_return_pair(a, z)
+            p2, _ = _sret_return_pair(a, z)
+            p1[1] += z[1]
+            return p2[1]
+        end
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(
+            Reverse, f_esc, Active, Duplicated([3.0], [0.0])
+        )
+    end
+    @test a_esc == [2.0]
 end
 
 
