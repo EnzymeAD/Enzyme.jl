@@ -532,10 +532,7 @@ struct TupleArray{T, Length, N} <: AbstractArray{T, N}
     shape::NTuple{N, Int}
 end
 
-@inline Base.eltype(::TupleArray{T}) where {T} = T
-@inline Base.eltype(::Type{<:TupleArray{T}}) where {T} = T
 @inline Base.size(a::TupleArray) = a.shape
-@inline Base.ndims(::TupleArray{<:Any, <:Any, N}) where {N} = N
 
 # The data is stored in column-major order, like an `Array`.
 Base.IndexStyle(::Type{<:TupleArray}) = IndexLinear()

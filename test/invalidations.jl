@@ -1048,4 +1048,54 @@ end
     @test ok
 end
 
+@testset "TupleArray does not invalidate Base.collect / Base.ndims / Base.eltype" begin
+    ta = Enzyme.TupleArray((1.0, 2.0, 3.0, 4.0), (2, 2))
+    @test eltype(ta) === Float64
+    @test eltype(typeof(ta)) === Float64
+    @test ndims(ta) === 2
+    @test ndims(typeof(ta)) === 2
+
+    code = raw"""
+        # Load stdlib SparseArrays beforehand so Julia 1.11's `eltype(::SparseArrays.ReadOnly)`
+        # does not trigger a false positive when testing Enzyme's own methods.
+        import SparseArrays
+
+        function isvalid_mi(mi)
+            isdefined(mi, :cache) || return false
+            code = mi.cache
+            while code.max_world != typemax(UInt)
+                isdefined(code, :next) || return false
+                code = code.next
+            end
+            return true
+        end
+
+        f_collect(xs::Vector{Any}) = collect(x isa Int ? x : nothing for x in xs)
+        f_ndims(box::Vector{Any}) = ndims(box[1]::AbstractArray)
+        f_eltype(box::Vector{Any}) = eltype(box[1]::AbstractArray)
+        probes = [
+            "collect(Generator)" => (f_collect, (Vector{Any},)),
+            "ndims(AbstractArray)" => (f_ndims, (Vector{Any},)),
+            "eltype(AbstractArray)" => (f_eltype, (Vector{Any},)),
+        ]
+        mis = map(probes) do (name, (f, types))
+            precompile(f, types)
+            mi = only(Base.method_instances(f, types, Base.get_world_counter()))
+            isvalid_mi(mi) || error("$name failed to compile")
+            name => mi
+        end
+
+        import Enzyme
+
+        invalidated = [name for (name, mi) in mis if !isvalid_mi(mi)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests
