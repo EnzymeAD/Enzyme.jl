@@ -406,9 +406,17 @@ end
 function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
     @static if VERSION >= v"1.12-"
         CC = Core.Compiler
-        interp = CC.NativeInterpreter(world)
-        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
-        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
+        # Run `NativeInterpreter` in Julia's frozen compiler world (`jl_typeinf_world`)
+        # rather than the current session world, where custom `AbstractInterpreter`
+        # methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage `typeinf_ext`
+        # specializations.
+        tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
+        if tw == 0
+            tw = ccall(:jl_get_tls_world_age, UInt, ())
+        end
+        interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
+        ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)
         return ci isa Core.CodeInstance ? ci : nothing
     else
         # The runtime's own compilation entry: infer with the native

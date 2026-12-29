@@ -2309,7 +2309,7 @@ function enzyme_custom_common_rev(
         gutils::GradientUtils,
         normalR::Ptr{LLVM.API.LLVMValueRef},
         shadowR::Ptr{LLVM.API.LLVMValueRef},
-        tape::Union{Nothing, LLVM.Value},
+        @nospecialize(tape::Union{Nothing, LLVM.Value}),
     )::LLVM.API.LLVMValueRef
 
     ctx = orig.context
@@ -2519,7 +2519,7 @@ function enzyme_custom_common_rev(
         end
     elseif tape isa LLVM.Value && length(byval_tapes) != 0
         if needsTape
-            @assert length(tape.value_type.elements) == length(byval_tapes) + 1
+            @assert length(LLVM.elements(LLVM.value_type(tape)::LLVM.StructType)) == length(byval_tapes) + 1
             tape = extract_value!(B, tape, length(byval_tapes))
         else
             tape = nothing
@@ -2591,7 +2591,8 @@ function enzyme_custom_common_rev(
 
             innerTy = llvmf.parameters[trueidx].value_type
             tape_al = nothing
-            if innerTy != tape.value_type
+            tape_ty = LLVM.value_type(tape)
+            if innerTy != tape_ty
                 if isabstracttype(TapeT) ||
                         TapeT isa UnionAll ||
                         TapeT == Tuple ||
@@ -2600,7 +2601,7 @@ function enzyme_custom_common_rev(
                     msg = sprint() do io
                         println(
                             io,
-                            "Enzyme : mismatch between innerTy $innerTy and tape type $(tape.value_type)",
+                            "Enzyme : mismatch between innerTy $innerTy and tape type $(tape_ty)",
                         )
                         println(io, "tape_idx=", tape_idx)
                         println(io, "true_idx=", trueidx)

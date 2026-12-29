@@ -346,6 +346,91 @@ end
         else
             @test_broken ok
         end
+
+        # Custom `EnzymeRules` handlers sit behind `RuleTrampolines` (`infer = false`) and
+        # `invoke_callback`, and `_codeinst_impl` sits behind `_invoke_current_world`. They
+        # must already be compiled in Enzyme's package image on load, and
+        # `enzyme_custom_common_rev` must not re-specialize per concrete `LLVM.Value` tape
+        # subtype.
+        custom_rules_code = """
+        using Enzyme
+        const LLVM = Enzyme.LLVM
+        const C = Enzyme.Compiler
+
+        function has_valid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        ptr_val = Ptr{LLVM.API.LLVMValueRef}
+        entries = (
+            (C.enzyme_custom_fwd, (LLVM.IRBuilder, LLVM.CallInst, C.GradientUtils, ptr_val, ptr_val)),
+            (C.enzyme_custom_augfwd, (LLVM.IRBuilder, LLVM.CallInst, C.GradientUtils, ptr_val, ptr_val, ptr_val)),
+            (C.enzyme_custom_rev, (LLVM.IRBuilder, LLVM.CallInst, C.GradientUtils, Union{Nothing, LLVM.Value})),
+            (C.enzyme_custom_diffuse, (LLVM.CallInst, C.GradientUtils, LLVM.Value, Bool, Enzyme.API.CDerivativeMode)),
+            (C.enzyme_custom_common_rev, (Bool, LLVM.IRBuilder, LLVM.CallInst, C.GradientUtils, ptr_val, ptr_val, Union{Nothing, LLVM.Value})),
+            (C._codeinst_impl, (Core.MethodInstance, UInt)),
+        )
+        all_precompiled = all(e -> has_valid_code(e[1], e[2]), entries)
+
+        m_common = only(methods(C.enzyme_custom_common_rev))
+        n_common_before = count(!isnothing, Base.specializations(m_common))
+
+        struct _PrecompRuleOp end
+        (::_PrecompRuleOp)(x::Vector{Float64}) = sum(x)
+        function Enzyme.EnzymeRules.augmented_primal(
+                config::Enzyme.EnzymeRules.RevConfigWidth{1},
+                ::Const{_PrecompRuleOp},
+                ::Type{RT},
+                x::Enzyme.Annotation{Vector{Float64}},
+            ) where {RT <: Active}
+            primal = Enzyme.EnzymeRules.needs_primal(config) ? sum(x.val) : nothing
+            return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, length(x.val))
+        end
+        function Enzyme.EnzymeRules.reverse(
+                config::Enzyme.EnzymeRules.RevConfigWidth{1},
+                ::Const{_PrecompRuleOp},
+                dret::Active,
+                tape::Int,
+                x::Enzyme.Annotation{Vector{Float64}},
+            )
+            !(x isa Const) && (x.dval .+= dret.val)
+            return (nothing,)
+        end
+        _call_precomp_rule(x, op) = op(x)
+        g = Enzyme.gradient(Enzyme.ReverseWithPrimal, _call_precomp_rule, [1.0, 2.0], Const(_PrecompRuleOp()))
+
+        n_common_after = count(!isnothing, Base.specializations(m_common))
+
+        _nospec_probe(@nospecialize(T::Type), x::Float64) = (T, x)
+        w = Base.get_world_counter()
+        mi_probe = first(Base.method_instances(_nospec_probe, (Type{Float64}, Float64), w))
+        ci_probe = C._codeinst_impl(mi_probe, w)
+        ci_ok = ci_probe isa Core.CodeInstance && C.codeinst_mi(ci_probe) === mi_probe
+
+        print(all_precompiled, " ", n_common_before == n_common_after, " ", g.val, " ", ci_ok)
+        """
+        ok, fields = run_child(load_path, custom_rules_code)
+        @test ok
+        if ok
+            @test fields[1] == "true"
+            @test fields[2] == "true"
+            @test parse(Float64, fields[3]) ≈ 3.0
+            @test fields[4] == "true"
+        end
     end
 end
 

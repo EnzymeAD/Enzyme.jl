@@ -78,6 +78,55 @@ using PrecompileTools: @setup_workload, @compile_workload
                 API.EnzymeGradientUtilsRef,
             ),
         )
+        # Custom `EnzymeRules` handlers live behind `RuleTrampolines` (`infer = false`)
+        # and `invoke_callback`, so precompile them explicitly to avoid a large one-time
+        # compilation hit on the first user custom rule.
+        precompile(
+            Compiler.enzyme_custom_fwd,
+            (
+                LLVM.IRBuilder,
+                LLVM.CallInst,
+                Compiler.GradientUtils,
+                Ptr{LLVM.API.LLVMValueRef},
+                Ptr{LLVM.API.LLVMValueRef},
+            ),
+        )
+        precompile(
+            Compiler.enzyme_custom_augfwd,
+            (
+                LLVM.IRBuilder,
+                LLVM.CallInst,
+                Compiler.GradientUtils,
+                Ptr{LLVM.API.LLVMValueRef},
+                Ptr{LLVM.API.LLVMValueRef},
+                Ptr{LLVM.API.LLVMValueRef},
+            ),
+        )
+        precompile(
+            Compiler.enzyme_custom_rev,
+            (
+                LLVM.IRBuilder,
+                LLVM.CallInst,
+                Compiler.GradientUtils,
+                Union{Nothing, LLVM.Value},
+            ),
+        )
+        precompile(
+            Compiler.enzyme_custom_diffuse,
+            (
+                LLVM.CallInst,
+                Compiler.GradientUtils,
+                LLVM.Value,
+                Bool,
+                API.CDerivativeMode,
+            ),
+        )
+        # `codeinst` calls `_codeinst_impl` across a dynamic world-age boundary
+        # (`_invoke_current_world`), so precompile it explicitly for custom rules.
+        precompile(
+            Compiler._codeinst_impl,
+            (Core.MethodInstance, UInt),
+        )
     end
 
     # Everything the workload cached belongs to this process: thunks are held as JIT
