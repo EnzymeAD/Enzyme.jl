@@ -387,4 +387,161 @@ Enzyme.EnzymeRules.@easy_rule(
     (-dx_da, -dx_db, -dx_dp)
 )
 
+# Analytic derivatives of the regularized incomplete gamma functions (P(a, x), Q(a, x)).
+# SpecialFunctions.gamma_inc switches to `gamma_inc_fsum` (using `trunc(Int, a)` as a
+# loop bound) when `2a` is an integer and `a <= x`, and `erf`/`erfc` at `a == 0.5`, which
+# otherwise drops the `a`-dependence and yields a zero shape derivative
+# (x/ref: https://github.com/EnzymeAD/Enzyme.jl/issues/3580).
+
+# Compute x^a * exp(-x) / Γ(a) accurately across small and large `a` without cancellation.
+function _gamma_inc_prefactor(a::Float64, x::Float64)::Float64
+    if a < 10.0
+        return exp(a * log(x) - x - loggamma(a))
+    end
+    # Stirling remainder: loggamma(a) - ((a - 0.5)*log(a) - a + 0.5*log(2π))
+    inva = inv(a)
+    inva2 = inva * inva
+    stirling = inva * @evalpoly(
+        inva2,
+        1 / 12,
+        -1 / 360,
+        1 / 1260,
+        -1 / 1680,
+        1 / 1188,
+        -691 / 360360,
+        1 / 156,
+    )
+    u = (x - a) / a
+    if abs(u) < 0.1
+        # log1p(u) - u = -u^2 * (1/2 - u/3 + u^2/4 - ...)
+        logr_minus_u = -(u * u) * @evalpoly(
+            u,
+            1 / 2, -1 / 3, 1 / 4, -1 / 5, 1 / 6, -1 / 7,
+            1 / 8, -1 / 9, 1 / 10, -1 / 11, 1 / 12, -1 / 13,
+        )
+    else
+        logr_minus_u = log(x / a) - u
+    end
+    return exp(a * logr_minus_u + 0.5 * log(a / (2.0 * Float64(π))) - stirling)
+end
+
+function _gamma_inc_dP_da_f64(a::Float64, x::Float64)::Float64
+    (isnan(a) || isnan(x)) && return NaN
+    (a <= 0.0 || x < 0.0) && return NaN
+    (iszero(x) || isinf(x)) && return 0.0
+    logx = log(x)
+    # Power series for x <= a + 1 (every term has the same sign when x <= a);
+    # differentiated Legendre continued fraction for Q(a, x) when x > a + 1
+    # (preserves full relative accuracy even deep in the upper tail).
+    if x <= a + 1.0
+        t = _gamma_inc_prefactor(a, x) / a
+        t == 0.0 && return 0.0
+        psi = digamma(a) + inv(a)
+        s = t * (logx - psi)
+        maxiter = max(2000, ceil(Int, 40.0 * sqrt(a) + 200))
+        tol = eps(Float64)
+        for n in 1:maxiter
+            apn = a + n
+            t *= x / apn
+            psi += inv(apn)
+            dt = t * (logx - psi)
+            s += dt
+            if n >= 4 && abs(dt) <= tol * abs(s) && x < apn
+                break
+            end
+        end
+        return s
+    else
+        K = _gamma_inc_prefactor(a, x)
+        K == 0.0 && return 0.0
+        b0 = x + 1.0 - a
+        App, Bpp = 0.0, 1.0
+        Ap, Bp = 1.0, b0
+        dApp, dBpp = 0.0, 0.0
+        dAp, dBp = 0.0, -1.0
+        C_prev = NaN
+        dC_prev = NaN
+        C = Ap / Bp
+        dC = (dAp * Bp - Ap * dBp) / (Bp * Bp)
+        maxiter = max(2000, ceil(Int, 40.0 * sqrt(a) + 200))
+        tol = 4.0 * eps(Float64)
+        for k in 1:maxiter
+            ak = -k * (k - a)
+            dak = Float64(k)
+            bk = x + 2.0 * k + 1.0 - a
+            An = bk * Ap + ak * App
+            Bn = bk * Bp + ak * Bpp
+            dAn = bk * dAp - Ap + ak * dApp + dak * App
+            dBn = bk * dBp - Bp + ak * dBpp + dak * Bpp
+            sc = max(abs(An), abs(Bn), abs(Ap), abs(Bp))
+            if isfinite(sc) && sc > 0.0
+                invsc = inv(sc)
+                An *= invsc
+                Bn *= invsc
+                Ap *= invsc
+                Bp *= invsc
+                dAn *= invsc
+                dBn *= invsc
+                dAp *= invsc
+                dBp *= invsc
+            end
+            C = An / Bn
+            dC = (dAn - C * dBn) / Bn
+            if k >= 4 && isfinite(C) && isfinite(dC) &&
+                    abs(C - C_prev) <= tol * max(abs(C), floatmin(Float64)) &&
+                    abs(dC - dC_prev) <= tol * max(abs(dC), floatmin(Float64))
+                break
+            end
+            C_prev = C
+            dC_prev = dC
+            App, Bpp = Ap, Bp
+            Ap, Bp = An, Bn
+            dApp, dBpp = dAp, dBp
+            dAp, dBp = dAn, dBn
+        end
+        dQ_da = K * ((logx - digamma(a)) * C + dC)
+        return -dQ_da
+    end
+end
+
+function _gamma_inc_dP_dx_f64(a::Float64, x::Float64)::Float64
+    (isnan(a) || isnan(x)) && return NaN
+    (a <= 0.0 || x < 0.0) && return NaN
+    isinf(x) && return 0.0
+    if iszero(x)
+        return a > 1.0 ? 0.0 : (a == 1.0 ? 1.0 : Inf)
+    end
+    if a < 10.0
+        return exp((a - 1.0) * log(x) - x - loggamma(a))
+    end
+    return _gamma_inc_prefactor(a, x) / x
+end
+
+function _gamma_inc_grad(a::Real, x::Real)
+    T = promote_type(float(typeof(a)), float(typeof(x)))
+    a64 = Float64(a)
+    x64 = Float64(x)
+    dPa = convert(T, _gamma_inc_dP_da_f64(a64, x64))
+    dPx = convert(T, _gamma_inc_dP_dx_f64(a64, x64))
+    return dPa, dPx
+end
+
+EnzymeRules.@easy_rule(
+    SpecialFunctions.gamma_inc(a::Real, x::Real),
+    @setup(
+        (dPa, dPx) = _gamma_inc_grad(a, x),
+    ),
+    (dPa, dPx),
+    (-dPa, -dPx),
+)
+
+EnzymeRules.@easy_rule(
+    SpecialFunctions.gamma_inc(a::Real, x::Real, ind::Integer),
+    @setup(
+        (dPa, dPx) = _gamma_inc_grad(a, x),
+    ),
+    (dPa, dPx, @Constant),
+    (-dPa, -dPx, @Constant),
+)
+
 end
