@@ -931,4 +931,121 @@ end
     @test ok
 end
 
+@testset "Base.Enum comparison/conversion invalidations" begin
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        jobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        f_deref(inst::LLVM.LoadInst, box::Vector{Any}) =
+            Enzyme.Compiler.mark_load_dereferenceable!(
+                inst, box[1], box[2]::Union{Nothing, GPUCompiler.ArgumentCC}, nothing
+            )
+
+        specs = [
+            "active_reg_recur" => (
+                Enzyme.Compiler.active_reg_recur,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+            "active_reg_inner" => (
+                Enzyme.Compiler.active_reg_inner,
+                (Type, Base.IdSet{Type}, Base.IdSet{Any}, Bool, Bool, Bool),
+            ),
+            "julia_activity_rule" => (
+                Enzyme.Compiler.julia_activity_rule,
+                (LLVM.Function, Nothing),
+            ),
+            "lower_convention" => (
+                Enzyme.Compiler.lower_convention,
+                (
+                    Type,
+                    LLVM.Module,
+                    LLVM.Function,
+                    Type,
+                    Type,
+                    Union{Type, Nothing},
+                    Bool,
+                    UInt,
+                    Core.MethodInstance,
+                    Enzyme.EnzymeContext,
+                ),
+            ),
+            "set_module_types!" => (
+                Enzyme.Compiler.set_module_types!,
+                (
+                    Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing},
+                    LLVM.Module,
+                    LLVM.Function,
+                    jobT,
+                    Vector{Any},
+                    Bool,
+                    Enzyme.API.LibEnzyme.CDerivativeMode,
+                    Enzyme.EnzymeContext,
+                ),
+            ),
+            "enzyme_custom_setup_args" => (
+                Enzyme.Compiler.enzyme_custom_setup_args,
+                (
+                    Nothing,
+                    LLVM.CallInst,
+                    Enzyme.Compiler.GradientUtils,
+                    Core.MethodInstance,
+                    Type,
+                    Bool,
+                    Bool,
+                    Nothing,
+                ),
+            ),
+            "mark_load_dereferenceable!" => (
+                f_deref,
+                (LLVM.LoadInst, Vector{Any}),
+            ),
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeEnumWrapper{E <: Base.Enum}
+            val::Int
+        end
+        Base.:(==)(x::FakeEnumWrapper{E}, y::E) where {E <: Base.Enum} = x.val == Int(y)
+        Base.:(==)(x::E, y::FakeEnumWrapper{E}) where {E <: Base.Enum} = Int(x) == y.val
+        Base.:(!=)(x::FakeEnumWrapper{E}, y::E) where {E <: Base.Enum} = x.val != Int(y)
+        Base.:(!=)(x::E, y::FakeEnumWrapper{E}) where {E <: Base.Enum} = Int(x) != y.val
+        Base.convert(::Type{E}, x::FakeEnumWrapper{E}) where {E <: Base.Enum} = E(x.val)
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests

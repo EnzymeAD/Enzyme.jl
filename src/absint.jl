@@ -428,7 +428,7 @@ function should_recurse(@nospecialize(typ2), @nospecialize(arg_t::LLVM.LLVMType)
     else
         LLVM.storage_size(dl, arg_t)
     end
-    if byref != GPUCompiler.BITS_VALUE
+    if byref !== GPUCompiler.BITS_VALUE
         if sz != sizeof(Int)
             throw(AssertionError(lazy"non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $(string(arg_t))"))
         end
@@ -572,7 +572,7 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     # out of the loop), so look through any such constant offsets here.
     base, base_offset = get_base_and_offset(arg.operands[1])
     legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
-    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
+    (legal && byref === GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
     etyp = eltype(typ)
     Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
     sz = if !Base.allocatedinline(etyp)
@@ -991,7 +991,7 @@ function abs_typeof(
 
         shouldLoad = true
 
-        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref == GPUCompiler.BITS_VALUE
+        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref === GPUCompiler.BITS_VALUE
             ET = eltype(typ)
             byref = GPUCompiler.MUT_REF
             typ = ET
@@ -1016,7 +1016,7 @@ function abs_typeof(
             end
         end
 
-        if legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
+        if legal && (byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
             if shouldLoad
                 byref = GPUCompiler.BITS_VALUE
             end
@@ -1046,7 +1046,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1068,7 +1068,7 @@ function abs_typeof(
                                 is_padded = false
                             end
                             if !Base.allocatedinline(typ)
-                                if byref != GPUCompiler.BITS_VALUE
+                                if byref !== GPUCompiler.BITS_VALUE
                                     legal = false
                                 end
                                 byref = GPUCompiler.MUT_REF
@@ -1103,7 +1103,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1126,7 +1126,7 @@ function abs_typeof(
                 # A reference to a non-inline field is pointer-sized. A wider load
                 # (e.g. a memcpy of a closure that inlines such a field alongside
                 # others) spans several fields and has no single Julia type.
-                if byref != GPUCompiler.BITS_VALUE && sz != sizeof(Int)
+                if byref !== GPUCompiler.BITS_VALUE && sz != sizeof(Int)
                     legal = false
                     break
                 end
@@ -1145,13 +1145,13 @@ function abs_typeof(
                     end
                     typ2 = typed_fieldtype(typ2, idx)
                     if Base.allocatedinline(typ2)
-                        if byref == GPUCompiler.BITS_VALUE
+                        if byref === GPUCompiler.BITS_VALUE
                             continue
                         end
                         legal = false
                         break
                     else
-                        if byref != GPUCompiler.BITS_VALUE
+                        if byref !== GPUCompiler.BITS_VALUE
                             legal = false
                             break
                         end
@@ -1175,7 +1175,7 @@ function abs_typeof(
         if !found
             return (false, nothing, nothing)
         end
-        if byref == GPUCompiler.BITS_VALUE
+        if byref === GPUCompiler.BITS_VALUE
             ltyp = typ
             for ind in offset
                 if !Base.isconcretetype(typ)

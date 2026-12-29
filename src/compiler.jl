@@ -2181,7 +2181,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
         if !no_type_setting(specTypes; world)[1]
             for arg in jlargs
-                if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+                if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
                     continue
                 end
                 push!(
@@ -2215,7 +2215,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
                 rest = copy(typetree_in_world(world, arg.typ, ctx, dl, seen))
 
-                if byref == GPUCompiler.BITS_REF || byref == GPUCompiler.MUT_REF
+                if byref === GPUCompiler.BITS_REF || byref === GPUCompiler.MUT_REF
                     # adjust first path to size of type since if arg.typ is {[-1]:Int}, that doesn't mean the broader
                     # object passing this in by ref isnt a {[-1]:Pointer, [-1,-1]:Int}
                     # aka the next field after this in the bigger object isn't guaranteed to also be the same.
@@ -2224,7 +2224,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                         # data half only, whose buffer since Julia 1.13.1 omits the
                         # trailing tracked slots (`split_value_size`). Bound the type
                         # tree by that buffer, not by the full layout.
-                        sz = if byref == GPUCompiler.BITS_REF && inline_roots_type(arg.typ) != 0
+                        sz = if byref === GPUCompiler.BITS_REF && inline_roots_type(arg.typ) != 0
                             @dispose layout = LLVM.DataLayout(dl) begin
                                 split_value_size(layout, convert(LLVMType, arg.typ))
                             end
@@ -5745,7 +5745,7 @@ function lower_convention(
     args = copy(prargs)
     filter!(args) do arg
         Base.@_inline_meta
-        arg.cc != GPUCompiler.GHOST && arg.cc != RemovedParam
+        arg.cc !== GPUCompiler.GHOST && arg.cc !== RemovedParam
     end
 
 
@@ -5791,7 +5791,7 @@ function lower_convention(
             @assert !GPUCompiler.deserves_argbox(arg.rooted_typ)
 
             # There only can exist a rooting if the original argument was a bits_ref
-            @assert arg.rooted_cc == GPUCompiler.BITS_REF
+            @assert arg.rooted_cc === GPUCompiler.BITS_REF
 
             # If the original arg exists and was lowered to be a bits_ref, we will destroy
             # the extra rooted arg and recombine with the bits_ref
@@ -5815,7 +5815,7 @@ function lower_convention(
             push!(boxedArgs, arg.arg_i)
             push!(wrapper_types, typ)
             push!(wrapper_attrs, LLVM.Attribute[])
-        elseif arg.cc != GPUCompiler.BITS_REF
+        elseif arg.cc !== GPUCompiler.BITS_REF
             if is_mixed(arg.arg_jl_i)
                 push!(boxedArgs, arg.arg_i)
                 push!(raisedArgs, arg.arg_i)
@@ -6823,7 +6823,7 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         end
         return nothing
     end
-    if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
+    if byref === GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
         if Base.isconcretetype(ET)
             sz_et = allocatedinline(ET) ? Base.aligned_sizeof(ET) : actual_size(ET)
@@ -6847,15 +6847,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     end
     # `get_offsets` describes these as the reference they are when stored in a field,
     # not the memory of the object itself.
-    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
+    if byref !== GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
         return nothing
     end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
     # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
-    if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
+    if byref !== GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
         return fullmd_entries(world, jTy, offset, nbytes)
-    elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
+    elseif byref === GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
         return fullmd_entries(world, jTy, 0, sizeof(Ptr{Cvoid}))
     end
@@ -7446,14 +7446,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             if legal
                 if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
                 else
-                    if byref != GPUCompiler.BITS_VALUE
+                    if byref !== GPUCompiler.BITS_VALUE
                         throw(AssertionError(lazy"Expected cc to be bits_value, found $byref, ty=$source_typ, cg_typ=$(string(codegen_typ)), inst=$(string(inst))\n\n$(string(fn))\n\n$(string(fn))\n\n$(string(inst.parent.parent))"))
                     end
                     source_typ
                 end
 
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
-                if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+                if byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF
                     ec = copy(ec)
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)

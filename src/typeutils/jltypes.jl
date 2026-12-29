@@ -55,7 +55,7 @@ function load_is_nonnull_field(inst::LLVM.LoadInst, enzyme_ctx::Union{EnzymeCont
     end
     legal, parent_typ, pbyref = abs_typeof(larg, enzyme_ctx)
     legal || return false
-    (pbyref == GPUCompiler.MUT_REF || pbyref == GPUCompiler.BITS_REF) || return false
+    (pbyref === GPUCompiler.MUT_REF || pbyref === GPUCompiler.BITS_REF) || return false
     parent_typ isa DataType && !Base.issingletontype(parent_typ) || return false
     (!Base.ismutabletype(parent_typ) || (VERSION >= v"1.11" && parent_typ <: Array)) || return false
     return all_fields_initialized(parent_typ)
@@ -81,7 +81,7 @@ function mark_load_dereferenceable!(
         byref,
         enzyme_ctx::Union{EnzymeContext, Nothing} = nothing,
     )::Bool
-    byref == GPUCompiler.MUT_REF || return false
+    byref === GPUCompiler.MUT_REF || return false
     ty = inst.value_type
     (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return false
     (source_typ isa DataType && isconcretetype(source_typ) && !Base.issingletontype(source_typ)) || return false
@@ -291,8 +291,24 @@ end
 
 struct RemovedParam end
 
+struct ClassifiedCodegen
+    typ::LLVM.LLVMType
+    i::Int
+end
+
+struct ClassifiedArg
+    cc::Union{GPUCompiler.ArgumentCC, DataType}
+    typ::Type
+    arg_i::Int
+    codegen::Union{Nothing, ClassifiedCodegen}
+    rooted_typ::Union{Nothing, Type}
+    rooted_arg_i::Union{Nothing, Int}
+    rooted_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType}
+    arg_jl_i::Int
+end
+
 function handle_param(
-        args::Vector{Any},
+        args::Vector{ClassifiedArg},
         codegen_types::LLVM.FunctionTypeParameterSet,
         @nospecialize(source_typ::Type),
         @nospecialize(rooted_typ::Union{Nothing, Type}),
@@ -306,13 +322,17 @@ function handle_param(
     )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, DataType}}
     if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
         push!(
-            args, (
-                cc = GPUCompiler.GHOST, typ = source_typ, arg_i = source_i,
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
-            )
+            args,
+            ClassifiedArg(
+                GPUCompiler.GHOST,
+                source_typ,
+                source_i,
+                nothing,
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
+            ),
         )
         last_cc = GPUCompiler.GHOST
         return (orig_i, codegen_i, last_cc)
@@ -320,13 +340,17 @@ function handle_param(
 
     if in(orig_i - 1, parmsRemoved)
         push!(
-            args, (
-                cc = RemovedParam, typ = source_typ, arg_i = source_i,
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
-            )
+            args,
+            ClassifiedArg(
+                RemovedParam,
+                source_typ,
+                source_i,
+                nothing,
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
+            ),
         )
         orig_i += 1
         last_cc = RemovedParam
@@ -347,15 +371,15 @@ function handle_param(
             @assert llvm_source_typ == codegen_typ
             push!(
                 args,
-                (
-                    cc = GPUCompiler.BITS_VALUE,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.BITS_VALUE,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             # - boxed values
@@ -367,15 +391,15 @@ function handle_param(
             end
             push!(
                 args,
-                (
-                    cc = GPUCompiler.MUT_REF,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.MUT_REF,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             # - references to aggregates
@@ -384,15 +408,15 @@ function handle_param(
             @assert llvm_source_typ != codegen_typ
             push!(
                 args,
-                (
-                    cc = GPUCompiler.BITS_REF,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.BITS_REF,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             last_cc = GPUCompiler.BITS_REF
@@ -400,15 +424,15 @@ function handle_param(
     else
         push!(
             args,
-            (
-                cc = GPUCompiler.BITS_VALUE,
-                typ = source_typ,
-                arg_i = source_i,
-                codegen = (typ = codegen_typ, i = codegen_i),
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
+            ClassifiedArg(
+                GPUCompiler.BITS_VALUE,
+                source_typ,
+                source_i,
+                ClassifiedCodegen(codegen_typ, codegen_i),
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
             ),
         )
         last_cc = GPUCompiler.BITS_VALUE
@@ -433,7 +457,7 @@ function classify_arguments(
     )
     codegen_types = codegen_ft.parameters
 
-    args = []
+    args = ClassifiedArg[]
     codegen_i = 1
     orig_i = 1
     if has_sret

@@ -921,12 +921,12 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                     if legal
                         if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
                         else
-                            @assert byref == GPUCompiler.BITS_VALUE
+                            @assert byref === GPUCompiler.BITS_VALUE
                             source_typ
                         end
 
                         ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
-                        if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+                        if byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF
                             ec = copy(ec)
                             merge!(ec, TypeTree(API.DT_Pointer, ctx))
                             only!(ec, -1)

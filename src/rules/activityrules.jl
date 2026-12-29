@@ -42,7 +42,7 @@ function julia_activity_rule(f::LLVM.Function, method_table)
     return if !Enzyme.Compiler.no_type_setting(mi.specTypes; world)[1]
         any_active = false
         for arg in jlargs
-            if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+            if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
                 continue
             end
 
