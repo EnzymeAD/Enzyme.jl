@@ -1598,6 +1598,8 @@ end
     return res::Ret
 end
 
+include("cat_overrides.jl")
+
 @static if HAS_CALL_VTYPES
     function abstract_call_known(
             interp::EnzymeInterpreter,
@@ -1807,6 +1809,12 @@ function enzyme_abstract_call_known(
                 [Core.Const(Enzyme.Compiler.Interpreter.myunsafe_copyto!), argtypes[2:end]...],
             )
             return invoke_abstract_call_known(interp, Enzyme.Compiler.Interpreter.myunsafe_copyto!, arginfo2, si, vtypes, sv, max_methods)
+        end
+    end
+
+    let cat_kind = cat_override_kind(f, argtypes)
+        if cat_kind !== 0
+            return invoke_cat_override(cat_kind, interp, fargs, argtypes, si, vtypes, sv, max_methods)
         end
     end
     if interp.broadcast_rewrite && f === Base.materialize && length(argtypes) == 2

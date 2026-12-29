@@ -461,3 +461,140 @@ end
 @testset "Shadow of an isbits-Union array" begin
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
+
+@testset "Heterogeneous vcat, hcat, hvcat, and hvncat" begin
+    x = [1.0, 2.0, 3.0]
+    y = [10.0, 20.0]
+    M = [1.0 2.0; 3.0 4.0]
+    C = ones(2, 2)
+
+    # 1D vcat of SubArray + Vector
+    f_vcat(v) = sum(abs2, vcat(view(v, 1:2), v))
+    dx = zero(x)
+    autodiff(Reverse, f_vcat, Active, Duplicated(x, dx))
+    @test dx ≈ [4.0, 8.0, 6.0]
+
+    dx = zero(x)
+    _, val = autodiff(ReverseWithPrimal, f_vcat, Active, Duplicated(x, dx))
+    @test dx ≈ [4.0, 8.0, 6.0]
+    @test val ≈ f_vcat(x)
+
+    @test autodiff(Forward, f_vcat, Duplicated(x, ones(3)))[1] ≈ 18.0
+    @test autodiff(set_runtime_activity(Forward), f_vcat, Duplicated(x, ones(3)))[1] ≈ 18.0
+    dx = zero(x)
+    autodiff(set_runtime_activity(Reverse), f_vcat, Active, Duplicated(x, dx))
+    @test dx ≈ [4.0, 8.0, 6.0]
+
+    dx1, dx2 = zero(x), zero(x)
+    autodiff(Reverse, f_vcat, Active, BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ [4.0, 8.0, 6.0]
+    @test dx2 ≈ [4.0, 8.0, 6.0]
+    d1, d2 = autodiff(Forward, f_vcat, BatchDuplicated(x, ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])))[1]
+    @test d1 ≈ 4.0
+    @test d2 ≈ 8.0
+
+    # [view; vec]
+    dx = zero(x)
+    autodiff(Reverse, v -> sum(abs2, [view(v, 1:2); v]), Active, Duplicated(x, dx))
+    @test dx ≈ [4.0, 8.0, 6.0]
+
+    # hcat of SubArray + Matrix and [view mat]
+    f_hcat(m) = sum(abs2, hcat(view(m, :, 1:1), m))
+    dM = zero(M)
+    autodiff(Reverse, f_hcat, Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 4.0; 12.0 8.0]
+    @test autodiff(Forward, f_hcat, Duplicated(M, ones(2, 2)))[1] ≈ 28.0
+    dM = zero(M)
+    autodiff(set_runtime_activity(Reverse), f_hcat, Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 4.0; 12.0 8.0]
+    @test autodiff(set_runtime_activity(Forward), f_hcat, Duplicated(M, ones(2, 2)))[1] ≈ 28.0
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, [view(m, :, 1:1) m]), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 4.0; 12.0 8.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hcat(m, view(m, :, 1:1))), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 4.0; 12.0 8.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hcat(view(m, :, 1:1), m, m, m, m, m, m, m)), Active, Duplicated(M, dM))
+    @test dM ≈ [16.0 28.0; 48.0 56.0]
+
+    # 2D vcat of Matrix + SubArray
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, vcat(m, view(m, 1:1, :))), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 8.0; 6.0 8.0]
+
+    # Other heterogeneous AbstractArray combinations
+    dx = zero(x)
+    autodiff(Reverse, v -> sum(abs2, vcat(view(v, 1:2), view(v, [1, 3]))), Active, Duplicated(x, dx))
+    @test dx ≈ [4.0, 4.0, 6.0]
+
+    dx = zero(x)
+    autodiff(Reverse, v -> sum(abs2, vcat(v, 1.0:2.0)), Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 4.0, 6.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hcat(m, transpose(m))), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 8.0; 12.0 16.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, vcat(m, transpose(m))), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 8.0; 12.0 16.0]
+
+    # Balanced and unbalanced hvcat + 3D hvncat
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hvcat((2, 2), view(m, :, 1:1), m, m, view(m, :, 1:1))), Active, Duplicated(M, dM))
+    @test dM ≈ [8.0 8.0; 24.0 16.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hvcat((2, 1), view(m, :, 1:1), m, [m[:, 1:1] m])), Active, Duplicated(M, dM))
+    @test dM ≈ [8.0 8.0; 24.0 16.0]
+
+    dM = zero(M)
+    autodiff(Reverse, m -> sum(abs2, hvncat(3, view(m, :, 1:2), m)), Active, Duplicated(M, dM))
+    @test dM ≈ [4.0 8.0; 12.0 16.0]
+
+    # Mixed Vector + Matrix (dense=true path in hcat) and empty view
+    dv = zeros(2)
+    dM = zero(M)
+    autodiff(Reverse, (v, m) -> sum(abs2, hcat(v, m)), Active, Duplicated([1.0, 2.0], dv), Duplicated(M, dM))
+    @test dv ≈ [2.0, 4.0]
+    @test dM ≈ [2.0 4.0; 6.0 8.0]
+
+    dx = zero(x)
+    autodiff(Reverse, v -> sum(abs2, vcat(view(v, 1:0), v)), Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 4.0, 6.0]
+
+    # Active + Const arguments (Julia < 1.13 requires runtime activity for `Base.unalias` in `setindex!`)
+    dx = zero(x)
+    autodiff(set_runtime_activity(Reverse), (v, c) -> sum(abs2, vcat(view(v, 1:2), c)), Active, Duplicated(x, dx), Const(y))
+    @test dx ≈ [2.0, 4.0, 0.0]
+
+    dM = zero(M)
+    autodiff(set_runtime_activity(Reverse), (m, c) -> sum(abs2, hcat(view(m, :, 1:1), c)), Active, Duplicated(M, dM), Const(C))
+    @test dM ≈ [2.0 0.0; 6.0 0.0]
+
+    dM = zero(M)
+    autodiff(set_runtime_activity(Reverse), (m, c) -> sum(abs2, hvcat((2, 2), view(m, :, 1:1), c, c, view(m, :, 1:1))), Active, Duplicated(M, dM), Const(C))
+    @test dM ≈ [4.0 0.0; 12.0 0.0]
+
+    @static if VERSION >= v"1.13-"
+        dx = zero(x)
+        autodiff(Reverse, (v, c) -> sum(abs2, vcat(view(v, 1:2), c)), Active, Duplicated(x, dx), Const(y))
+        @test dx ≈ [2.0, 4.0, 0.0]
+
+        dM = zero(M)
+        autodiff(Reverse, (m, c) -> sum(abs2, hcat(view(m, :, 1:1), c)), Active, Duplicated(M, dM), Const(C))
+        @test dM ≈ [2.0 0.0; 6.0 0.0]
+
+        dM = zero(M)
+        autodiff(Reverse, (m, c) -> sum(abs2, hvcat((2, 2), view(m, :, 1:1), c, c, view(m, :, 1:1))), Active, Duplicated(M, dM), Const(C))
+        @test dM ≈ [4.0 0.0; 12.0 0.0]
+    end
+
+    # DimensionMismatch errors are preserved
+    @test_throws DimensionMismatch autodiff(Reverse, m -> sum(abs2, hcat(view(m, 1:1, 1:1), m)), Active, Duplicated(M, zero(M)))
+    @test_throws DimensionMismatch autodiff(Reverse, m -> sum(abs2, vcat(view(m, 1:1, 1:1), m)), Active, Duplicated(M, zero(M)))
+end
