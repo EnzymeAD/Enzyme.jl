@@ -209,10 +209,46 @@ function rule_applies(@nospecialize(rule), @nospecialize(specTypes::Type), world
     return rule_sig_answer(rule_query_sig(rule, specTypes), world, view).value
 end
 
+function is_isbits_deepcopy(@nospecialize(specTypes::Type))::Bool
+    specTypes isa DataType || return false
+    length(specTypes.parameters) == 2 || return false
+    specTypes.parameters[1] === typeof(Base.deepcopy) || return false
+    T = specTypes.parameters[2]
+    if T isa DataType
+        return Base.isbitstype(T)
+    elseif T isa Union
+        return Base.isbitsunion(T)
+    end
+    return false
+end
+
+# Whether a call of signature `specTypes` should dispatch to a custom rule of
+# kind `rule` (`EnzymeRules.forward` or `EnzymeRules.augmented_primal`).
+# `Base.deepcopy` short-circuits `isbitstype(typeof(x)) && return x`, so its
+# built-in rule is unnecessary for `isbitstype`/`isbitsunion` values and
+# blocking inlining would force its `@nospecialize` argument to be boxed and
+# called dynamically. Still honour any user-defined rule outside `Enzyme`.
+function has_custom_rule(@nospecialize(rule), @nospecialize(specTypes::Type), world::UInt, @nospecialize(view))::Bool
+    answer = rule_sig_answer(rule_query_sig(rule, specTypes), world, view)
+    answer.value || return false
+    if is_isbits_deepcopy(specTypes)
+        for lookup in answer.lookups
+            if !(lookup.table === nothing || lookup.table isa Core.MethodTable)
+                return true
+            end
+            for m in lookup.methods
+                (m::Method).module === Enzyme || return true
+            end
+        end
+        return false
+    end
+    return true
+end
+
 cached_has_frule(specTypes::Type, world::UInt, method_table)::Bool =
-    rule_applies(EnzymeRules.forward, specTypes, world, method_table)
+    has_custom_rule(EnzymeRules.forward, specTypes, world, method_table)
 cached_has_rrule(specTypes::Type, world::UInt, method_table)::Bool =
-    rule_applies(EnzymeRules.augmented_primal, specTypes, world, method_table)
+    has_custom_rule(EnzymeRules.augmented_primal, specTypes, world, method_table)
 cached_is_inactive(specTypes::Type, world::UInt, method_table)::Bool =
     rule_applies(EnzymeRules.inactive, specTypes, world, method_table)
 cached_is_inactive_noinl(specTypes::Type, world::UInt, method_table)::Bool =
