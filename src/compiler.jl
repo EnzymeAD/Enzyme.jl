@@ -2405,12 +2405,19 @@ function nested_codegen!(
         end
         LLVM.name!(lfn, entry)
     end
-    # The entry is all that `mod` refers to. Everything else the module defines keeps the names
-    # Julia gave it, which other modules reuse (e.g. the slot `ccall_jl_n_threads_per_pool_0`
-    # of a `ccall`), so make it local to the module. The Julia values it refers to by name are
-    # declarations (see `make_slots_symbolic!`), and stay external.
+    # The entry is all that `mod` refers to, along with any cached thunks imported into
+    # `otherMod` (whose declarations in other modules bind to these definitions at link time
+    # and are later internalized by `internalize_imported_thunks!`). Everything else the
+    # module defines keeps the names Julia gave it, which other modules reuse (e.g. the slot
+    # `ccall_jl_n_threads_per_pool_0` of a `ccall`), so make it local to the module. The
+    # Julia values it refers to by name are declarations (see `make_slots_symbolic!`), and
+    # stay external.
+    imported_thunks = values(enzyme_ctx.imported_thunks)
     for gv in Iterators.flatten((otherMod.functions, otherMod.globals))
         (gv == lfn || isdeclaration(gv)) && continue
+        if gv isa LLVM.Function && !isempty(imported_thunks) && LLVM.name(gv) in imported_thunks
+            continue
+        end
         if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
             gv.linkage = LLVM.API.LLVMInternalLinkage
         end
