@@ -147,15 +147,15 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
         end
         if isa(ce, LLVM.ConstantInt)
             ce = convert(UInt, ce)
+            ce == 0 && return (false, nothing)
             # "small" type tags are indices into a special array
-            ptr = if typetag && ce < (JL_MAX_TAGS << 4)
-                jl_small_typeof = Ptr{Ptr{Cvoid}}(cglobal(:jl_small_typeof))
-                type_idx = ce ÷ Core.sizeof(Ptr{Cvoid})
-                unsafe_load(jl_small_typeof, type_idx + 1)
-            else
-                reinterpret(Ptr{Cvoid}, ce)
+            if ce < (JL_MAX_TAGS << 4)
+                (typetag && ce % Core.sizeof(Ptr{Cvoid}) == 0) || return (false, nothing)
+                found = small_typeof(ce)
+                found === nothing && return (false, nothing)
+                return (true, something(found))
             end
-            val = Base.unsafe_pointer_to_objref(ptr)
+            val = Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, ce))
             return (true, val)
         end
     end
@@ -203,9 +203,12 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
         if nm == "julia.gc_loaded"
             return absint(arg.operands[2], enzyme_ctx, partial, false, false, phis)
         end
-        if nm == "jl_typeof" || nm == "ijl_typeof"
-            vals = abs_typeof(arg.operands[1], enzyme_ctx, partial)
-            return (vals[1], vals[2])
+        if nm == "jl_typeof" || nm == "ijl_typeof" || nm == "julia.typeof"
+            legal, T, byref = abs_typeof(arg.operands[1], enzyme_ctx, partial)
+            if legal && byref != GPUCompiler.BITS_VALUE && T isa DataType && Base.isconcretetype(T)
+                return (true, T)
+            end
+            return (false, nothing)
         end
         if nm == "jl_get_nth_field_checked" || nm == "ijl_get_nth_field_checked"
             if length(arg.arguments) == 2 && isa(arg.operands[2], LLVM.ConstantInt)
@@ -1161,6 +1164,9 @@ function abs_typeof(
                 end
                 legal = false
                 break
+            end
+            if legal && isa(arg.value_type, LLVM.PointerType) && arg.value_type.addrspace == Tracked && byref == GPUCompiler.BITS_VALUE
+                legal = false
             end
             if legal
                 return (true, typ2, byref)

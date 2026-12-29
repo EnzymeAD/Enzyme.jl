@@ -4055,3 +4055,64 @@ function replace_nothing_loads!(mod::LLVM.Module)
     end
     return
 end
+
+function is_typeof_derived(@nospecialize(v::LLVM.Value))::Bool
+    while true
+        if isa(v, LLVM.BitCastInst) || isa(v, LLVM.AddrSpaceCastInst)
+            v = v.operands[1]
+        elseif isa(v, LLVM.ConstantExpr) &&
+                (v.opcode == LLVM.Opcode.BitCast || v.opcode == LLVM.Opcode.AddrSpaceCast)
+            v = v.operands[1]
+        elseif isa(v, LLVM.CallInst)
+            callee = v.called_operand
+            if isa(callee, LLVM.Function) && callee.name == "julia.pointer_from_objref" && length(v.arguments) == 1
+                v = v.operands[1]
+            else
+                break
+            end
+        else
+            break
+        end
+    end
+    isa(v, LLVM.CallInst) || return false
+    callee = v.called_operand
+    return isa(callee, LLVM.Function) &&
+        (callee.name == "julia.typeof" || callee.name == "jl_typeof" || callee.name == "ijl_typeof") &&
+        length(v.arguments) == 1
+end
+
+"""
+    fold_typeof_cmps!(f::LLVM.Function, enzyme_ctx)::Bool
+
+Fold `icmp eq`/`ne` comparisons against `julia.typeof(x)` when `abs_typeof(x)` determines
+the exact concrete Julia type of `x` (for example after `LoopUnrollPass` exposes constant
+indices on `ijl_get_nth_field_checked` over a heterogeneous tuple). Eliminating the
+resulting dead union-split branches before type annotation prevents mismatched loads in
+unreachable branches from receiving conflicting `enzyme_type` / `enzyme_truetype` metadata.
+"""
+function fold_typeof_cmps!(f::LLVM.Function, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    to_replace = Tuple{LLVM.ICmpInst, Bool}[]
+    for bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.ICmpInst) || continue
+        pred = inst.predicate
+        (pred == LLVM.IntPredicate.EQ || pred == LLVM.IntPredicate.NE) || continue
+        lhs = inst.operands[1]
+        rhs = inst.operands[2]
+        (isa(lhs.value_type, LLVM.PointerType) && isa(rhs.value_type, LLVM.PointerType)) || continue
+        (isa(lhs, LLVM.PointerNull) || isa(lhs, LLVM.UndefValue) || isa(rhs, LLVM.PointerNull) || isa(rhs, LLVM.UndefValue)) && continue
+        (is_typeof_derived(lhs) || is_typeof_derived(rhs)) || continue
+        l_ok, l_ty = absint(lhs, enzyme_ctx, false, true, true)
+        (l_ok && l_ty isa Type) || continue
+        r_ok, r_ty = absint(rhs, enzyme_ctx, false, true, true)
+        (r_ok && r_ty isa Type) || continue
+        res = pred == LLVM.IntPredicate.EQ ? (l_ty === r_ty) : (l_ty !== r_ty)
+        push!(to_replace, (inst, res))
+    end
+    isempty(to_replace) && return false
+    i1 = LLVM.Int1Type()
+    for (inst, res) in to_replace
+        replace_uses!(inst, LLVM.ConstantInt(i1, res ? 1 : 0))
+        erase!(inst)
+    end
+    return true
+end
