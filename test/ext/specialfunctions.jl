@@ -8,6 +8,37 @@ Enzyme.Compiler.VERBOSE_ERRORS[] = true
     lgabsg(x) = SpecialFunctions.logabsgamma(x)[1]
     test_scalar(lgabsg, 1.0; rtol = 1.0e-5, atol = 1.0e-5)
     test_scalar(lgabsg, 1.0f0; rtol = 1.0e-5, atol = 1.0e-5)
+
+    # https://github.com/EnzymeAD/Enzyme.jl/issues/2890
+    for x in (0.5, 1.0, 2.5, 10.0, -0.5, -1.5, -17.1)
+        expected = SpecialFunctions.gamma(x) * SpecialFunctions.digamma(x)
+        @test autodiff(Reverse, SpecialFunctions.gamma, Active, Active(x))[1][1] ≈ expected
+        @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, 1.0))[1] ≈ expected
+    end
+    for x in (0.5f0, 2.5f0, -1.5f0)
+        expected = SpecialFunctions.gamma(x) * SpecialFunctions.digamma(x)
+        @test autodiff(Reverse, SpecialFunctions.gamma, Active, Active(x))[1][1] ≈ expected rtol = 1.0e-5
+        @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, 1.0f0))[1] ≈ expected rtol = 1.0e-5
+    end
+    let x = Float16(2.5), expected = SpecialFunctions.gamma(x) * SpecialFunctions.digamma(x)
+        @test autodiff(Reverse, SpecialFunctions.gamma, Active, Active(x))[1][1] ≈ expected rtol = 1.0e-2
+        @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, Float16(1.0)))[1] ≈ expected rtol = 1.0e-2
+    end
+    # Direct libm tgamma/tgammaf ccalls without loggamma in the module
+    raw_tgamma(x) = ccall((:tgamma, SpecialFunctions.libopenlibm), Float64, (Float64,), x)
+    raw_tgammaf(x) = ccall((:tgammaf, SpecialFunctions.libopenlibm), Float32, (Float32,), x)
+    @test autodiff(Reverse, raw_tgamma, Active, Active(2.5))[1][1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
+    @test autodiff(Forward, raw_tgamma, Duplicated(2.5, 1.0))[1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
+    @test autodiff(Reverse, raw_tgammaf, Active, Active(2.5f0))[1][1] ≈ SpecialFunctions.gamma(2.5f0) * SpecialFunctions.digamma(2.5f0) rtol = 1.0e-5
+    @test autodiff(Forward, raw_tgammaf, Duplicated(2.5f0, 1.0f0))[1] ≈ SpecialFunctions.gamma(2.5f0) * SpecialFunctions.digamma(2.5f0) rtol = 1.0e-5
+    # Both gamma and loggamma in the same module (deduplicated digamma injection)
+    gamma_and_loggamma(x) = SpecialFunctions.gamma(x) + SpecialFunctions.loggamma(x)
+    @test autodiff(Reverse, gamma_and_loggamma, Active, Active(2.5))[1][1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5) + SpecialFunctions.digamma(2.5)
+    # Second-order derivatives through gamma
+    dgamma_fwd(x) = autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, 1.0))[1]
+    expected_d2 = SpecialFunctions.gamma(2.5) * (SpecialFunctions.digamma(2.5)^2 + SpecialFunctions.trigamma(2.5))
+    @test autodiff(Forward, dgamma_fwd, Duplicated(2.5, 1.0))[1] ≈ expected_d2
+    @test autodiff(Reverse, dgamma_fwd, Active, Active(2.5))[1][1] ≈ expected_d2
 end
 
 # From https://github.com/JuliaDiff/ChainRules.jl/blob/02e7857e34b5c01067a288262f69cfcb9fce069b/test/rulesets/packages/SpecialFunctions.jl#L1
@@ -62,8 +93,8 @@ end
             test_scalar((y) -> SpecialFunctions.besselkx(2, y), x)
         end
 
+        test_scalar(SpecialFunctions.gamma, x)
         # No derivative defined in Enzyme for libc atm
-        # test_scalar(SpecialFunctions.gamma, x)
         # test_scalar(SpecialFunctions.digamma, x)
         # test_scalar(SpecialFunctions.trigamma, x)
     end
