@@ -47,3 +47,36 @@ using Test
         end
     end
 end
+
+@testset "complex sinpi, cospi, sincospi" begin
+    for z in (1.0 + 0.7im, -2.0 + 0.7im, 1.5 + 0.7im, -1.5 + 0.7im, 0.3 + 0.7im, -1.25 + 0.7im)
+        for fn in (sinpi, cospi, sincospi, tanpi)
+            @testset "$fn($z)" begin
+                for RT in (Const, DuplicatedNoNeed, Duplicated, BatchDuplicatedNoNeed, BatchDuplicated),
+                        Tz in (Const, Duplicated, BatchDuplicated)
+                    if (RT <: Union{BatchDuplicated, BatchDuplicatedNoNeed}) != (Tz <: BatchDuplicated)
+                        Tz <: Const || continue
+                    end
+                    test_forward(fn, RT, (z, Tz))
+                end
+                for RT in (Const, Active), Tz in (Const, Active)
+                    test_reverse(fn, RT, (z, Tz))
+                end
+            end
+        end
+    end
+
+    # ComplexF32 precision preservation
+    for z in (1.5f0 + 0.7f0im, -1.5f0 + 0.7f0im, 1.0f0 + 0.7f0im)
+        df_sin = autodiff(Forward, sinpi, Duplicated(z, one(z)))[1]
+        @test df_sin isa ComplexF32
+        @test df_sin ≈ Float32(π) * cospi(z) rtol = 1.0e-5
+        df_cos = autodiff(Forward, cospi, Duplicated(z, one(z)))[1]
+        @test df_cos isa ComplexF32
+        @test df_cos ≈ -Float32(π) * sinpi(z) rtol = 1.0e-5
+        df_sc = autodiff(Forward, sincospi, Duplicated(z, one(z)))[1]
+        @test df_sc isa Tuple{ComplexF32, ComplexF32}
+        @test df_sc[1] ≈ Float32(π) * cospi(z) rtol = 1.0e-5
+        @test df_sc[2] ≈ -Float32(π) * sinpi(z) rtol = 1.0e-5
+    end
+end
