@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, LLVM, Test
 using StaticArrays
 
 struct T{A, B, C}
@@ -171,4 +171,171 @@ unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
     @test autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(0))[1][1] == 2.0
     @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(0))[1] == 2.0
     @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))
+end
+
+# Static activity analysis for immutable by-ref structs (`BITS_REF`,
+# `enzymejl_parmtype_ref="1"`) containing mixed-activity GC-tracked pointers
+# (e.g. multi-field structs and closures capturing both active and constant
+# arrays passed through `_mapreduce` / recursive `mapreduce_impl`).
+struct SplitByRefTriple{X, V}
+    a::X
+    b::X
+    c::V
+end
+
+@noinline function _use_split_triple(t::SplitByRefTriple)
+    return real(sum(t.b)) * t.c[1] + real(t.a[1]) * 0.0
+end
+
+function _call_split_triple(b, c, a)
+    t = SplitByRefTriple(a, b, c)
+    return _use_split_triple(t)
+end
+
+@noinline function _split_byref_col_dot(V::Matrix{ComplexF64}, q::Matrix{ComplexF64}, c::Int)
+    z = zero(ComplexF64)
+    for i in axes(q, 1)
+        z += conj(V[i, c]) * q[i, c]
+    end
+    return z
+end
+
+function _split_byref_sum_closure(q::Matrix{ComplexF64}, V::Matrix{ComplexF64})
+    k = size(q, 2)
+    z = sum(c -> _split_byref_col_dot(V, q, c), 1:k)
+    return 1 - abs2(z) / k^2
+end
+
+@noinline function _split_byref_rec_sum(t::SplitByRefTriple, i::Int)
+    if i <= 1
+        return real(t.b[1]) * t.c[1] + real(t.a[1]) * 0.0
+    end
+    return real(t.b[i]) * t.c[1] + _split_byref_rec_sum(t, i - 1)
+end
+
+function _call_split_triple_rec(b, c, a)
+    t = SplitByRefTriple(a, b, c)
+    return _split_byref_rec_sum(t, length(b))
+end
+
+mutable struct _MutByRefPair
+    a::Vector{Float64}
+    b::Vector{Float64}
+end
+
+@testset "Split readonly by-ref immutable structs for static activity" begin
+    a = ComplexF64[1.0 + 2im, 3.0 + 4im]
+    b = ComplexF64[2.0 + 1im, 5.0 - 1im]
+    c = [3.0]
+    db = zero(b)
+    dc = zero(c)
+    autodiff(Reverse, Const(_call_split_triple), Active, Duplicated(b, db), Duplicated(c, dc), Const(a))
+    @test db ≈ fill(3.0 + 0im, 2)
+    @test dc ≈ [7.0]
+
+    # Forward mode on the same mixed-activity by-ref struct
+    dfwd = autodiff(
+        Forward,
+        Const(_call_split_triple),
+        Duplicated(b, ComplexF64[1.0 + 0im, 1.0 + 0im]),
+        Duplicated(c, [2.0]),
+        Const(a),
+    )[1]
+    @test dfwd ≈ 2.0 * 3.0 + 7.0 * 2.0
+
+    # Self-recursive callee with mixed-activity by-ref struct (all Julia versions)
+    db_rec = zero(b)
+    dc_rec = zero(c)
+    autodiff(Reverse, Const(_call_split_triple_rec), Active, Duplicated(b, db_rec), Duplicated(c, dc_rec), Const(a))
+    @test db_rec ≈ fill(3.0 + 0im, 2)
+    @test dc_rec ≈ [7.0]
+
+    # Mixed-activity closure through Base._mapreduce (k=4) and recursive mapreduce_impl (k=20)
+    # (Julia 1.10's Base._mapreduce isempty cold path boxes the closure via llvm.memcpy)
+    if VERSION >= v"1.11-"
+        for k in (4, 20)
+            V = [i == j ? 1.0 + 0im : 0.0 + 0im for i in 1:k, j in 1:k]
+            Q = [i == j ? 2.0 + 0im : 0.0 + 0im for i in 1:k, j in 1:k]
+            dQ = zero(Q)
+            autodiff(Reverse, Const(_split_byref_sum_closure), Active, Duplicated(Q, dQ), Const(V))
+            expected = -4.0 / k
+            @test [dQ[i, i] for i in 1:k] ≈ fill(expected + 0im, k)
+        end
+    end
+
+    # IR-level unit tests: splitting + GC invariant + soundness guards
+    triple_ty = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(SplitByRefTriple{Vector{Float64}, Vector{Float64}})))
+    mut_ty = string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(_MutByRefPair)))
+    LLVM.Context() do ctx
+        if LLVM.supports_typed_pointers(ctx)
+            return
+        end
+        mod = parse(
+            LLVM.Module,
+            """
+            source_filename = "start"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+            target triple = "x86_64-linux-gnu"
+
+            declare void @use_ptr(ptr addrspace(10))
+
+            define private void @callee_rec(ptr addrspace(11) nocapture readonly align 8 dereferenceable(24) "enzymejl_parmtype"="$triple_ty" "enzymejl_parmtype_ref"="1" %t, i64 %n) {
+            entry:
+              %p1 = getelementptr inbounds i8, ptr addrspace(11) %t, i64 8
+              %b = load atomic ptr addrspace(10), ptr addrspace(11) %p1 unordered, align 8
+              %p2 = getelementptr inbounds i8, ptr addrspace(11) %t, i64 16
+              %c = load atomic ptr addrspace(10), ptr addrspace(11) %p2 unordered, align 8
+              call void @use_ptr(ptr addrspace(10) %b)
+              call void @use_ptr(ptr addrspace(10) %c)
+              %cond = icmp sgt i64 %n, 0
+              br i1 %cond, label %rec, label %done
+            rec:
+              %n1 = sub i64 %n, 1
+              call void @callee_rec(ptr addrspace(11) nocapture readonly %t, i64 %n1)
+              ret void
+            done:
+              ret void
+            }
+
+            define private void @callee_mut(ptr addrspace(11) nocapture readonly align 8 dereferenceable(16) "enzymejl_parmtype"="$mut_ty" "enzymejl_parmtype_ref"="1" %m) {
+            entry:
+              %a = load ptr addrspace(10), ptr addrspace(11) %m, align 8
+              call void @use_ptr(ptr addrspace(10) %a)
+              ret void
+            }
+
+            define private void @callee_acquire(ptr addrspace(11) nocapture readonly align 8 dereferenceable(24) "enzymejl_parmtype"="$triple_ty" "enzymejl_parmtype_ref"="1" %t) {
+            entry:
+              %a = load atomic ptr addrspace(10), ptr addrspace(11) %t acquire, align 8
+              call void @use_ptr(ptr addrspace(10) %a)
+              ret void
+            }
+
+            define void @caller(ptr addrspace(10) %a, ptr addrspace(10) %b, ptr addrspace(10) %c, ptr addrspace(11) dereferenceable(16) %m) {
+            entry:
+              %slot = alloca [3 x ptr addrspace(10)], align 8
+              store ptr addrspace(10) %a, ptr %slot, align 8
+              %s1 = getelementptr inbounds i8, ptr %slot, i64 8
+              store ptr addrspace(10) %b, ptr %s1, align 8
+              %s2 = getelementptr inbounds i8, ptr %slot, i64 16
+              store ptr addrspace(10) %c, ptr %s2, align 8
+              %cast = addrspacecast ptr %slot to ptr addrspace(11)
+              call void @callee_rec(ptr addrspace(11) nocapture readonly %cast, i64 2)
+              call void @callee_mut(ptr addrspace(11) nocapture readonly %m)
+              call void @callee_acquire(ptr addrspace(11) nocapture readonly %cast)
+              ret void
+            }
+            """,
+        )
+        changed = Enzyme.Compiler.split_readonly_byref_structs!(mod)
+        @test changed
+        LLVM.run!(Enzyme.Compiler.GCInvariantVerifierPass(strong = true), mod)
+        # Recursive immutable BITS_REF callee was split into the two used tracked-pointer fields + i64
+        # and marked with `enzyme_lowered_convention` so nested AD does not re-parse its old signature.
+        @test length(mod.functions["callee_rec"].parameters) == 3
+        @test haskey(mod.functions["callee_rec"].function_attributes, Enzyme.Compiler.LOWERED_CONVENTION_ATTR_KIND)
+        # Mutable struct and acquire atomic load must NOT be split.
+        @test length(mod.functions["callee_mut"].parameters) == 1
+        @test length(mod.functions["callee_acquire"].parameters) == 1
+    end
 end
