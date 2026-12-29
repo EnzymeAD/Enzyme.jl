@@ -273,6 +273,43 @@ end
     end
 end
 
+@noinline _imported_thunk_inner(x) = x[1]^2 + 3.0 * x[2]
+@noinline _imported_thunk_call_inner(x) = Enzyme.gradient(Reverse, _imported_thunk_inner, x)[1][1]
+@noinline _imported_thunk_target(x::Vector{Float64}) = sum(x)
+
+@inline function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_imported_thunk_target)},
+        ::Type{<:Active},
+        x::Duplicated{Vector{Float64}},
+    )
+    v = _imported_thunk_call_inner(x.val)
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? v : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, v)
+end
+
+@inline function Enzyme.EnzymeRules.reverse(
+        config::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_imported_thunk_target)},
+        dret::Active,
+        tape,
+        x::Duplicated{Vector{Float64}},
+    )
+    g = _imported_thunk_call_inner(x.val)
+    x.dval[1] += dret.val * (g + tape)
+    return (nothing,)
+end
+
+@testset "import_cached_autodiff! across nested_codegen! modules" begin
+    # Populate `autodiff_cache` with the inner thunk before outer differentiation.
+    @test Enzyme.gradient(Reverse, _imported_thunk_inner, [1.0, 2.0]) == ([2.0, 3.0],)
+    # Outer primal (`sum`) does not reference the cached thunk; both `@inline` custom
+    # rules emit via `nested_codegen!`, so the first imports the definition and the
+    # second emits a declaration that must bind to it at link time.
+    outer(x) = _imported_thunk_target(x)
+    @test Enzyme.gradient(Reverse, outer, [2.0, 3.0]) == ([8.0, 0.0],)
+end
+
 @testset "link_split_existing!" begin
     LLVM.Context() do ctx
         # Test 1: Differing definitions are preserved as distinct internal specializations
