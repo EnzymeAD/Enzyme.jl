@@ -6897,6 +6897,17 @@ function strip_to_base_ptr(val::LLVM.Value)
     return val
 end
 
+function _has_sret_write_attr(attrs)::Bool
+    for attr in collect(attrs)
+        if is_sret_attr(attr) ||
+                is_string_attr(attr, "enzymejl_returnRoots") ||
+                is_string_attr(attr, "enzymejl_sret_union_bytes")
+            return true
+        end
+    end
+    return false
+end
+
 function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     @assert output == :llvm
 
@@ -7516,6 +7527,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         Ty = eltype(FT)
         reg = active_reg(Ty, job.world)
         if reg == DupState || reg == MixedState
+            API.EnzymeDetectReadonlyOrThrow(mod)
+            sret_allocas = LLVM.AllocaInst[]
             swiftself = has_swiftself(primalf)
             todo = LLVM.Value[primalf.parameters[1 + swiftself]]
             done = Set{LLVM.Value}()
@@ -7615,7 +7628,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                     nm == "julia.gc_alloc_memory"
                                 continue
                             end
-                            if is_readonly(called)
+                            if is_readonly(called) ||
+                                    haskey(called.function_attributes, "enzyme_ReadOnlyOrThrow") ||
+                                    haskey(user.function_attributes, "enzyme_ReadOnlyOrThrow")
+                                push!(doneInst, user)
                                 slegal, foundv, byref = abs_typeof(user, enzyme_ctx)
                                 if slegal
                                     reg2 = active_reg(foundv, job.world)
@@ -7625,6 +7641,44 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 end
                                 push!(todo, user)
                                 continue
+                            end
+                            if haskey(called.function_attributes, "enzyme_LocalReadOnlyOrThrow") ||
+                                    haskey(user.function_attributes, "enzyme_LocalReadOnlyOrThrow")
+                                empty!(sret_allocas)
+                                local_ro_safe = true
+                                for (idx, op) in enumerate(user.arguments)
+                                    is_sret_arg = _has_sret_write_attr(user.argument_attributes[idx]) ||
+                                        (idx <= length(called.parameters) && _has_sret_write_attr(called.parameter_attributes[idx]))
+                                    is_sret_arg || continue
+                                    base = strip_to_base_ptr(op)
+                                    if isa(base, LLVM.AllocaInst)
+                                        push!(sret_allocas, base)
+                                    elseif isa(base, LLVM.Argument)
+                                        caller = base.parent
+                                        pidx = findfirst(==(base), collect(caller.parameters))
+                                        if pidx === nothing || !_has_sret_write_attr(caller.parameter_attributes[pidx])
+                                            local_ro_safe = false
+                                            break
+                                        end
+                                    else
+                                        local_ro_safe = false
+                                        break
+                                    end
+                                end
+                                if local_ro_safe
+                                    push!(doneInst, user)
+                                    for base in sret_allocas
+                                        slegal, foundv, byref = abs_typeof(base, enzyme_ctx)
+                                        if !slegal || !(active_reg(foundv, job.world) in (ActiveState, AnyState))
+                                            push!(todo, base)
+                                        end
+                                    end
+                                    slegal, foundv, byref = abs_typeof(user, enzyme_ctx)
+                                    if !slegal || !(active_reg(foundv, job.world) in (ActiveState, AnyState))
+                                        push!(todo, user)
+                                    end
+                                    continue
+                                end
                             end
                             if !isempty(called.blocks) &&
                                     length(collect(called.uses)) == 1
