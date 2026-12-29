@@ -527,6 +527,20 @@ end
         end
         if Enzyme.Compiler.HAS_GPUCOMPILER_2
             push!(specs, "compile_unhooked_impl" => (Enzyme.Compiler.compile_unhooked_impl, (Symbol, enzymeJobT)))
+            push!(
+                specs,
+                "compile_unhooked_impl (abstract)" => (
+                    Enzyme.Compiler.compile_unhooked_impl,
+                    (Symbol, GPUCompiler.CompilerJob{<:Enzyme.Compiler.EnzymeTarget}),
+                ),
+            )
+            push!(
+                specs,
+                "compile_unhooked (abstract)" => (
+                    GPUCompiler.compile_unhooked,
+                    (Symbol, GPUCompiler.CompilerJob{<:Enzyme.Compiler.EnzymeTarget}),
+                ),
+            )
         end
         for (name, (f, types)) in specs
             precompile(f, types)
@@ -547,9 +561,11 @@ end
             GPUCompiler.relocation_lowering(::FakeBackendJob) = :table
         end
         if isdefined(GPUCompiler, :method_tables)
-            GPUCompiler.method_tables(::FakeBackendJob) = (GPUCompiler.GLOBAL_METHOD_TABLE,)
+            GPUCompiler.method_tables(::FakeBackendJob) = ()
         end
-        GPUCompiler.method_table(::FakeBackendJob) = GPUCompiler.GLOBAL_METHOD_TABLE
+        GPUCompiler.method_table(::FakeBackendJob) = nothing
+        GPUCompiler.prepare_job!(::FakeBackendJob) = nothing
+        GPUCompiler.optimize_module!(::FakeBackendJob, ::LLVM.Module) = nothing
         GPUCompiler.runtime_module(::FakeBackendJob) = Main
 
         invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
