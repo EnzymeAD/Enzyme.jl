@@ -1379,7 +1379,7 @@ function exception_site_job()
     @static if isdefined(GPUCompiler, :uses_exception_sites)
         isassigned(ENZYME_CONTEXT) || return nothing
         job = enzyme_context().primal_job
-        job !== nothing && GPUCompiler.uses_exception_sites(job) && return job
+        job !== nothing && Enzyme._invoke_current_world(GPUCompiler.uses_exception_sites, job)::Bool && return job
     end
     return nothing
 end
@@ -1398,7 +1398,7 @@ function emit_exception_site!(@nospecialize(job::CompilerJob), B::LLVM.IRBuilder
     end
     IRBuilder() do builder
         position!(builder, LLVM.before(ct))
-        GPUCompiler.emit_exception_site!(job, builder, name, reason, ct)
+        Enzyme._invoke_current_world(GPUCompiler.emit_exception_site!, job, builder, name, reason, ct)
     end
     return ct
 end

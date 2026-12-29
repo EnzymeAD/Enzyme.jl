@@ -391,6 +391,12 @@ end
 # other views are specific to a world, so only share inference results within that world
 method_tables(@nospecialize(view::Core.Compiler.MethodTableView)) = (view,)
 
+# Isolate GPUCompiler backend method-table hooks behind a world-preserving typed boundary
+# so loading another GPUCompiler backend (e.g. KernelAbstractions.POCL, CUDA, AMDGPU, Metal)
+# does not invalidate Enzyme's `enzyme_cache_owner`, `get_interpreter`, or `compile_unhooked`.
+@inline _method_table_view(@nospecialize(job::CompilerJob))::Core.Compiler.MethodTableView =
+    Enzyme._invoke_current_world(GPUCompiler.method_table_view, job)::Core.Compiler.MethodTableView
+
 # provide a specific interpreter to use.
 if VERSION >= v"1.11.0-DEV.1552"
     # The owner of the CodeInstances produced by an `EnzymeInterpreter`, compared with
@@ -420,7 +426,7 @@ if VERSION >= v"1.11.0-DEV.1552"
     # a hook whose name differs between its majors.
     enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         EnzymeCacheToken(
-        method_tables(GPUCompiler.method_table_view(job)),
+        method_tables(_method_table_view(job))::Tuple,
         job.world,
         job.config.params.mode == API.DEM_ForwardMode,
         job.config.params.mode != API.DEM_ForwardMode,
@@ -438,7 +444,7 @@ if VERSION >= v"1.11.0-DEV.1552"
     GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         Interpreter.EnzymeInterpreter(
         enzyme_cache_owner(job),
-        GPUCompiler.method_table_view(job),
+        _method_table_view(job),
         job.world,
         job.config.params.mode,
         true
@@ -469,7 +475,7 @@ else
     GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
         Interpreter.EnzymeInterpreter(
         enzyme_ci_cache(job),
-        GPUCompiler.method_table_view(job),
+        _method_table_view(job),
         job.world,
         job.config.params.mode,
         true
@@ -1091,7 +1097,7 @@ non-kernel primal job Enzyme holds and let host addresses into a persisted kerne
 function bakes_julia_values(@nospecialize(job::CompilerJob))::Bool
     @static if HAS_GPUCOMPILER_2
         kernel_job = CompilerJob(job; config = CompilerConfig(job.config; kernel = true))
-        return GPUCompiler.relocation_lowering(kernel_job) === :bake
+        return Enzyme._invoke_current_world(GPUCompiler.relocation_lowering, kernel_job)::Symbol === :bake
     else
         return true
     end
@@ -3583,9 +3589,9 @@ function unwrap_enzyme_job(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:Enzy
     return CompilerJob(job.source, primal_config, job.world)
 end
 GPUCompiler.method_table(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
-    GPUCompiler.method_table(unwrap_enzyme_job(job))
+    Enzyme._invoke_current_world(GPUCompiler.method_table, unwrap_enzyme_job(job))::Union{Nothing, Core.MethodTable}
 GPUCompiler.method_table_view(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
-    GPUCompiler.method_table_view(unwrap_enzyme_job(job))
+    _method_table_view(unwrap_enzyme_job(job))
 
 struct UnknownTapeType end
 

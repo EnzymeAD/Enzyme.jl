@@ -476,6 +476,93 @@ end
     @test ok
 end
 
+@testset "GPUCompiler backend hook invalidations" begin
+    enzymeJobT = Enzyme.Compiler.GPUCompiler.CompilerJob{
+        Enzyme.Compiler.EnzymeTarget{Enzyme.Compiler.GPUCompiler.NativeCompilerTarget},
+        Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+    }
+    @test only(Base.return_types(Enzyme.Compiler.GPUCompiler.get_interpreter, (enzymeJobT,))) ===
+        Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing}
+
+    code = raw"""
+        import Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.Compiler.GPUCompiler
+
+        function isvalid_code(f, types)
+            m = which(f, types)
+            sig = Tuple{Core.Typeof(f), types...}
+            for s in Base.specializations(m)
+                s === nothing && continue
+                if s.specTypes == sig
+                    isdefined(s, :cache) || return false
+                    code = s.cache
+                    while code.max_world != typemax(UInt)
+                        isdefined(code, :next) || return false
+                        code = code.next
+                    end
+                    return true
+                end
+            end
+            return false
+        end
+
+        enzymeJobT = GPUCompiler.CompilerJob{
+            Enzyme.Compiler.EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+            Enzyme.Compiler.EnzymeCompilerParams{Enzyme.Compiler.PrimalCompilerParams},
+        }
+        specs = Any[
+            "exception_site_job" => (Enzyme.Compiler.exception_site_job, ()),
+            "emit_error" => (
+                Enzyme.Compiler.emit_error,
+                (LLVM.IRBuilder, Nothing, String, Type{Enzyme.Compiler.EnzymeRuntimeException}, Nothing),
+            ),
+            "get_interpreter" => (GPUCompiler.get_interpreter, (enzymeJobT,)),
+            "method_table_view" => (job -> GPUCompiler.method_table_view(job), (enzymeJobT,)),
+            "method_table" => (job -> GPUCompiler.method_table(job), (enzymeJobT,)),
+            "bakes_julia_values" => (job -> Enzyme.Compiler.bakes_julia_values(job), (enzymeJobT,)),
+        ]
+        if isdefined(Enzyme.Compiler, :enzyme_cache_owner)
+            push!(specs, "enzyme_cache_owner" => (Enzyme.Compiler.enzyme_cache_owner, (enzymeJobT,)))
+        end
+        if Enzyme.Compiler.HAS_GPUCOMPILER_2
+            push!(specs, "compile_unhooked_impl" => (Enzyme.Compiler.compile_unhooked_impl, (Symbol, enzymeJobT)))
+        end
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        # Simulate loading another GPUCompiler backend (e.g. KernelAbstractions.POCL, Metal, CUDA)
+        struct FakeBackendTarget <: GPUCompiler.AbstractCompilerTarget end
+        struct FakeBackendParams <: GPUCompiler.AbstractCompilerParams end
+        const FakeBackendJob = GPUCompiler.CompilerJob{FakeBackendTarget, FakeBackendParams}
+        if isdefined(GPUCompiler, :uses_exception_sites)
+            GPUCompiler.uses_exception_sites(::FakeBackendJob) = true
+        end
+        if isdefined(GPUCompiler, :emit_exception_site!)
+            GPUCompiler.emit_exception_site!(::FakeBackendJob, ::LLVM.IRBuilder, ::String, ::String, ::LLVM.Instruction) = nothing
+        end
+        if isdefined(GPUCompiler, :relocation_lowering)
+            GPUCompiler.relocation_lowering(::FakeBackendJob) = :table
+        end
+        if isdefined(GPUCompiler, :method_tables)
+            GPUCompiler.method_tables(::FakeBackendJob) = (GPUCompiler.GLOBAL_METHOD_TABLE,)
+        end
+        GPUCompiler.method_table(::FakeBackendJob) = GPUCompiler.GLOBAL_METHOD_TABLE
+        GPUCompiler.runtime_module(::FakeBackendJob) = Main
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 @testset "sizeof, KeySet, and AbstractString invalidations" begin
     code = raw"""
         import Enzyme
