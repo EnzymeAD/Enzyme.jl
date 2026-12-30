@@ -234,13 +234,27 @@ function EnzymeRules.augmented_primal(
 end
 
 
+const DEEPCOPY_PARALLEL_REVERSE = ScopedValue(false)
+
+
+@inline function set_accumulated_field!(obj, i, value)
+    if Base.isconst(typeof(obj), i)
+        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), obj, i - 1, value)
+    else
+        setfield!(obj, i, value)
+    end
+    return nothing
+end
+
+
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
         from::RT,
         primal::RT,
         ::Val{rtact},
-    )::Tuple{RT, RT} where {RT <: Array, rtact}
+        atomic_updates::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT <: Array, rtact, atomic}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -249,13 +263,30 @@ end
     end
     if !haskey(seen, into)
         seen[into] = (into, from)
+        if atomic && RT <: Union{Array{Float32}, Array{Float64}}
+            indices = eachindex(from)
+            checkbounds(into, indices)
+            checkbounds(primal, indices)
+            GC.@preserve into begin
+                for i in indices
+                    Compiler.atomicrmw_add!(pointer(into, i), @inbounds(from[i]))
+                    @inbounds from[i] = zero(eltype(RT))
+                end
+            end
+            return (into, from)
+        end
         for i in eachindex(from)
             isdefinto = isassigned(into, i)
             isdeffrom = isassigned(from, i)
             if isdefinto && isdeffrom
-                tup = accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
-                @inbounds into[i] = tup[1]
-                @inbounds from[i] = tup[2]
+                xi_into, xi_from = into[i], from[i]
+                tup = accumulate_into(xi_into, seen, xi_from, primal[i], Val(rtact), atomic_updates)
+                if !atomic || tup[1] !== xi_into
+                    @inbounds into[i] = tup[1]
+                end
+                if !atomic || tup[2] !== xi_from
+                    @inbounds from[i] = tup[2]
+                end
             elseif !isdefinto && !isdeffrom
                 continue
             else
@@ -272,6 +303,7 @@ end
         from::RT,
         primal::RT,
         ::Val{rtact},
+        ::Val = Val(false),
     )::Tuple{RT, RT} where {RT <: AbstractFloat, rtact}
     return (into + from, RT(0))
 end
@@ -282,20 +314,28 @@ end
         from::RT,
         primal::RT,
         ::Val{rtact},
+        atomic_updates::Val = Val(false),
     )::Tuple{RT, RT} where {RT <: Tuple, rtact}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
     res = ntuple(Val(length(into))) do i
         Base.@_inline_meta
-        @inline accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
+        @inline accumulate_into(into[i], seen, from[i], primal[i], Val(rtact), atomic_updates)
     end
     new_into = map(first, res)
     new_from = map(Base.Fix2(Base.getindex, 2), res)
     return (new_into, new_from)
 end
 
-@inline function accumulate_into(into::RT, seen::IdDict, from::RT, primal::RT, ::Val{rtact})::Tuple{RT, RT} where {RT, rtact}
+@inline function accumulate_into(
+        into::RT,
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        ::Val{rtact},
+        atomic_updates::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT, rtact, atomic}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -313,13 +353,13 @@ end
                     xi_into = getfield(into, i)
                     xi_from = getfield(from, i)
                     xi_primal = getfield(primal, i)
-                    tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                    if Base.isconst(RT, i)
-                        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, i - 1, tup[1])
-                        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, i - 1, tup[2])
-                    else
-                        setfield!(into, i, tup[1])
-                        setfield!(from, i, tup[2])
+                    tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact), atomic_updates)
+                    # Recursion updates array shadows in place. Avoid rewriting shared references.
+                    if !atomic || tup[1] !== xi_into
+                        set_accumulated_field!(into, i, tup[1])
+                    end
+                    if !atomic || tup[2] !== xi_from
+                        set_accumulated_field!(from, i, tup[2])
                     end
                 elseif !isdeffrom && !isdefinto
                     continue
@@ -344,7 +384,7 @@ end
                 xi_into = getfield(into, i)
                 xi_from = getfield(from, i)
                 xi_primal = getfield(primal, i)
-                tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
+                tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact), atomic_updates)
                 flds_into[i] = tup[1]
                 flds_from[i] = tup[2]
             elseif !isdeffrom && !isdefinto
@@ -381,18 +421,27 @@ function EnzymeRules.reverse(
             )
         end
     end
-    rtact = EnzymeRules.runtime_activity(config)
     if EnzymeRules.needs_shadow(config) && !(x isa Const)
-        if EnzymeRules.width(config) == 1
-            accumulate_into(x.dval, IdDict(), shadow, x.val, Val(rtact))
+        rtact = Val(EnzymeRules.runtime_activity(config))
+        if DEEPCOPY_PARALLEL_REVERSE[]
+            reverse_deepcopy!(config, x, shadow, rtact, Val(true))
         else
-            for i in 1:EnzymeRules.width(config)
-                accumulate_into(x.dval[i], IdDict(), shadow[i], x.val, Val(rtact))
-            end
+            reverse_deepcopy!(config, x, shadow, rtact, Val(false))
         end
     end
 
     return (nothing,)
+end
+
+@inline function reverse_deepcopy!(config, x, shadow, rtact::Val, atomic_updates::Val)
+    if EnzymeRules.width(config) == 1
+        accumulate_into(x.dval, IdDict(), shadow, x.val, rtact, atomic_updates)
+    else
+        for i in 1:EnzymeRules.width(config)
+            accumulate_into(x.dval[i], IdDict(), shadow[i], x.val, rtact, atomic_updates)
+        end
+    end
+    return nothing
 end
 
 function EnzymeRules.reverse(
@@ -526,7 +575,9 @@ function EnzymeRules.reverse(
     fwd_thunk, rev_thunk =
         autodiff_thunk(config2, BodyTy, Const, typeof(count), map(typeof, args)...)
 
-    Enzyme.pmap(pmap_rev, count.val, tapes, rev_thunk, body, args...)
+    @with DEEPCOPY_PARALLEL_REVERSE => (DEEPCOPY_PARALLEL_REVERSE[] || Threads.nthreads() > 1) begin
+        Enzyme.pmap(pmap_rev, count.val, tapes, rev_thunk, body, args...)
+    end
 
     TapeType = EnzymeRules.tape_type(fwd_thunk)
 

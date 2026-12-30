@@ -1156,3 +1156,51 @@ end
     @test UnoptimizedThreads.reverse([1.0, 2.0, 3.0]) ≈ [2.0, 4.0, 6.0]
     @test UnoptimizedThreads.forward([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]) ≈ 8.0
 end
+
+struct DeepcopyBuffer{T}
+    storage::Vector{T}
+end
+
+struct DeepcopyProblem{T}
+    state::DeepcopyBuffer{T}
+    aliases::Tuple{Vector{T}}
+end
+
+DeepcopyProblem(x::Vector) = DeepcopyProblem(DeepcopyBuffer(x), (x,))
+
+copy_total(x::Vector) = sum(x)
+copy_total(x::DeepcopyProblem) = sum(x.state.storage) + sum(only(x.aliases))
+
+function threaded_deepcopy_total(x, ::Type{T}) where {T}
+    y = zeros(T, 2)
+    Threads.@threads for i in eachindex(y)
+        y[i] = i * copy_total(deepcopy(x))
+    end
+    return sum(y)
+end
+
+@testset "Reverse of concurrent deepcopy ($(Threads.nthreads()) threads)" begin
+    mode = Enzyme.set_runtime_activity(ReverseWithPrimal)
+    for T in (Float32, Float64), wrap in (identity, DeepcopyProblem)
+        @testset "$T $wrap" begin
+            x = ones(T, 2^17)
+            dx = zero(x)
+            input = wrap(x)
+            shadow = wrap(dx)
+            weight = wrap === identity ? T(3) : T(6)
+            for _ in 1:24
+                fill!(dx, zero(T))
+                _, primal = autodiff(
+                    mode, threaded_deepcopy_total, Active, Duplicated(input, shadow), Const(T)
+                )
+                @test primal === weight * length(x)
+                @test all(==(one(T)), x)
+                @test all(==(weight), dx)
+            end
+            if shadow isa DeepcopyProblem
+                @test shadow.state.storage === dx
+                @test only(shadow.aliases) === dx
+            end
+        end
+    end
+end
