@@ -336,3 +336,75 @@ const U0_test = [2.0]
         @test autodiff(Forward, Const(f_custom_rule), Duplicated, Duplicated(0.7, 1.0)) == (7.0,)
     end
 end
+
+@testset "Reverse deepcopy with mixed shadows" begin
+    struct MixedCopyCache
+        rate::Float64
+        buf::Vector{Float64}
+        alias::Tuple{Vector{Float64}}
+    end
+    struct MixedCopySolution
+        u::Vector{Float64}
+        cache::MixedCopyCache
+    end
+    MixedCopyCache(rate, buf) = MixedCopyCache(rate, buf, (buf,))
+
+    solution_loss(s) = sum(abs2, deepcopy(s).u)
+    function cache_loss(c)
+        d = deepcopy(c)
+        return d.rate * sum(d.buf) + sum(only(d.alias))
+    end
+    constructed_loss(p) = cache_loss(MixedCopyCache(p[1], [1.0, 3.0]))
+    function cache_loss!(out, c)
+        out[] = cache_loss(c)
+        return nothing
+    end
+
+    @testset "Duplicated solution with mixed cache" begin
+        x = MixedCopySolution([2.0, 3.0], MixedCopyCache(0.7, [1.0]))
+        dx = make_zero(x)
+        autodiff(set_runtime_activity(Reverse), solution_loss, Active, Duplicated(x, dx))
+        @test dx.u == [4.0, 6.0]
+        @test iszero(dx.cache.rate)
+        @test dx.cache.buf == [0.0]
+    end
+
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        @testset "Constructed cache with $mode" begin
+            @test only(Enzyme.gradient(mode, constructed_loss, [2.0])) == [4.0]
+        end
+
+        @testset "Single mixed shadow with $mode" begin
+            c = MixedCopyCache(2.0, [1.0, 3.0])
+            buf = [5.0, 7.0]
+            dc = Ref(MixedCopyCache(-1.0, buf))
+            autodiff(mode, cache_loss, Active, MixedDuplicated(c, dc))
+            @test dc[].rate == 3.0
+            @test buf == [8.0, 10.0]
+            @test dc[].buf === only(dc[].alias) === buf
+            @test c.buf == [1.0, 3.0]
+        end
+
+        @testset "Batched mixed shadows with $mode" begin
+            c = MixedCopyCache(2.0, [1.0, 3.0])
+            bufs = ([5.0, 7.0], [-2.0, -3.0])
+            dc = (Ref(MixedCopyCache(-1.0, bufs[1])), Ref(MixedCopyCache(3.0, bufs[2])))
+            out, seeds = Ref(0.0), (Ref(1.0), Ref(-2.0))
+            autodiff(mode, cache_loss!, Const, BatchDuplicated(out, seeds), BatchMixedDuplicated(c, dc))
+            @test out[] == 12.0
+            @test (dc[1][].rate, dc[2][].rate) == (3.0, -5.0)
+            @test bufs == ([8.0, 10.0], [-8.0, -9.0])
+            @test all(i -> dc[i][].buf === only(dc[i][].alias) === bufs[i], 1:2)
+        end
+    end
+
+    @testset "Runtime-inactive nested buffer" begin
+        buf = [1.0, 3.0]
+        c = MixedCopyCache(2.0, buf)
+        dc = Ref(MixedCopyCache(0.0, buf))
+        autodiff(set_runtime_activity(Reverse), cache_loss, Active, MixedDuplicated(c, dc))
+        @test dc[].rate == 4.0
+        @test buf == [1.0, 3.0]
+        @test dc[].buf === only(dc[].alias) === buf
+    end
+end

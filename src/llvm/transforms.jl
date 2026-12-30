@@ -2108,7 +2108,7 @@ function fix_decayaddr!(mod::LLVM.Module)
                         B = IRBuilder()
                         position!(B, LLVM.after(st))
                         op1 = inst.operands[1]
-                        cst = addrspacecast!(B, op1, LLVM.isopaque(op1.value_type) ? LLVM.PointerType(Derived) : LLVM.PointerType(op1.value_type.element_type))
+                        cst = addrspacecast!(B, op1, derived_pointer_type(op1.value_type))
                         gep2 = gep!(B, st.source_element_type, cst, LLVM.Value[op for op in @view st.operands[2:end]])
                         for st2 in torem
                             if isa(st2, LLVM.StoreInst)

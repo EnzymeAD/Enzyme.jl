@@ -16,6 +16,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Fixed
 
+- Reverse differentiation of `deepcopy` accumulates array and scalar derivatives for mixed-activity arguments, including batched shadows.
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
