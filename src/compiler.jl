@@ -496,6 +496,9 @@ const cmplx_known_ops =
     Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.inv) => (:cmplx_inv, 1, nothing),
     typeof(Base.sqrt) => (:cmplx_sqrt, 1, nothing),
+    typeof(Base.sinpi) => (:cmplx_sinpi, 1, nothing),
+    typeof(Base.cospi) => (:cmplx_cospi, 1, nothing),
+    typeof(Base.sincospi) => (:cmplx_sincospi, 1, nothing),
 )
 const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.cbrt) => (:cbrt, 1, nothing),
@@ -542,14 +545,16 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     typeof(Base.fma_emulated) => (:fma, 3, nothing),
 )
 
-# Symbol stem -> Julia function type to inject when Enzyme emits calls to `<stem>` / `<stem>f`
-# (e.g. `digamma` / `digammaf` for `tgamma` / `lgamma` derivatives when SpecialFunctions is loaded).
-const known_fn_implementations = Dict{Symbol, DataType}()
+# Symbol stem -> (Julia function type, arity) to inject when Enzyme emits calls to `<stem>` / `<stem>f`
+# (e.g. `digamma` / `digammaf` for `tgamma` / `lgamma` derivatives, or `gamma_inc_da` / `gamma_inc_dx`
+# for `gamma_inc` derivatives when SpecialFunctions is loaded).
+const known_fn_implementations = Dict{Symbol, Tuple{DataType, Int}}()
 
 function inject_fn_implementation!(
         injected::Set{String},
         name::Symbol,
         @nospecialize(fnty::Type),
+        arity::Int,
         mode::API.CDerivativeMode,
         mod::LLVM.Module,
         world::UInt,
@@ -563,7 +568,14 @@ function inject_fn_implementation!(
         (isempty(decl.blocks) && !isempty(decl.uses)) || continue
         push!(injected, fname)
 
-        funcspec = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, fnty, Tuple{JT}, world)
+        argtypes = if arity == 1
+            Tuple{JT}
+        elseif arity == 2
+            Tuple{JT, JT}
+        else
+            error("Unsupported arity $arity for injected function $name")
+        end
+        funcspec = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, fnty, argtypes, world)
         llvmf = nested_codegen!(mode, mod, funcspec)
         llvmf_name = llvmf.name
 
@@ -602,6 +614,10 @@ end
                             legal = false
                         end
                     elseif name == :jl_rem2pi
+                    elseif name == :gamma_inc_jl
+                        if !(T == Float64 && sparam_vals[2] == Float64 && sparam_vals[3] <: Integer)
+                            legal = false
+                        end
                     else
                         if !all(==(T), sparam_vals)
                             legal = false
@@ -619,7 +635,7 @@ end
         name, arity, toinject = cmplx_known_ops[func]
         Tys = (Complex{Float32}, Complex{Float64})
         if length(sparam_vals) == arity
-            if name == :cmplx_in || name == :cmplx_jn || name == :cmplx_yn
+            if name == :cmplx_in || name == :cmplx_jn || name == :cmplx_yn || name == :cmplx_kn
                 if (sparam_vals[2] ∈ Tys) && sparam_vals[2].parameters[1] == sparam_vals[1]
                     return name, toinject, sparam_vals[2]
                 end
@@ -7868,10 +7884,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     injected = Set{String}()
     for (name, fnty) in state.fnsToInject
-        inject_fn_implementation!(injected, name, fnty, mode, mod, job.world, enzyme_ctx)
+        inject_fn_implementation!(injected, name, fnty, 1, mode, mod, job.world, enzyme_ctx)
     end
-    for (name, fnty) in known_fn_implementations
-        inject_fn_implementation!(injected, name, fnty, mode, mod, job.world, enzyme_ctx)
+    for (name, (fnty, arity)) in known_fn_implementations
+        inject_fn_implementation!(injected, name, fnty, arity, mode, mod, job.world, enzyme_ctx)
     end
 
     API.EnzymeReplaceFunctionImplementation(mod)
