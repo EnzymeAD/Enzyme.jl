@@ -210,18 +210,16 @@ const LBT = LinearAlgebra.BLAS.libblastrampoline
 
 @noinline function blasdot(x, y)
     n = length(x)
-    s = GC.@preserve x y begin
+    GC.@preserve x y begin
         DX, incx = LinearAlgebra.BLAS.vec_pointer_stride(x)
         DY, incy = LinearAlgebra.BLAS.vec_pointer_stride(y)
-        result = Ref{ComplexF64}()
         ccall(
-            (LinearAlgebra.BLAS.@blasfunc(cblas_zdotc_sub), LBT), Cvoid,
-            (LinearAlgebra.BLAS.BlasInt, Ptr{ComplexF64}, LinearAlgebra.BLAS.BlasInt, Ptr{ComplexF64}, LinearAlgebra.BLAS.BlasInt, Ptr{ComplexF64}),
-            n, DX, incx, DY, incy, result
+            (LinearAlgebra.BLAS.@blasfunc(cblas_zswap), LBT), Cvoid,
+            (LinearAlgebra.BLAS.BlasInt, Ptr{ComplexF64}, LinearAlgebra.BLAS.BlasInt, Ptr{ComplexF64}, LinearAlgebra.BLAS.BlasInt),
+            n, DX, incx, DY, incy
         )
-        result[]
     end
-    return s
+    return x[1]
 end
 
 function fwd(x, y)
