@@ -993,52 +993,40 @@ function enzyme_custom_setup_args(
                 if mixed
                     @assert !is_constant_value(gutils, op)
                     @assert arg.cc === GPUCompiler.BITS_REF
-                    RefTy = arg.typ
-                    if width != 1
-                        RefTy = NTuple{Int(width), RefTy}
-                    end
-                    llrty = convert(LLVMType, RefTy)
-                    RefTy = Base.RefValue{RefTy}
-                    refal0 = refal = emit_allocobj!(B, RefTy, "mixed")
-                    refal = bitcast!(
-                        B,
-                        refal,
-                        LLVM.PointerType(llrty, refal.value_type.addrspace),
-                    )
-
+                    RefTy = Base.RefValue{arg.typ}
+                    llrty = convert(LLVMType, arg.typ)
                     ptr_val = ival
-                    ival = UndefValue(LLVM.LLVMType(API.EnzymeGetShadowType(width, llrty)))
+                    ival = UndefValue(siarty)
                     for idx in 1:width
-                        ev = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
+                        ev = width == 1 ? ptr_val : extract_value!(B, ptr_val, idx - 1)
                         ld = load!(B, llrty, ev, "rules_mixed_shadow_load")
                         ld.metadata["enzyme_mustcache"] = MDNode(LLVM.Metadata[])
                         if n_primal_roots > 0
-                            sroots = (width == 1) ? roots_ival : extract_value!(B, roots_ival, idx - 1)
+                            sroots = width == 1 ? roots_ival : extract_value!(B, roots_ival, idx - 1)
                             ld = recombine_value!(B, ld, sroots)
                         end
-                        ival = (width == 1) ? ld : insert_value!(B, ival, ld, idx - 1)
+                        ref = emit_allocobj!(B, RefTy, "mixed")
+                        refptr = bitcast!(B, ref, LLVM.PointerType(llrty, ref.value_type.addrspace))
+                        store!(B, ld, refptr)
+                        emit_writebarrier!(B, get_julia_inner_types(B, ref, ld))
+
+                        if n_shadow_roots != 0
+                            @assert n_shadow_roots == n_primal_roots + width
+                            rptr = inbounds_gep!(
+                                B,
+                                LLVM.ArrayType(T_prjlvalue, n_shadow_roots),
+                                shadow_roots,
+                                [
+                                    LLVM.ConstantInt(LLVM.IntType(64), 0),
+                                    LLVM.ConstantInt(LLVM.IntType(64), n_primal_roots + idx - 1),
+                                ]
+                            )
+                            store!(B, ref, rptr)
+                        end
+
+                        ival = width == 1 ? ref : insert_value!(B, ival, ref, idx - 1)
+                        push!(mixeds, (ev, arg.typ, refptr))
                     end
-                    store!(B, ival, refal)
-
-                    emit_writebarrier!(B, get_julia_inner_types(B, refal0, ival))
-
-                    if n_shadow_roots != 0
-                        @assert n_shadow_roots == n_primal_roots + 1
-
-                        rptr = inbounds_gep!(
-                            B,
-                            LLVM.ArrayType(T_prjlvalue, n_primal_roots),
-                            shadow_roots,
-                            [
-                                LLVM.ConstantInt(LLVM.IntType(64), 0),
-                                LLVM.ConstantInt(LLVM.IntType(32), n_shadow_roots - 1),
-                            ]
-                        )
-                        store!(B, refal0, rptr)
-                    end
-
-                    ival = refal0
-                    push!(mixeds, (ptr_val, arg.typ, refal))
                 end
 
                 @assert ival !== nothing
@@ -1180,6 +1168,11 @@ function enzyme_custom_setup_ret(
             roots_needsPrimal = roots_activep == API.DFT_DUP_ARG || roots_activep == API.DFT_CONSTANT
             roots_needsShadowP = roots_activep == API.DFT_DUP_ARG || roots_activep == API.DFT_DUP_NONEED
         end
+    end
+
+    if may_have_active_reg && sret !== nothing && returnRoots !== nothing &&
+            is_base_deepcopy(mi) && active_reg(RealRt, world) == MixedState
+        may_have_active_reg = false
     end
 
     if !needsPrimal && activep == API.DFT_DUP_ARG
@@ -2333,6 +2326,31 @@ function nthfield_if_byref!(B, isboxed, sret_union_type, res)
     return call!(B, fty, func, [isboxed, sret_union_type, res])
 end
 
+is_base_deepcopy(mi::Core.MethodInstance) =
+    mi.def.module === Base && Base.unwrap_unionall(mi.specTypes).parameters[1] === typeof(Base.deepcopy)
+
+function deepcopy_sret_shadow!(B, alloctx, orig, gutils, tape, width, root_count)
+    sret_idx = something(sret_operand_index(orig), 1 + has_swiftself(orig.called_operand))
+    sret = orig.operands[sret_idx]
+    if is_constant_value(gutils, sret)
+        return tape
+    end
+    buffers = lookup_value(gutils, invert_pointer(gutils, sret, B), B)
+    roots = create_rooted_array(alloctx, root_count)
+    value = tape
+    for lane in 1:width
+        shadow = width == 1 ? tape : extract_value!(B, tape, lane - 1)
+        buffer = width == 1 ? buffers : extract_value!(B, buffers, lane - 1)
+        # The Julia objects come from the tape; the inline cotangent lives in sret.
+        extract_roots_from_value!(B, shadow, roots)
+        llty = shadow.value_type
+        cotangent = recombine_value_ptr!(B, llty, buffer, roots)
+        extract_nonjlvalues_into!(B, llty, buffer, LLVM.null(llty))
+        value = width == 1 ? cotangent : insert_value!(B, value, cotangent, lane - 1)
+    end
+    return value
+end
+
 function enzyme_custom_common_rev(
         forward::Bool,
         B::LLVM.IRBuilder,
@@ -2552,6 +2570,14 @@ function enzyme_custom_common_rev(
             tape = extract_value!(B, tape, length(byval_tapes))
         else
             tape = nothing
+        end
+    end
+
+    if !forward && needsShadowJL && is_base_deepcopy(mi) &&
+            ami.def.module === Enzyme && final_mi.def.module === Enzyme
+        _, prim_sret, prim_roots = get_return_info(RealRt)
+        if prim_sret !== nothing && prim_roots !== nothing && active_reg(RealRt, world) == MixedState
+            tape = deepcopy_sret_shadow!(B, alloctx, orig, gutils, tape, width, return_roots_count(prim_roots))
         end
     end
 
@@ -3316,18 +3342,9 @@ function enzyme_custom_common_rev(
             idx += 1
         end
 
-        for (ptr_val, argTyp, refal) in mixeds
-            RefTy = argTyp
-            if width != 1
-                RefTy = NTuple{Int(width), RefTy}
-            end
-            curs = load!(B, convert(LLVMType, RefTy), refal, "rules_mixed_prestore")
-
-            for idx in 1:width
-                evp = (width == 1) ? ptr_val : extract_value!(B, ptr_val, idx - 1)
-                evcur = (width == 1) ? curs : extract_value!(B, curs, idx - 1)
-                store_nonjl_types!(B, evcur, evp)
-            end
+        for (ptr, arg_typ, refptr) in mixeds
+            shadow = load!(B, convert(LLVMType, arg_typ), refptr, "rules_mixed_prestore")
+            store_nonjl_types!(B, shadow, ptr)
         end
     end
 

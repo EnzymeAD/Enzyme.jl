@@ -361,6 +361,18 @@ end
 end
 
 
+@inline function accumulate_into(into, from, primal, rtact::Val)
+    accumulate_into(into, IdDict(), from, primal, rtact)
+    return nothing
+end
+
+@inline function accumulate_into(into::Base.RefValue{T}, from::T, primal::T, rtact::Val) where {T}
+    # A mixed shadow's box can replace its immutable payload.
+    into[] = first(accumulate_into(into[], IdDict(), from, primal, rtact))
+    return nothing
+end
+
+
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(Base.deepcopy)},
@@ -384,10 +396,10 @@ function EnzymeRules.reverse(
     rtact = EnzymeRules.runtime_activity(config)
     if EnzymeRules.needs_shadow(config) && !(x isa Const)
         if EnzymeRules.width(config) == 1
-            accumulate_into(x.dval, IdDict(), shadow, x.val, Val(rtact))
+            accumulate_into(x.dval, shadow, x.val, Val(rtact))
         else
             for i in 1:EnzymeRules.width(config)
-                accumulate_into(x.dval[i], IdDict(), shadow[i], x.val, Val(rtact))
+                accumulate_into(x.dval[i], shadow[i], x.val, Val(rtact))
             end
         end
     end
