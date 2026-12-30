@@ -1,5 +1,7 @@
 using SpecialFunctions
 
+const _libopenlibm = SpecialFunctions.libopenlibm
+
 include("../common.jl")
 
 Enzyme.Compiler.VERBOSE_ERRORS[] = true
@@ -25,8 +27,8 @@ Enzyme.Compiler.VERBOSE_ERRORS[] = true
         @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, Float16(1.0)))[1] ≈ expected rtol = 1.0e-2
     end
     # Direct libm tgamma/tgammaf ccalls without loggamma in the module
-    raw_tgamma(x) = ccall((:tgamma, SpecialFunctions.libopenlibm), Float64, (Float64,), x)
-    raw_tgammaf(x) = ccall((:tgammaf, SpecialFunctions.libopenlibm), Float32, (Float32,), x)
+    raw_tgamma(x) = ccall((:tgamma, _libopenlibm), Float64, (Float64,), x)
+    raw_tgammaf(x) = ccall((:tgammaf, _libopenlibm), Float32, (Float32,), x)
     @test autodiff(Reverse, raw_tgamma, Active, Active(2.5))[1][1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
     @test autodiff(Forward, raw_tgamma, Duplicated(2.5, 1.0))[1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
     @test autodiff(Reverse, raw_tgammaf, Active, Active(2.5f0))[1][1] ≈ SpecialFunctions.gamma(2.5f0) * SpecialFunctions.digamma(2.5f0) rtol = 1.0e-5
@@ -87,6 +89,7 @@ end
         test_scalar(SpecialFunctions.bessely0, x)
         test_scalar(SpecialFunctions.bessely1, x)
         test_scalar((y) -> SpecialFunctions.bessely(2, y), x)
+        test_scalar((y) -> SpecialFunctions.besselk(2, y), x)
 
         if x isa Real
             test_scalar((y) -> SpecialFunctions.besselyx(2, y), x)
@@ -155,5 +158,124 @@ end
         test_scalar(a -> first(SpecialFunctions.beta_inc_inv(a, b, p)), a)
         test_scalar(b -> first(SpecialFunctions.beta_inc_inv(a, b, p)), b)
         test_scalar(p -> first(SpecialFunctions.beta_inc_inv(a, b, p)), p)
+    end
+end
+
+# x/ref: https://github.com/EnzymeAD/Enzyme.jl/issues/3585
+@testset "besselk" begin
+    for nu in (0, 1, 2, 0.5, 1.5, -2.0)
+        for x in (0.5, 1.5, 3.0, 1.5 + 0.3im, 2.0 - 0.7im)
+            expected = -0.5 * (SpecialFunctions.besselk(nu - 1, x) + SpecialFunctions.besselk(nu + 1, x))
+            if x isa Real
+                @test autodiff(Reverse, y -> SpecialFunctions.besselk(nu, y), Active, Active(x))[1][1] ≈ expected
+                @test autodiff(Forward, y -> SpecialFunctions.besselk(nu, y), Duplicated(x, 1.0))[1] ≈ expected
+            else
+                @test autodiff(Forward, y -> SpecialFunctions.besselk(nu, y), Duplicated(x, one(x)))[1] ≈ expected
+                @test autodiff(Reverse, y -> real(SpecialFunctions.besselk(nu, y)), Active, Active(x))[1][1] ≈ conj(expected)
+                @test autodiff(Reverse, y -> imag(SpecialFunctions.besselk(nu, y)), Active, Active(x))[1][1] ≈ conj(-im * expected)
+            end
+        end
+    end
+    for (nu, x) in ((2.0f0, 1.5f0), (2.0f0, 1.5f0 + 0.3f0im))
+        expected = -0.5f0 * (SpecialFunctions.besselk(nu - 1, x) + SpecialFunctions.besselk(nu + 1, x))
+        if x isa Real
+            @test autodiff(Reverse, y -> SpecialFunctions.besselk(nu, y), Active, Active(x))[1][1] ≈ expected rtol = 1.0e-5
+            @test autodiff(Forward, y -> SpecialFunctions.besselk(nu, y), Duplicated(x, 1.0f0))[1] ≈ expected rtol = 1.0e-5
+        else
+            @test autodiff(Forward, y -> SpecialFunctions.besselk(nu, y), Duplicated(x, one(x)))[1] ≈ expected rtol = 1.0e-5
+            @test autodiff(Reverse, y -> real(SpecialFunctions.besselk(nu, y)), Active, Active(x))[1][1] ≈ conj(expected) rtol = 1.0e-5
+        end
+    end
+end
+
+# Complex gamma/loggamma at negative integer and half-integer real parts (exercises cmplx_sinpi)
+@testset "complex gamma reflection" begin
+    for z in (-1.5 + 0.7im, -2.0 + 0.7im, -0.5 + 0.3im)
+        expected_lg = SpecialFunctions.digamma(z)
+        expected_g = SpecialFunctions.gamma(z) * expected_lg
+        @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(z, one(z)))[1] ≈ expected_g
+        @test autodiff(Reverse, w -> real(SpecialFunctions.gamma(w)), Active, Active(z))[1][1] ≈ conj(expected_g)
+        @test autodiff(Forward, SpecialFunctions.loggamma, Duplicated(z, one(z)))[1] ≈ expected_lg
+        @test autodiff(Reverse, w -> real(SpecialFunctions.loggamma(w)), Active, Active(z))[1][1] ≈ conj(expected_lg)
+    end
+end
+
+# x/ref: https://github.com/EnzymeAD/Enzyme.jl/issues/3580
+@testset "incomplete gamma: gamma_inc" begin
+    # Include integer and half-integer shapes where SpecialFunctions takes `gamma_inc_fsum` / `erfc`,
+    # as well as small, moderate, and large shapes across lower-series and upper-CF regimes.
+    for a in (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 10.0, 50.0)
+        for x in (0.1, 0.5, 1.0, 1.5, 2.0, 5.0, 20.0)
+            test_scalar(t -> SpecialFunctions.gamma_inc(t, x)[1], a; rtol = 1.0e-6, atol = 1.0e-8)
+            test_scalar(t -> SpecialFunctions.gamma_inc(t, x)[2], a; rtol = 1.0e-6, atol = 1.0e-8)
+            test_scalar(y -> SpecialFunctions.gamma_inc(a, y)[1], x; rtol = 1.0e-6, atol = 1.0e-8)
+            test_scalar(y -> SpecialFunctions.gamma_inc(a, y)[2], x; rtol = 1.0e-6, atol = 1.0e-8)
+        end
+    end
+
+    # Simultaneous active (a, x) returning both (P, Q)
+    let a = 1.5, x = 2.0
+        dP_da = autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, x)[1], Active, Active(a))[1][1]
+        dP_dx = autodiff(Reverse, y -> SpecialFunctions.gamma_inc(a, y)[1], Active, Active(x))[1][1]
+        da, dx = autodiff(Reverse, (t, y) -> 2.0 * SpecialFunctions.gamma_inc(t, y)[1] - 3.0 * SpecialFunctions.gamma_inc(t, y)[2], Active, Active(a), Active(x))[1]
+        @test da ≈ 5.0 * dP_da
+        @test dx ≈ 5.0 * dP_dx
+        dP_fwd, dQ_fwd = autodiff(Forward, SpecialFunctions.gamma_inc, Duplicated(a, 1.0), Duplicated(x, 2.0))[1]
+        @test dP_fwd ≈ dP_da + 2.0 * dP_dx
+        @test dQ_fwd ≈ -(dP_da + 2.0 * dP_dx)
+    end
+
+    # 3-arg ind = 0, 1, 2 (ind = 1, 2 compute the primal to reduced precision, so compare against ind = 0)
+    let dP_da = autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 2.0, 0)[1], Active, Active(1.0))[1][1],
+            dQ_da = autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 2.0, 0)[2], Active, Active(1.5))[1][1],
+            dP_dx = autodiff(Reverse, x -> SpecialFunctions.gamma_inc(1.5, x, 0)[1], Active, Active(2.0))[1][1]
+        for ind in (0, 1, 2)
+            @test autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 2.0, ind)[1], Active, Active(1.0))[1][1] ≈ dP_da
+            @test autodiff(Forward, a -> SpecialFunctions.gamma_inc(a, 2.0, ind)[1], Duplicated(1.0, 1.0))[1] ≈ dP_da
+            @test autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 2.0, ind)[2], Active, Active(1.5))[1][1] ≈ dQ_da
+            @test autodiff(Reverse, x -> SpecialFunctions.gamma_inc(1.5, x, ind)[1], Active, Active(2.0))[1][1] ≈ dP_dx
+        end
+    end
+
+    # Large shape and upper tail regimes
+    for (a, x) in ((1000.0, 990.0), (1000.0, 1000.0), (1000.0, 1010.0), (1.0e5, 1.0e5), (1.0e5, 1.005e5))
+        h = a * 1.0e-6
+        fd = (SpecialFunctions.gamma_inc(a + h, x)[1] - SpecialFunctions.gamma_inc(a - h, x)[1]) / (2 * h)
+        @test autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, x)[1], Active, Active(a))[1][1] ≈ fd rtol = 1.0e-5
+        @test autodiff(Forward, t -> SpecialFunctions.gamma_inc(t, x)[1], Duplicated(a, 1.0))[1] ≈ fd rtol = 1.0e-5
+    end
+    # Deep upper tail (x >> a) preserves relative precision on Q
+    let a = 1.0, x = 500.0
+        expected = -4.840308811074356e-217
+        @test autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, x)[1], Active, Active(a))[1][1] ≈ expected rtol = 1.0e-10
+        @test autodiff(Forward, t -> SpecialFunctions.gamma_inc(t, x)[2], Duplicated(a, 1.0))[1] ≈ -expected rtol = 1.0e-10
+    end
+
+    # Boundary x == 0
+    @test autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 0.0)[1], Active, Active(2.0))[1][1] == 0.0
+    @test autodiff(Forward, a -> SpecialFunctions.gamma_inc(a, 0.0)[1], Duplicated(2.0, 1.0))[1] == 0.0
+    @test autodiff(Forward, x -> SpecialFunctions.gamma_inc(2.0, x)[1], Duplicated(0.0, 1.0))[1] == 0.0
+    @test autodiff(Forward, x -> SpecialFunctions.gamma_inc(1.0, x)[1], Duplicated(0.0, 1.0))[1] == 1.0
+
+    # Float32, Float16, integer argument, and BatchDuplicated
+    let a = 1.5f0, x = 2.0f0
+        r_f64 = autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, Float64(x))[1], Active, Active(Float64(a)))[1][1]
+        r_f32 = autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, x)[1], Active, Active(a))[1][1]
+        f_f32 = autodiff(Forward, t -> SpecialFunctions.gamma_inc(t, x)[1], Duplicated(a, 1.0f0))[1]
+        @test r_f32 isa Float32
+        @test f_f32 isa Float32
+        @test r_f32 ≈ Float32(r_f64) rtol = 1.0e-5
+        @test f_f32 ≈ Float32(r_f64) rtol = 1.0e-5
+    end
+    let a = Float16(1.5), x = Float16(2.0)
+        r_f64 = autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, Float64(x))[1], Active, Active(Float64(a)))[1][1]
+        @test autodiff(Reverse, t -> SpecialFunctions.gamma_inc(t, x)[1], Active, Active(a))[1][1] ≈ Float16(r_f64) rtol = 1.0e-2
+    end
+    @test autodiff(Reverse, x -> SpecialFunctions.gamma_inc(2, x)[1], Active, Active(1.5))[1][1] ≈
+        autodiff(Reverse, x -> SpecialFunctions.gamma_inc(2.0, x)[1], Active, Active(1.5))[1][1]
+    let (d1, d2) = autodiff(Forward, a -> SpecialFunctions.gamma_inc(a, 2.0)[1], BatchDuplicated(1.5, (1.0, 2.0)))[1]
+        r = autodiff(Reverse, a -> SpecialFunctions.gamma_inc(a, 2.0)[1], Active, Active(1.5))[1][1]
+        @test d1 ≈ r
+        @test d2 ≈ 2 * r
     end
 end
