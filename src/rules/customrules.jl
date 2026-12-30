@@ -417,13 +417,19 @@ function enzyme_custom_setup_args(
         if roots != 0
             roots_op = ops[arg.codegen.i + 1]
             roots_activep = API.EnzymeGradientUtilsGetDiffeType(gutils, roots_op, false)
+        end
 
-            kwarg_inactive = isKWCall && arg.arg_jl_i == 2 && cached_is_inactive_kwarg(Interpreter.simplify_kw(mi.specTypes), world)
-
-            if kwarg_inactive
+        if isKWCall && arg.arg_jl_i == 2
+            if cached_is_inactive_kwarg(Interpreter.simplify_kw(mi.specTypes), world)
+                activep = API.DFT_CONSTANT
                 roots_activep = API.DFT_CONSTANT
+            elseif activep != API.DFT_CONSTANT || (roots != 0 && roots_activep != API.DFT_CONSTANT)
+                kwtup = Duplicated{arg.typ}
+                return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
             end
+        end
 
+        if roots != 0
             any_active = false
             for ty in non_rooted_types(arg.typ)
                 if active_reg(ty, world) != Compiler.AnyState
@@ -451,7 +457,7 @@ function enzyme_custom_setup_args(
                 any_active_data = false
             end
 
-            if roots_activep != activep && !kwarg_inactive
+            if roots_activep != activep
                 if roots_activep == API.DFT_CONSTANT
                     runtime_activity = API.EnzymeGradientUtilsGetRuntimeActivity(gutils) != 0
                     if !runtime_activity
@@ -630,28 +636,10 @@ function enzyme_custom_setup_args(
         end
 
         if isKWCall && arg.arg_jl_i == 2
-
-            if cached_is_inactive_kwarg(Interpreter.simplify_kw(mi.specTypes), world)
-                activep = API.DFT_CONSTANT
+            kwtup = arg.typ
+            if B !== nothing
+                push_box_for_argument!(alloctx, B, kwtup, val, roots_val, arg, args, uncacheable, false, ogval, roots_cache)
             end
-
-            # Only constant kw arg tuple's are currently supported
-            if activep == API.DFT_CONSTANT
-                kwtup0 = arg.typ
-                if B !== nothing
-                    push_box_for_argument!(alloctx, B, kwtup0, val, roots_val, arg, args, uncacheable, false, ogval, roots_cache)
-                end
-            else
-                @assert activep == API.DFT_DUP_ARG
-                kwtup0 = Duplicated{arg.typ}
-                if B !== nothing
-                    push_box_for_argument!(alloctx, B, kwtup0, val, roots_val, arg, args, uncacheable, true, ogval, roots_cache)
-                end
-            end
-
-            kwtup = kwtup0
-
-
             continue
         end
 
@@ -1901,6 +1889,23 @@ end
     # 2) Create activity, and annotate function spec
     args, activity, overwritten, actives, kwtup, mixeds, byval_tapes =
         enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, !forward, isKWCall, tape) #=reverse=#
+    if kwtup !== nothing && kwtup <: Duplicated
+        return mi,
+            Tuple{},
+            (
+                args,
+                activity,
+                overwritten,
+                actives,
+                kwtup,
+                Const{RealRt},
+                false,
+                false,
+                false,
+                mixeds,
+                byval_tapes,
+            )
+    end
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
 
@@ -1998,6 +2003,9 @@ end
     args, activity, overwritten, actives, kwtup, _, byval_tapes =
         enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, false, isKWCall, nothing) #=reverse=#
     @assert length(byval_tapes) == 0
+    if kwtup !== nothing && kwtup <: Duplicated
+        return mi, (args, Tuple{}, Union{}, kwtup, Const{RealRt}, false, RealRt, false, activity, nothing)
+    end
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
     width = get_width(gutils)
@@ -2341,6 +2349,15 @@ function enzyme_custom_common_rev(
         mixeds,
         byval_tapes = setup
 
+    world = enzyme_world()
+
+    if kwtup !== nothing && kwtup <: Duplicated
+        bt = GPUCompiler.backtrace(orig)
+        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
+        return C_NULL
+    end
+
     needsShadowJL = if RT <: Active
         false
     else
@@ -2361,7 +2378,6 @@ function enzyme_custom_common_rev(
 
     current_bb = B.insert_block
     fn = current_bb.parent
-    world = enzyme_world()
 
     mode = get_mode(gutils)
 
@@ -2380,22 +2396,6 @@ function enzyme_custom_common_rev(
         aug_RT = return_type(interp, ami)
     end
     aug_RT = aug_RT::Type
-    if kwtup !== nothing && kwtup <: Duplicated
-        mi, _ = enzyme_custom_extract_mi(orig)
-        bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
-        emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
-        # The reverse pass reads the cached arguments from the tape before it
-        # reaches this check, so they must still be passed to it.
-        if !forward || length(byval_tapes) == 0
-            return C_NULL
-        end
-        tapeV = LLVM.UndefValue(LLVM.StructType(LLVM.LLVMType[v.value_type for v in byval_tapes]))
-        for (i, v) in enumerate(byval_tapes)
-            tapeV = LLVM.insert_value!(B, tapeV, v, i - 1)
-        end
-        return tapeV.ref
-    end
 
     rev_TT = nothing
 

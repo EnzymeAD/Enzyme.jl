@@ -243,4 +243,116 @@ module RootedEnzymeKwargBug
         end
     end
 
+    # Issue #4094: non-constant kwargs NamedTuple with inline roots (mixing GC pointers
+    # and plain fields) must raise NonConstantKeywordArgException rather than asserting
+    # in push_box_for_argument! or enzyme_custom_setup_args.
+    mutable struct RootedKWHandle
+        x::Float64
+    end
+
+    f_kw_rooted(x; h, flag) = flag ? 2x + h.x : 2x
+    function augmented_primal(config::RevConfig, ::Const{typeof(f_kw_rooted)}, ::Type{<:Active}, x::Active; kwargs...)
+        primal = needs_primal(config) ? 2 * x.val : nothing
+        return AugmentedReturn(primal, nothing, nothing)
+    end
+    function reverse(config::RevConfig, ::Const{typeof(f_kw_rooted)}, dret::Active, tape, x::Active; kwargs...)
+        return (2 * dret.val,)
+    end
+
+    f_kw_rooted_unused(x; h, flag) = 2x
+    function augmented_primal(config::RevConfig, ::Const{typeof(f_kw_rooted_unused)}, ::Type{<:Active}, x::Active; kwargs...)
+        return AugmentedReturn(nothing, nothing, nothing)
+    end
+    function reverse(config::RevConfig, ::Const{typeof(f_kw_rooted_unused)}, dret::Active, tape, x::Active; kwargs...)
+        return (2 * dret.val,)
+    end
+
+    f_kw_rooted_mix(x; h, y) = 2x + h.x + y
+    function augmented_primal(config::RevConfig, ::Const{typeof(f_kw_rooted_mix)}, ::Type{<:Active}, x::Active; kwargs...)
+        return AugmentedReturn(nothing, nothing, nothing)
+    end
+    function reverse(config::RevConfig, ::Const{typeof(f_kw_rooted_mix)}, dret::Active, tape, x::Active; kwargs...)
+        return (2 * dret.val,)
+    end
+
+    f_kw_rooted_cached(c, x; h, flag) = flag ? c.v[1] * x + h.x : c.v[1] * x
+    function augmented_primal(config::RevConfig, ::Const{typeof(f_kw_rooted_cached)}, ::Type{<:Active}, c, x::Active; kwargs...)
+        return AugmentedReturn(nothing, nothing, nothing)
+    end
+    function reverse(config::RevConfig, ::Const{typeof(f_kw_rooted_cached)}, dret::Active, tape, c, x::Active; kwargs...)
+        return (nothing, c.val.v[1] * dret.val)
+    end
+
+    g_kw_rooted(x, h) = f_kw_rooted(x; h, flag = true)
+    g_kw_rooted_unused(x, h) = f_kw_rooted_unused(x; h, flag = true)
+    g_kw_rooted_mix(x, h, y) = f_kw_rooted_mix(x; h, y)
+    g_kw_rooted_dead(cond, x, h) = cond ? f_kw_rooted(x; h, flag = true) : 3x
+    function g_kw_rooted_cached_dead(cond, p, h)
+        s = p[1]
+        if cond
+            for i in 1:2
+                s += f_kw_rooted_cached(KWClos(p, float(i)), p[i]; h, flag = true)
+            end
+        end
+        return s
+    end
+
+    @testset "Non-constant rooted kwargs (issue #4094)" begin
+        @test autodiff(Reverse, g_kw_rooted, Active, Active(1.0), Const(RootedKWHandle(1.0))) == ((2.0, nothing),)
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted, Active, Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0))
+        )
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted, Active, Active(1.0), DuplicatedNoNeed(RootedKWHandle(1.0), RootedKWHandle(0.0))
+        )
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted, Active, Active(1.0),
+            BatchDuplicated(RootedKWHandle(1.0), (RootedKWHandle(0.0), RootedKWHandle(0.0))),
+        )
+        @static if VERSION >= v"1.12"
+            @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+                Reverse, g_kw_rooted_unused, Active, Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0))
+            )
+        end
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted_mix, Active, Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0)), Const(1.0)
+        )
+        # On Julia 1.12+ the pointer and float live in separate root/data slots; before 1.12
+        # storing a constant pointer into the active NamedTuple slot needs runtime activity.
+        @static if VERSION >= v"1.12"
+            @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+                Reverse, g_kw_rooted_mix, Active, Active(1.0), Const(RootedKWHandle(1.0)), Active(1.0)
+            )
+        end
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            set_runtime_activity(Reverse), g_kw_rooted_mix, Active, Active(1.0), Const(RootedKWHandle(1.0)), Active(1.0)
+        )
+        @test autodiff(
+            Reverse, g_kw_rooted_dead, Active, Const(false), Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0))
+        ) == ((nothing, 3.0, nothing),)
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted_dead, Active, Const(true), Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0))
+        )
+        dp = zeros(2)
+        autodiff(
+            Reverse, g_kw_rooted_cached_dead, Active,
+            Const(false), Duplicated([1.5, 0.7], dp), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0)),
+        )
+        @test dp == [1.0, 0.0]
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException autodiff(
+            Reverse, g_kw_rooted_cached_dead, Active,
+            Const(true), Duplicated([1.5, 0.7], zeros(2)), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0)),
+        )
+        fwd, rev = autodiff_thunk(
+            ReverseSplitWithPrimal, Const{typeof(g_kw_rooted_dead)}, Active,
+            Const{Bool}, Active{Float64}, Duplicated{RootedKWHandle},
+        )
+        tape, primal, _ = fwd(Const(g_kw_rooted_dead), Const(false), Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0)))
+        @test primal == 3.0
+        @test rev(Const(g_kw_rooted_dead), Const(false), Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0)), 1.0, tape) == ((nothing, 3.0, nothing),)
+        @test_throws Enzyme.Compiler.NonConstantKeywordArgException fwd(
+            Const(g_kw_rooted_dead), Const(true), Active(1.0), Duplicated(RootedKWHandle(1.0), RootedKWHandle(0.0))
+        )
+    end
+
 end # module
