@@ -1578,7 +1578,11 @@ else
             invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
         else
             if interp.handler !== nothing
-                return interp.handler(interp, f, arginfo, si, sv, max_methods)
+                @static if HAS_CALL_VTYPES
+                    return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+                else
+                    return interp.handler(interp, f, arginfo, si, sv, max_methods)
+                end
             end
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
         end::Core.Compiler.Future{CallMeta}
@@ -1842,7 +1846,11 @@ function enzyme_abstract_call_known(
         end
     end
     if interp.handler !== nothing
-        return interp.handler(interp, f, arginfo, si, sv, max_methods)
+        @static if HAS_CALL_VTYPES
+            return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+        else
+            return interp.handler(interp, f, arginfo, si, sv, max_methods)
+        end
     end
 
     return invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)

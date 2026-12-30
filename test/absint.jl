@@ -1272,3 +1272,66 @@ end
     @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(1.5)), Active(3.0)) == ((nothing, 3.0),)
     @test autodiff(Forward, absint_dynamic_typeof_any, Const(Ref{Any}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
 end
+
+module TestInterpreterHandler
+    using Enzyme
+    const CC = Core.Compiler
+    const called = Ref(false)
+
+    @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
+        function custom_handler(
+                interp::Enzyme.Compiler.Interpreter.EnzymeInterpreter,
+                @nospecialize(f),
+                arginfo::CC.ArgInfo,
+                si::CC.StmtInfo,
+                @nospecialize(vtypes::Union{CC.VarTable, Nothing}),
+                sv::CC.AbsIntState,
+                max_methods::Int,
+            )
+            called[] = true
+            return Enzyme.Compiler.Interpreter.invoke_abstract_call_known(
+                interp, f, arginfo, si, vtypes, sv, max_methods,
+            )
+        end
+    else
+        function custom_handler(
+                interp::Enzyme.Compiler.Interpreter.EnzymeInterpreter,
+                @nospecialize(f),
+                arginfo::CC.ArgInfo,
+                si::CC.StmtInfo,
+                sv::CC.AbsIntState,
+                max_methods::Int,
+            )
+            called[] = true
+            return Enzyme.Compiler.Interpreter.invoke_abstract_call_known(
+                interp, f, arginfo, si, nothing, sv, max_methods,
+            )
+        end
+    end
+
+    struct TestHandlerToken end
+    handler_probe(x::Float64) = sin(x) + 1.0
+end
+
+@testset "EnzymeInterpreter custom handler" begin
+    TestInterpreterHandler.called[] = false
+    cache = @static if GPUCompiler.HAS_INTEGRATED_CACHE
+        TestInterpreterHandler.TestHandlerToken()
+    else
+        GPUCompiler.CodeCache()
+    end
+    interp = Enzyme.Compiler.Interpreter.EnzymeInterpreter(
+        cache,
+        nothing,
+        Base.get_world_counter(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        TestInterpreterHandler.custom_handler,
+    )
+    rt = Core.Compiler._return_type(interp, Tuple{typeof(TestInterpreterHandler.handler_probe), Float64})
+    @test rt === Float64
+    @test TestInterpreterHandler.called[]
+end
