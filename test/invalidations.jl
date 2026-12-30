@@ -514,8 +514,8 @@ end
         specs = Any[
             "exception_site_job" => (Enzyme.Compiler.exception_site_job, ()),
             "emit_error" => (
-                Enzyme.Compiler.emit_error,
-                (LLVM.IRBuilder, Nothing, String, Type{Enzyme.Compiler.EnzymeRuntimeException}, Nothing),
+                (B, s) -> Enzyme.Compiler.emit_error(B, nothing, s, Enzyme.Compiler.EnzymeRuntimeException, nothing),
+                (LLVM.IRBuilder, String),
             ),
             "get_interpreter" => (GPUCompiler.get_interpreter, (enzymeJobT,)),
             "method_table_view" => (job -> GPUCompiler.method_table_view(job), (enzymeJobT,)),
@@ -887,6 +887,8 @@ end
             "fixup_metadata!" => (Enzyme.Compiler.fixup_metadata!, (LLVM.Function,)),
             "create_fresh_codeinfo" => fresh_ci_probe,
         ]
+        llvm_convert_probe = (T -> convert(LLVM.LLVMType, T), (Type,))
+        precompile(llvm_convert_probe...)
         for (name, (f, types)) in specs
             precompile(f, types)
             isvalid_code(f, types) || error("$name failed to compile")
@@ -917,7 +919,13 @@ end
 
         struct FakeShow end
         Base.show(io::IO, ::Type{FakeShow}) = print(io, "FakeShow")
+        llvm_convert_ok = isvalid_code(llvm_convert_probe...)
         for (name, (f, types)) in specs
+            # Older LLVM.jl (e.g. v10.5.2 in downgrade CI, pre-LLVM#761) invalidates
+            # `convert(LLVMType, ::Type)` on `show(::IO, ::Type)`.
+            if !llvm_convert_ok && (name == "abs_typeof" || name == "memcpy_alloca_to_loadstore")
+                continue
+            end
             isvalid_code(f, types) || push!(invalidated, "$name (show Type)")
         end
 
@@ -1252,6 +1260,10 @@ end
                 (Type,),
             ),
         ]
+        llvm_convert_probe = (T -> convert(LLVM.LLVMType, T), (Type,))
+        show_sym_probe = (repr, (Symbol,))
+        precompile(llvm_convert_probe...)
+        precompile(show_sym_probe...)
         for (name, (f, types)) in specs
             precompile(f, types)
             isvalid_code(f, types) || error("$name failed to compile")
@@ -1263,7 +1275,6 @@ end
         struct FakeOnes <: AbstractVector{Int} end
         struct FakeInit end
 
-        Base.show(io::IO, ::Type{FakeType}) = print(io, "FakeType")
         Base.string(::FakeType) = "FakeType"
         Base.show(io::IO, ::Tuple{FakeDim, Vararg{FakeDim}}) = print(io, "FakeDims")
         Base.:(!=)(::Integer, ::FakeTracked) = true
@@ -1275,6 +1286,16 @@ end
 
         invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
         isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+
+        Base.show(io::IO, ::Type{FakeType}) = print(io, "FakeType")
+        # Gate only the `show(::IO, ::Type)` sub-check on upstream support: older
+        # LLVM.jl (pre-LLVM#761, e.g. downgrade CI v10.5.2) invalidates
+        # `convert(LLVMType, ::Type)`, and Julia 1.11's `repr(::Symbol)` goes
+        # through `StyledStrings` -> `show(::IO, ::Type)`.
+        if isvalid_code(llvm_convert_probe...) && isvalid_code(show_sym_probe...)
+            invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+            isempty(invalidated) || error("Invalidated (show Type): " * join(invalidated, ", "))
+        end
     """
     cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
     out = IOBuffer()
