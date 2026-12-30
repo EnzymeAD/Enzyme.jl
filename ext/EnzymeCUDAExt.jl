@@ -17,6 +17,30 @@ end
 const CuRefValue = parentmodule(CuPtr).CuRefValue
 Enzyme.Compiler.is_mutable_array(::Type{<:Union{CuPtr, CuArrayPtr, CuRefValue}}) = true
 
+# CUDA driver handles (streams, contexts, events, modules, functions, memory pools)
+# are opaque runtime resources and synchronization metadata, never differentiable data.
+for T in (
+        CUDA.CuStream,
+        CUDA.CuContext,
+        CUDA.CuPrimaryContext,
+        CUDA.CuEvent,
+        CUDA.CuModule,
+        CUDA.CuFunction,
+        CUDA.CuMemoryPool,
+    )
+    @eval @inline EnzymeRules.inactive_type(::Type{$T}) = true
+end
+
+# CUDA stream/context/device getters return opaque driver handles; prevent inlining
+# into `@inline CUDA.stream()`'s ScopedValue / task-local storage lookups.
+for fn in (
+        CUDA.stream,
+        CUDA.context,
+        CUDA.device,
+    )
+    @eval EnzymeRules.inactive(::typeof($fn), args...) = nothing
+end
+
 # Complex is handled here because the shadow operations are element-wise: zeroing is a
 # `memset` sized by `sizeof(T)`, and accumulation is a broadcast, both of which are
 # agnostic to the real/complex split.
@@ -140,6 +164,16 @@ const PTR_COPY_DIRECTIONS = (
 
 for (DstPtr, SrcPtr) in PTR_COPY_DIRECTIONS
     @eval begin
+        function EnzymeRules.inactive_kwarg(
+                ::typeof(Base.unsafe_copyto!),
+                ::$DstPtr,
+                ::$SrcPtr,
+                ::Integer;
+                kwargs...,
+            )
+            return nothing
+        end
+
         # the tangent is copied along with the value; a constant source has a zero tangent
         function EnzymeRules.forward(
                 config::EnzymeRules.FwdConfig,
@@ -231,6 +265,50 @@ const ARRAY_COPY_DIRECTIONS = (
 
 for (DstArr, SrcArr) in ARRAY_COPY_DIRECTIONS
     @eval begin
+        function EnzymeRules.forward(
+                config::EnzymeRules.FwdConfig,
+                func::Const{typeof(Base.unsafe_copyto!)},
+                ::Type{RT},
+                dest::Annotation{<:$DstArr{T}},
+                doffs::Const,
+                src::Annotation{<:$SrcArr{T}},
+                soffs::Const,
+                n::Const,
+            ) where {RT, T <: Union{AbstractFloat, Complex{<:AbstractFloat}}}
+            func.val(dest.val, doffs.val, src.val, soffs.val, n.val)
+            if !(dest isa Const) && n.val > 0
+                for batch in 1:EnzymeRules.width(config)
+                    ddest = _shadow(dest, config, batch)
+                    if EnzymeRules.runtime_activity(config) && ddest === dest.val
+                        continue
+                    end
+                    if !(src isa Const)
+                        dsrc = _shadow(src, config, batch)
+                        if !(EnzymeRules.runtime_activity(config) && dsrc === src.val)
+                            func.val(ddest, doffs.val, dsrc, soffs.val, n.val)
+                        else
+                            GC.@preserve ddest _zero!(pointer(ddest, doffs.val), 0, n.val)
+                        end
+                    else
+                        GC.@preserve ddest _zero!(pointer(ddest, doffs.val), 0, n.val)
+                    end
+                end
+            end
+            return if EnzymeRules.needs_primal(config) && EnzymeRules.needs_shadow(config)
+                if EnzymeRules.width(config) == 1
+                    Duplicated(dest.val, dest.dval)
+                else
+                    BatchDuplicated(dest.val, dest.dval)
+                end
+            elseif EnzymeRules.needs_shadow(config)
+                dest.dval
+            elseif EnzymeRules.needs_primal(config)
+                dest.val
+            else
+                nothing
+            end
+        end
+
         function EnzymeRules.augmented_primal(
                 config::EnzymeRules.RevConfig,
                 func::Const{typeof(Base.unsafe_copyto!)},
