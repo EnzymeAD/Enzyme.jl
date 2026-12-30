@@ -816,7 +816,7 @@ end
                 end
             end
         end
-        isempty(abstract_mis) && error("enzyme_abstract_call_known failed to compile")
+        isempty(all_mis) && error("enzyme_abstract_call_known failed to compile")
 
         struct FakeCmp end
         # Check abstract EnzymeInterpreter specializations against `>=` and `!=`:
@@ -832,6 +832,9 @@ end
 
         Base.:(!=)(::FakeCmp, ::Nothing) = true
         all(isvalid_mi, abstract_mis) || error("Invalidated abstract enzyme_abstract_call_known after !=")
+        if VERSION >= v"1.14-"
+            all(isvalid_mi, all_mis) || error("Invalidated enzyme_abstract_call_known after !=")
+        end
     """
     cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
     out = IOBuffer()
@@ -1295,6 +1298,123 @@ end
         if isvalid_code(llvm_convert_probe...) && isvalid_code(show_sym_probe...)
             invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
             isempty(invalidated) || error("Invalidated (show Type): " * join(invalidated, ", "))
+        end
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
+@testset "EnzymeInterpreter{Nothing} survives hooks on other AbstractInterpreters and handlers" begin
+    code = raw"""
+        using Enzyme
+        const CC = Core.Compiler
+        const EI = Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing}
+        const InfStateT = CC.InferenceState isa UnionAll ? CC.InferenceState{EI} : CC.InferenceState
+        const IRStateT = CC.IRInterpretationState isa UnionAll ? CC.IRInterpretationState{EI} : CC.IRInterpretationState
+
+        function isvalid_sig(sig)
+            world = Base.get_world_counter()
+            for m in Base._methods_by_ftype(sig, -1, world)
+                for mi in Base.specializations(m.method)
+                    mi === nothing && continue
+                    mi.specTypes == sig || continue
+                    isdefined(mi, :cache) || continue
+                    ci = mi.cache
+                    while true
+                        if ci.max_world == typemax(UInt)
+                            return true
+                        end
+                        isdefined(ci, :next) || break
+                        ci = ci.next
+                    end
+                end
+            end
+            return false
+        end
+
+        const BCType = typeof(Base.Broadcast.broadcasted(+, [1.0], [2.0]))
+        # Each entry is (name, precompile_sig, check_sig)
+        specs = Tuple{String, Any, Any}[]
+        @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
+            s1 = Tuple{
+                typeof(CC.abstract_call_gf_by_type),
+                EI, Any, CC.ArgInfo, CC.StmtInfo, Any, Union{Nothing, CC.VarTable}, InfStateT, Int,
+            }
+            s2 = Tuple{
+                typeof(CC.abstract_call_gf_by_type),
+                EI, Any, CC.ArgInfo, CC.StmtInfo, Any, Union{Nothing, CC.VarTable}, IRStateT, Int,
+            }
+            push!(specs, ("abstract_call_gf_by_type(InfState)", s1, s1))
+            push!(specs, ("abstract_call_gf_by_type(IRState)", s2, s2))
+        else
+            s1 = Tuple{
+                typeof(CC.abstract_call_gf_by_type),
+                EI, Any, CC.ArgInfo, CC.StmtInfo, Any, InfStateT, Int,
+            }
+            s2 = Tuple{
+                typeof(CC.abstract_call_gf_by_type),
+                EI, Any, CC.ArgInfo, CC.StmtInfo, Any, IRStateT, Int,
+            }
+            push!(specs, ("abstract_call_gf_by_type(InfState)", s1, s1))
+            push!(specs, ("abstract_call_gf_by_type(IRState)", s2, s2))
+        end
+        push!(
+            specs,
+            (
+                "ty_broadcast_getindex_eltype(InfState)",
+                Tuple{typeof(Enzyme.Compiler.Interpreter.ty_broadcast_getindex_eltype), EI, InfStateT, Int, Core.Typeof(BCType)},
+                Tuple{typeof(Enzyme.Compiler.Interpreter.ty_broadcast_getindex_eltype), EI, InfStateT, Int, Type{<:Base.Broadcast.Broadcasted}},
+            ),
+            (
+                "ty_broadcast_getindex_eltype(IRState)",
+                Tuple{typeof(Enzyme.Compiler.Interpreter.ty_broadcast_getindex_eltype), EI, IRStateT, Int, Core.Typeof(BCType)},
+                Tuple{typeof(Enzyme.Compiler.Interpreter.ty_broadcast_getindex_eltype), EI, IRStateT, Int, Type{<:Base.Broadcast.Broadcasted}},
+            ),
+        )
+        @static if VERSION >= v"1.12"
+            s_inf = Tuple{Enzyme.Compiler.Interpreter.SequentialEltypes, EI, InfStateT}
+            s_ir = Tuple{Enzyme.Compiler.Interpreter.SequentialEltypes, EI, IRStateT}
+            push!(specs, ("SequentialEltypes(InfState)", s_inf, s_inf))
+            push!(specs, ("SequentialEltypes(IRState)", s_ir, s_ir))
+            !any(T -> T === NamedTuple, fieldtypes(Enzyme.Compiler.Interpreter.SequentialEltypes)) ||
+                error("SequentialEltypes must not store an abstract NamedTuple field")
+        end
+
+        for (name, psig, csig) in specs
+            precompile(psig)
+            isvalid_sig(csig) || error("$name failed to compile")
+        end
+
+        # On Julia 1.14+, InferenceState{I} is parameterized by the interpreter type
+        # (on 1.12-1.13, InferenceState.interp is untyped AbstractInterpreter so any new
+        # compiler hook invalidates finish_nocycle(::AbstractInterpreter, ...)).
+        @static if CC.InferenceState isa UnionAll
+            struct FakeForeignInterp <: CC.AbstractInterpreter end
+            @static if isdefined(CC, :codegen_cache)
+                CC.codegen_cache(::FakeForeignInterp) = nothing
+            end
+            CC.OptimizationParams(::FakeForeignInterp) = CC.OptimizationParams()
+            CC.get_inference_world(::FakeForeignInterp) = Base.get_world_counter()
+
+            fake_handler(args...) = nothing
+            function CC.optimize(
+                    interp::Enzyme.Compiler.Interpreter.EnzymeInterpreter{typeof(fake_handler)},
+                    opt::CC.OptimizationState,
+                    caller::CC.InferenceResult,
+                )
+                return Base.@invoke CC.optimize(
+                    interp::CC.AbstractInterpreter,
+                    opt::CC.OptimizationState,
+                    caller::CC.InferenceResult,
+                )
+            end
+
+            invalidated = [name for (name, _, csig) in specs if !isvalid_sig(csig)]
+            isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
         end
     """
     cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`

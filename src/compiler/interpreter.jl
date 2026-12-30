@@ -605,7 +605,7 @@ end
 
 @static if HAS_CALL_VTYPES
     function Core.Compiler.abstract_call_gf_by_type(
-            @nospecialize(interp::EnzymeInterpreter),
+            interp::EnzymeInterpreter,
             @nospecialize(f),
             arginfo::ArgInfo,
             si::StmtInfo,
@@ -629,7 +629,7 @@ end
 end
 
 function Core.Compiler.abstract_call_gf_by_type(
-        @nospecialize(interp::EnzymeInterpreter),
+        interp::EnzymeInterpreter,
         @nospecialize(f),
         arginfo::ArgInfo,
         si::StmtInfo,
@@ -1433,18 +1433,26 @@ end
 # Julia 1.12 silently mislabelled the cycle instead.
 if VERSION < v"1.12"
     ## Computation of inferred result type, for empty and concretely inferred cases only
-    ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted}) = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
-    ty_broadcast_getindex_eltype(state::NamedTuple, A) = eltype(A)  # Tuple, Array, etc.
+    ty_broadcast_getindex_eltype(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, @nospecialize(bc::Type{<:Base.Broadcast.Broadcasted})) =
+        ty_combine_eltypes(interp, sv, max_methods, bc.parameters[3], (bc.parameters[4].parameters...,))
+    ty_broadcast_getindex_eltype(::EnzymeInterpreter, ::AbsIntState, ::Int, A) = eltype(A)  # Tuple, Array, etc.
 
-    ty_eltypes(state::NamedTuple, ::Tuple{}) = Tuple{}
-    ty_eltypes(state::NamedTuple, t::Tuple{Any}) = Iterators.TupleOrBottom(ty_broadcast_getindex_eltype(state, t[1]))
-    ty_eltypes(state::NamedTuple, t::Tuple{Any, Any}) = Iterators.TupleOrBottom(ty_broadcast_getindex_eltype(state, t[1]), ty_broadcast_getindex_eltype(state, t[2]))
-    ty_eltypes(state::NamedTuple, t::Tuple) = (TT = ty_eltypes(state, Base.tail(t)); TT === Union{} ? Union{} : Iterators.TupleOrBottom(ty_broadcast_getindex_eltype(state, t[1]), TT.parameters...))
+    ty_eltypes(::EnzymeInterpreter, ::AbsIntState, ::Int, ::Tuple{}) = Tuple{}
+    ty_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, t::Tuple{Any}) =
+        Iterators.TupleOrBottom(ty_broadcast_getindex_eltype(interp, sv, max_methods, t[1]))
+    ty_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, t::Tuple{Any, Any}) =
+        Iterators.TupleOrBottom(
+        ty_broadcast_getindex_eltype(interp, sv, max_methods, t[1]),
+        ty_broadcast_getindex_eltype(interp, sv, max_methods, t[2]),
+    )
+    function ty_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, t::Tuple)
+        TT = ty_eltypes(interp, sv, max_methods, Base.tail(t))
+        return TT === Union{} ? Union{} : Iterators.TupleOrBottom(ty_broadcast_getindex_eltype(interp, sv, max_methods, t[1]), TT.parameters...)
+    end
 
     # Inferred eltype of result of broadcast(f, args...)
-    function ty_combine_eltypes(state::NamedTuple, f, args::Tuple)
-        (; interp, sv, max_methods) = state
-        argT = ty_eltypes(state, args)
+    function ty_combine_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, @nospecialize(f), args::Tuple)
+        argT = ty_eltypes(interp, sv, max_methods, args)
         argT === Union{} && return Union{}
         preprom = abstract_call(
             interp,
@@ -1457,7 +1465,7 @@ if VERSION < v"1.12"
     end
 else
     mutable struct SequentialEltypes
-        const state::NamedTuple
+        const max_methods::Int
         const args::Tuple
         const eltypes::Vector{Any}
         const ret::Core.Compiler.Future{Type}
@@ -1473,24 +1481,26 @@ else
                 se.ret[] = Iterators.TupleOrBottom(se.eltypes...)
                 return true
             end
-            se.pending = ty_broadcast_getindex_eltype(se.state, se.args[i])
+            se.pending = ty_broadcast_getindex_eltype(interp, sv, se.max_methods, se.args[i])
         end
         return
     end
 
     ## Computation of inferred result type, for empty and concretely inferred cases only
-    ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted})::Core.Compiler.Future{Type} = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
-    ty_broadcast_getindex_eltype(state::NamedTuple, A)::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(eltype(A))  # Tuple, Array, etc.
+    ty_broadcast_getindex_eltype(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, @nospecialize(bc::Type{<:Base.Broadcast.Broadcasted}))::Core.Compiler.Future{Type} =
+        ty_combine_eltypes(interp, sv, max_methods, bc.parameters[3], (bc.parameters[4].parameters...,))
+    ty_broadcast_getindex_eltype(::EnzymeInterpreter, ::AbsIntState, ::Int, A)::Core.Compiler.Future{Type} =
+        Core.Compiler.Future{Type}(eltype(A))  # Tuple, Array, etc.
 
-    ty_eltypes(state::NamedTuple, ::Tuple{})::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(Tuple{})
-    function ty_eltypes(state::NamedTuple, t::Tuple)::Core.Compiler.Future{Type}
-        (; interp, sv) = state
+    ty_eltypes(::EnzymeInterpreter, ::AbsIntState, ::Int, ::Tuple{})::Core.Compiler.Future{Type} =
+        Core.Compiler.Future{Type}(Tuple{})
+    function ty_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, t::Tuple)::Core.Compiler.Future{Type}
         se = SequentialEltypes(
-            state,
+            max_methods,
             t,
             Any[],
             Core.Compiler.Future{Type}(),
-            ty_broadcast_getindex_eltype(state, t[1]),
+            ty_broadcast_getindex_eltype(interp, sv, max_methods, t[1]),
         )
         se(interp, sv) || push!(sv.tasks, se)
         return se.ret
@@ -1535,9 +1545,8 @@ else
     end
 
     # Inferred eltype of result of broadcast(f, args...)
-    function ty_combine_eltypes(state::NamedTuple, f, args::Tuple)::Core.Compiler.Future{Type}
-        (; interp, sv, max_methods) = state
-        argT = ty_eltypes(state, args)
+    function ty_combine_eltypes(interp::EnzymeInterpreter, sv::AbsIntState, max_methods::Int, @nospecialize(f), args::Tuple)::Core.Compiler.Future{Type}
+        argT = ty_eltypes(interp, sv, max_methods, args)
         ret = Core.Compiler.Future{Type}()
         finish = CombineEltypes(f, ret, argT, max_methods)
         finish(interp, sv) || push!(sv.tasks, finish)
@@ -1812,7 +1821,7 @@ function enzyme_abstract_call_known(
     if interp.broadcast_rewrite && f === Base.materialize && length(argtypes) == 2
         bcty = widenconst(argtypes[2])
         if Base.isconcretetype(bcty) && bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle, Nothing} && bc_or_array_or_number_ty(bcty) && has_array(bcty)
-            ElType = ty_broadcast_getindex_eltype((; interp, sv, max_methods), bcty)
+            ElType = ty_broadcast_getindex_eltype(interp, sv, max_methods, bcty)
             if VERSION < v"1.12"
                 if ElType !== Union{} && Base.isconcretetype(ElType)
                     fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
