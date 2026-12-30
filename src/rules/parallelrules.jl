@@ -210,7 +210,10 @@ function runtime_pfor_rev(
         tapes,
         threading_args...,
     ) where {ThunkTy, FT, AnyJL, byRef}
-    Base.Threads.threading_run(ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes)}(thunk, ft, tapes), threading_args...)
+    workers = ReversePFor{ThunkTy, FT, AnyJL, byRef, typeof(tapes)}(thunk, ft, tapes)
+    @with Enzyme.DEEPCOPY_PARALLEL_REVERSE => (Enzyme.DEEPCOPY_PARALLEL_REVERSE[] || Threads.nthreads() > 1) begin
+        Base.Threads.threading_run(workers, threading_args...)
+    end
     if !AnyJL
         Libc.free(tapes)
     end
