@@ -390,13 +390,13 @@ each `Const{Core.TypeEgal{S}}` is `Union{Const{Core.TypeEgal{S}}, Const{Type{S}}
 """
 function _relax_rule_signature(@nospecialize(TT::Type))
     @static if isdefined(Core, :TypeEgal)
-        TT isa DataType || return nothing
+        TT_params = (TT::DataType).parameters
         params = nothing
-        for i in 1:length(TT.parameters)
-            P = TT.parameters[i]
+        for i in 1:length(TT_params)
+            P = TT_params[i]
             if P isa DataType && P <: Const && P.parameters[1] isa Core.TypeEgal
                 if params === nothing
-                    params = collect(Any, TT.parameters)::Vector{Any}
+                    params = collect(Any, TT_params)::Vector{Any}
                 end
                 params[i] = _annotation_query(Const, P.parameters[1])
             end
