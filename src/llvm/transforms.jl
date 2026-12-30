@@ -590,7 +590,7 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
                     end
                 end
                 if returnRoots0 !== nothing
-                    attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+                    attr = StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0)))
                     push!(unspec.parameter_attributes[2], attr)
                     for call in calls
                         push!(call.argument_attributes[2], attr)

@@ -802,6 +802,8 @@ function get_return_info(
     return (rt, sret, returnRoots)
 end
 
+return_roots_count(@nospecialize(rt::Type))::Int = length(eltype(rt).parameters[1])::Int
+
 # Julia 1.14 (julia#62001): only `Core.TypeEgal{T}` is a ghost in specsig; `Type{T}` is boxed.
 import EnzymeCore: TypeEgal
 
