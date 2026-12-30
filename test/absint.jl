@@ -1279,7 +1279,7 @@ module TestInterpreterHandler
     const called = Ref(false)
     const saw_vtypes = Ref(false)
 
-    @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
+    @static if Enzyme.Compiler.Interpreter.PASS_CALL_VTYPES
         function custom_handler(
                 interp::Enzyme.Compiler.Interpreter.EnzymeInterpreter,
                 @nospecialize(f),
@@ -1367,7 +1367,7 @@ end
             )
         end
     end
-    @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
+    @static if Enzyme.Compiler.Interpreter.PASS_CALL_VTYPES
         @test TestInterpreterHandler.saw_vtypes[]
     end
 

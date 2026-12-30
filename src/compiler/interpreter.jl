@@ -582,11 +582,13 @@ end
     end
 end
 
+const PASS_CALL_VTYPES = HAS_CALL_VTYPES
+
 @inline function call_handler(
         interp::EnzymeInterpreter, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo,
         @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
     )
-    @static if HAS_CALL_VTYPES
+    @static if PASS_CALL_VTYPES
         return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
     else
         return interp.handler(interp, f, arginfo, si, sv, max_methods)
