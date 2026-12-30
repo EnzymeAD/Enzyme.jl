@@ -83,6 +83,11 @@ such a rule is the rule for a call.
 """
 TypeEgal
 
+# `public` is a keyword since Julia 1.11; parse it at run time so that 1.10 can load the file.
+@static if VERSION >= v"1.11.0-DEV.469"
+    eval(Meta.parse("public TypeEgal"))
+end
+
 # To deal with Const(Int) and prevent it to go to `Const{DataType}(T)`. `Core.Typeof` is
 # `Type{T}` before Julia 1.14 and `Core.TypeEgal{T}`, the type Julia dispatches on, since.
 Const(::Type{T}) where {T} = Const{Core.Typeof(T)}(T)

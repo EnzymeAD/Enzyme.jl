@@ -1,5 +1,6 @@
 using Enzyme
 using EnzymeTestUtils
+using FiniteDifferences
 using LinearAlgebra
 using SparseArrays
 using Test
@@ -74,7 +75,7 @@ function test_sparse(M, v, α, β)
     for Tret in (Duplicated, BatchDuplicated), TM in (Const, Duplicated, BatchDuplicated),
             Tv in (Const, Duplicated, BatchDuplicated), bα in (true, false), bβ in (true, false)
         are_activities_compatible(Tret, Tret, TM, Tv) || continue
-        test_reverse(LinearAlgebra.mul!, Tret, (C, Tret), (M, Const), (v, Tv), (bα, Const), (bβ, Const))
+        test_reverse(LinearAlgebra.mul!, Tret, (C, Tret), (M, TM), (v, Tv), (bα, Const), (bβ, Const))
     end
 
     return test_reverse(LinearAlgebra.mul!, Const, (C, Const), (M, Const), (v, Const), (α, Active), (β, Active))
@@ -146,4 +147,254 @@ end
 
     @test dp_sparse ≈ [-0.94, 0.53]
     @test U_sparse_test.A1.nzval == [1.0]
+end
+
+@testset "Sparse mul! with overwritten inputs (#3725)" begin
+    K0 = sparse([1.0 2.0; 0.0 3.0])
+
+    # Overwritten dense input `x`
+    function f_overwritten_vec(v, K0)
+        K = SparseMatrixCSC(2, 2, K0.colptr, K0.rowval, v)
+        local x = [1.0, 1.0]
+        y = zeros(eltype(v), 2)
+        mul!(y, K, x)
+        s = sum(y)
+        x .= 0
+        return s
+    end
+
+    # Overwritten sparse input `K.nzval`
+    function f_overwritten_sparse(x, K0)
+        K = copy(K0)
+        y = zeros(eltype(x), 2)
+        mul!(y, K, x)
+        s = sum(y)
+        K.nzval .= 0
+        return s
+    end
+
+    # Repeated mul! reusing buffers in a loop
+    K3 = sparse([0.8 0.2 0.0; 0.0 0.7 0.3; 0.1 0.0 0.9])
+    x3 = [0.5, 1.0, 1.5]
+    w3 = [1.0, -2.0, 0.5]
+    function f_overwritten_loop(v, x0, K3, w3)
+        K = SparseMatrixCSC(3, 3, K3.colptr, K3.rowval, v)
+        p = copy(x0)
+        q = similar(p)
+        acc = zero(eltype(v))
+        for _ in 1:10
+            mul!(q, K, p)
+            acc += dot(w3, q)
+            p .= q
+        end
+        return acc
+    end
+
+    v = [1.0, 2.0, 3.0]
+    x = [1.0, 2.0]
+    v3 = copy(nonzeros(K3))
+    fd_v3 = [
+        central_fdm(5, 1)(t -> f_overwritten_loop(v3 .+ t .* (eachindex(v3) .== i), x3, K3, w3), 0.0)
+            for i in eachindex(v3)
+    ]
+    fd_x3 = [
+        central_fdm(5, 1)(t -> f_overwritten_loop(v3, x3 .+ t .* (eachindex(x3) .== i), K3, w3), 0.0)
+            for i in eachindex(x3)
+    ]
+
+    for mode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+        @test Enzyme.gradient(mode, Const(f_overwritten_vec), v, Const(K0))[1] ≈ [1.0, 1.0, 1.0]
+        @test Enzyme.gradient(mode, Const(f_overwritten_sparse), x, Const(K0))[1] ≈ [1.0, 5.0]
+        gv, gx = Enzyme.gradient(mode, Const(f_overwritten_loop), v3, x3, Const(K3), Const(w3))[1:2]
+        @test gv ≈ fd_v3
+        @test gx ≈ fd_x3
+    end
+
+    # Batched reverse mode with overwritten inputs and batch width > length(A)
+    A1 = sparse(reshape([2.0, 3.0], 1, 2))
+    function f_batched_overwritten!(out, A, x)
+        mul!(out, A, x)
+        A.nzval .= 0
+        x .= 0
+        return nothing
+    end
+    out = zeros(1)
+    douts = ([1.0], [2.0], [3.0], [4.0])
+    dAs = ntuple(_ -> Enzyme.make_zero(A1), 4)
+    dxs = ntuple(_ -> zeros(2), 4)
+    Enzyme.autodiff(
+        Enzyme.Reverse, Const(f_batched_overwritten!), Const,
+        BatchDuplicated(out, douts),
+        BatchDuplicated(copy(A1), dAs),
+        BatchDuplicated([5.0, 7.0], dxs),
+    )
+    for b in 1:4
+        @test dAs[b].nzval ≈ b .* [5.0, 7.0]
+        @test dxs[b] ≈ b .* [2.0, 3.0]
+    end
+end
+
+@testset "Sparse mul! in-place adjoint and edge cases" begin
+    function call_mul!(C, A, B, α, β)
+        mul!(C, A, B, α, β)
+        return nothing
+    end
+
+    @testset "SparseMatrixCSCView (column-range SubArray)" begin
+        S = sparse([1.0 2.0 3.0 0.0; 0.0 4.0 5.0 6.0; 7.0 0.0 8.0 9.0])
+        dS = Enzyme.make_zero(S)
+        x = [1.5, -2.5]
+        dx = zero(x)
+        y = zeros(3)
+        dy0 = [1.0, 2.0, 3.0]
+        dy = copy(dy0)
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(y, dy),
+            Duplicated(view(S, :, 2:3), view(dS, :, 2:3)),
+            Duplicated(x, dx),
+            Const(2.0),
+            Const(0.0),
+        )
+        expected = 2.0 .* (dy0 * x')
+        @test all(iszero, dS[:, 1]) && all(iszero, dS[:, 4])
+        for j in 1:2, i in 1:3
+            @test dS[i, j + 1] ≈ (S[i, j + 1] != 0 ? expected[i, j] : 0.0)
+        end
+        @test dx ≈ 2.0 * view(S, :, 2:3)' * dy0
+
+        Sc = SparseMatrixCSC(S .+ 2im .* S)
+        for (V, v, α, β) in (
+                (view(S, :, 2:3), [1.5, -2.5], 1.5, 0.3),
+                (view(Sc, :, 2:3), ComplexF64[1.5 - 0.5im, -2.5 + 1.0im], 1.5 - 0.5im, 0.3 + 0.7im),
+                (view(Sc, :, 2:3), ComplexF64[1.5 - 0.5im 0.2 + 0.4im; -2.5 + 1.0im 0.8 - 0.3im], 1.5 - 0.5im, 0.3 + 0.7im),
+            )
+            C = v isa AbstractVector ? zeros(eltype(V), size(V, 1)) : zeros(eltype(V), size(V, 1), size(v, 2))
+            for T in (Duplicated, BatchDuplicated)
+                test_reverse(LinearAlgebra.mul!, T, (C, T), (V, T), (v, T), (α, Active), (β, Active))
+                test_reverse(LinearAlgebra.mul!, T, (C, T), (V, T), (v, T), (true, Const), (false, Const))
+                test_reverse(LinearAlgebra.mul!, T, (C, T), (V, T), (v, T), (false, Const), (true, Const))
+            end
+        end
+    end
+
+    @testset "Zero allocations in _sparse_accumulate_outer!" begin
+        function measure_allocs(dA, dC, B, α)
+            Enzyme._sparse_accumulate_outer!(dA, dC, B, α)
+            return @allocated Enzyme._sparse_accumulate_outer!(dA, dC, B, α)
+        end
+        A = sprand(ComplexF64, 50, 50, 0.2)
+        dA = Enzyme.make_zero(A)
+        dC = randn(ComplexF64, 50)
+        B = randn(ComplexF64, 50)
+        @test measure_allocs(dA, dC, B, 1.0 + 2.0im) == 0
+        V = view(dA, :, 5:40)
+        Bsub = randn(ComplexF64, size(V, 2))
+        @test measure_allocs(V, dC, Bsub, 1.0 + 2.0im) == 0
+    end
+
+    @testset "Mixed eltypes (wider B) and Int32 indices" begin
+        A32 = sparse(Float32[1.0 2.0; 0.0 3.0])
+        dA32 = Enzyme.make_zero(A32)
+        B64 = Float64[1.5 -0.5; 2.0 3.0]
+        dB64 = zero(B64)
+        C32 = zeros(Float32, 2, 2)
+        dC32 = Float32[1.0 2.0; 3.0 4.0]
+        expected_dA32 = Float32.(1.5f0 .* (dC32 * B64'))
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(C32, dC32),
+            Duplicated(A32, dA32),
+            Duplicated(B64, dB64),
+            Const(1.5f0),
+            Const(0.0f0),
+        )
+        @test dA32[1, 1] ≈ expected_dA32[1, 1]
+        @test dA32[1, 2] ≈ expected_dA32[1, 2]
+        @test dA32[2, 2] ≈ expected_dA32[2, 2]
+        @test dA32[2, 1] == 0
+
+        Ai32 = SparseMatrixCSC{Float64, Int32}(sparse([1.0 2.0; 0.0 3.0]))
+        dAi32 = Enzyme.make_zero(Ai32)
+        x = [1.5, 2.5]
+        dx = zero(x)
+        y = zeros(2)
+        dy = [3.0, 4.0]
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(y, dy),
+            Duplicated(Ai32, dAi32),
+            Duplicated(x, dx),
+            Const(true),
+            Const(false),
+        )
+        @test dAi32[1, 1] ≈ 4.5 && dAi32[1, 2] ≈ 7.5 && dAi32[2, 2] ≈ 10.0 && dAi32[2, 1] == 0.0
+    end
+
+    @testset "Strong-zero α = false with NaN/Inf and empty/mismatched shadows" begin
+        A = sparse([1.0 2.0; 0.0 3.0])
+        dA = Enzyme.make_zero(A)
+        y = zeros(2)
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(y, [NaN, 1.0]),
+            Duplicated(A, dA),
+            Const([Inf, 2.0]),
+            Const(false),
+            Const(true),
+        )
+        @test all(iszero, nonzeros(dA))
+
+        # Empty / zero-nnz sparse matrices and views
+        for (Ae, xe) in (
+                (spzeros(2, 2), [1.0, 2.0]),
+                (spzeros(2, 0), Float64[]),
+                (view(spzeros(2, 3), :, 2:1), Float64[]),
+                (view(spzeros(2, 3), :, 2:3), [1.0, 2.0]),
+            )
+            dAe = Ae isa SubArray ? view(Enzyme.make_zero(parent(Ae)), parentindices(Ae)...) : Enzyme.make_zero(Ae)
+            ye = zeros(2)
+            Enzyme.autodiff(
+                Enzyme.Reverse,
+                call_mul!,
+                Const,
+                Duplicated(ye, [1.0, 1.0]),
+                Duplicated(Ae, dAe),
+                Const(xe),
+                Const(1.0),
+                Const(0.0),
+            )
+            @test all(iszero, nonzeros(dAe))
+        end
+
+        # Mismatched shadow dimensions and mismatched shadow nzval length (zero(A))
+        @test_throws DimensionMismatch Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(zeros(2), [1.0]),
+            Duplicated(A, Enzyme.make_zero(A)),
+            Const([1.0, 2.0]),
+            Const(1.0),
+            Const(0.0),
+        )
+        @test_throws BoundsError Enzyme.autodiff(
+            Enzyme.Reverse,
+            call_mul!,
+            Const,
+            Duplicated(zeros(2), [1.0, 1.0]),
+            Duplicated(A, zero(A)),
+            Const([1.0, 2.0]),
+            Const(1.0),
+            Const(0.0),
+        )
+    end
 end

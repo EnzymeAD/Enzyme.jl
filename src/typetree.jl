@@ -247,6 +247,17 @@ function to_fullmd(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, 
     return fullmd_entries_to_md(fullmd_entries(world, ET, offset, lim, sz_et))
 end
 
+const OffsetEntry = Tuple{API.CConcreteType, Int}
+const OffsetCollection = Union{Tuple{}, Tuple{OffsetEntry}, Vector{OffsetEntry}}
+
+function _get_offsets_typed(@nospecialize(T::Type))::OffsetCollection
+    offs = get_offsets(T)
+    if offs isa OffsetCollection
+        return offs
+    end
+    return OffsetEntry[(sT::API.CConcreteType, Int(sO)) for (sT, sO) in offs]
+end
+
 """
     fullmd_entries(world, T, offset, lim)
     fullmd_entries(world, ET, offset, lim, sz_et)
@@ -255,8 +266,8 @@ The `(type, offset)` entries of the corresponding [`to_fullmd`](@ref) method, wi
 offsets relative to `offset`.
 """
 function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::Int)
-    entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, T)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, T)::OffsetCollection
 
     minoff = -1
     for (sT, sO) in offs
@@ -282,8 +293,8 @@ function fullmd_entries(world::UInt, @nospecialize(T::Type), offset::Int, lim::I
 end
 
 function fullmd_entries(world::UInt, @nospecialize(ET::Type), offset::Int, lim::Int, sz_et::Int)
-    entries = Tuple{API.CConcreteType, Int}[]
-    offs = Core._call_in_world_total(world, get_offsets, ET)
+    entries = OffsetEntry[]
+    offs = Core._call_in_world_total(world, _get_offsets_typed, ET)::OffsetCollection
     isempty(offs) && return entries
 
     end_off = offset + lim
@@ -499,7 +510,7 @@ else
 
             # Allocated inline so adjust first path
             if allocatedinline(subT)
-                shift!(subtree, dl, 0, sizeof(subT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(subT), offset)
             else
                 Enzyme.merge!(subtree, TypeTree(API.DT_Pointer, ctx))
                 only!(subtree, offset)
@@ -507,7 +518,7 @@ else
 
             Enzyme.merge!(tt, subtree)
         end
-        canonicalize!(tt, sizeof(AT), dl)
+        canonicalize!(tt, Core.sizeof(AT), dl)
 
         return tt
     end
@@ -528,12 +539,12 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         return TypeTree()
     end
 
-    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in T.parameters)
+    if is_concrete_tuple(T) && any(T2 isa Core.TypeofVararg for T2 in (T.parameters::Core.SimpleVector))
         return TypeTree()
     end
 
     if T <: AbstractFloat
-        throw(AssertionError("Unknown floating point type $T"))
+        throw(AssertionError(lazy"Unknown floating point type $T"))
     end
 
     try
@@ -569,7 +580,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
         endbytes = offset + Int(desc[f].size)
         nextbytes = if f == fieldcount(T)
-            Int(sizeof(T))
+            Int(Core.sizeof(T))
         else
             Int(fieldoffset(T, f + 1))
         end
@@ -586,7 +597,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
             rmT = remove_nothing_from_union_type(subT)
             if !(rmT isa Union)
                 subtree = copy(typetree(rmT, ctx, dl, seen))
-                shift!(subtree, dl, 0, sizeof(rmT), offset)
+                shift!(subtree, dl, 0, Core.sizeof(rmT), offset)
                 merge!(tt, subtree)
             end
             subtree = copy(typetree(UInt8, ctx, dl, seen))
@@ -608,7 +619,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
 
         # Allocated inline so adjust first path
         if !desc[f].isptr
-            shift!(subtree, dl, 0, sizeof(subT), offset)
+            shift!(subtree, dl, 0, Core.sizeof(subT), offset)
         else
             merge!(subtree, TypeTree(API.DT_Pointer, ctx))
             only!(subtree, offset)
@@ -617,7 +628,7 @@ function typetree_inner(@nospecialize(T::Type), ctx, dl, seen::TypeTreeTable)
         merge!(tt, subtree)
     end
 
-    canonicalize!(tt, sizeof(T), dl)
+    canonicalize!(tt, Core.sizeof(T), dl)
     return tt
 end
 

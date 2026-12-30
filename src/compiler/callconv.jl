@@ -34,13 +34,6 @@ function copy_abi_attrs!(call::LLVM.CallInst, fn::LLVM.Function)
     return nothing
 end
 
-@static if isdefined(Base, :generating_output)
-    import Base: generating_output
-else
-    # Julia 1.10 has no `Base.generating_output`.
-    generating_output()::Bool = @ccall(jl_generating_output()::Cint) != 0
-end
-
 @static if VERSION >= v"1.12-"
     function read_jit_gcstack_arg()::Bool
         off = fieldoffset(Base.CodegenParams, Base.fieldindex(Base.CodegenParams, :gcstack_arg))
@@ -298,13 +291,13 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
     _, sret, returnRoots = get_return_info(RT)
     jlargs = classify_arguments(mi.specTypes, fn.function_type, sret !== nothing, returnRoots !== nothing, jit_gcstack_arg(), UInt64[], mi, world)
     for arg in jlargs
-        if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+        if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
             continue
         end
         pattrs = fn.parameter_attributes[arg.codegen.i]
         push!(pattrs, StringAttribute("enzymejl_parmtype", string(convert(UInt, unsafe_to_pointer(arg.typ)))))
         if EmitTypeNames[]
-            push!(pattrs, StringAttribute("enzymejl_parmtype_str", string(arg.typ)))
+            push!(pattrs, StringAttribute("enzymejl_parmtype_str", _safe_string(world, arg.typ)))
         end
         push!(pattrs, StringAttribute("enzymejl_parmtype_ref", string(UInt(arg.cc))))
         if arg.rooted_typ !== nothing
@@ -312,7 +305,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
         end
     end
     if returnRoots !== nothing
-        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots).parameters[1]))))
+        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots))))
     end
     return fn
 end
@@ -334,39 +327,31 @@ function check_specsig(llvmf::LLVM.Function, mi::Core.MethodInstance, @nospecial
     ft = llvmf.function_type
     ok = ft.return_type == retty && ft.parameters == params
     if ok
-        sretkind = :sret
         for (i, attrs) in enumerate(param_attrs)
             actual = collect(llvmf.parameter_attributes[i])
             for attr in attrs
-                is_sret = attr isa TypeAttribute && attr.kind == sretkind
-                is_swiftself = attr isa EnumAttribute && attr.kind == swiftself_kind
-                if !is_sret && !is_swiftself
-                    continue
-                end
-                found = false
-                for a in actual
-                    if is_sret && a isa TypeAttribute && a.kind == sretkind && a.value == attr.value
-                        found = true
-                    elseif is_swiftself && a isa EnumAttribute && a.kind == swiftself_kind
-                        found = true
+                val = sret_attr_type(attr)
+                if val !== nothing
+                    ok &= any(actual) do a
+                        av = sret_attr_type(a)
+                        av !== nothing && av == val
                     end
+                elseif is_swiftself_attr(attr)
+                    ok &= any(is_swiftself_attr, actual)
                 end
-                ok &= found
             end
         end
     end
     if !ok
-        msg = sprint() do io
-            println(io, "Enzyme: the emitted function does not match the derived signature")
-            println(io, "mi = ", mi)
-            println(io, "specTypes = ", mi.specTypes)
-            println(io, "RT = ", RT)
-            println(io, "function = ", llvmf.name)
-            println(io, "emitted = ", string(ft))
-            println(io, "derived retty = ", string(retty))
-            println(io, "derived params = ", string.(params))
-        end
-        throw(AssertionError(msg))
+        fn_name = llvmf.name
+        ft_str = string(ft)
+        retty_str = string(retty)
+        params_str = string.(params)
+        throw(
+            AssertionError(
+                lazy"Enzyme: the emitted function does not match the derived signature\nmi = $mi\nspecTypes = $(mi.specTypes)\nRT = $RT\nfunction = $fn_name\nemitted = $ft_str\nderived retty = $retty_str\nderived params = $params_str\n",
+            ),
+        )
     end
     return nothing
 end
@@ -418,6 +403,32 @@ function native_invoke_available(mod::LLVM.Module)::Bool
     return !generating_output() && module_targets_host(mod)
 end
 
+function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
+    @static if VERSION >= v"1.12-"
+        CC = Core.Compiler
+        # Run `NativeInterpreter` in Julia's frozen compiler world (`jl_typeinf_world`)
+        # rather than the current session world, where custom `AbstractInterpreter`
+        # methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage `typeinf_ext`
+        # specializations.
+        tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
+        if tw == 0
+            tw = ccall(:jl_get_tls_world_age, UInt, ())
+        end
+        interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
+        ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)
+        return ci isa Core.CodeInstance ? ci : nothing
+    else
+        # The runtime's own compilation entry: infer with the native
+        # interpreter, hand the result to the JIT, and return the
+        # `CodeInstance` with its entry points set. When codegen fails it
+        # falls back to the unspecialized code, which `native_codeinst`
+        # rejects for lacking a specialized entry point.
+        ci = ccall(:jl_compile_method_internal, Any, (Any, UInt), mi, world)
+        return ci isa Core.CodeInstance ? ci : nothing
+    end
+end
+
 """
     codeinst(mi::MethodInstance, world::UInt) -> Union{Nothing, CodeInstance}
 
@@ -436,21 +447,11 @@ declaration [`declare_native!`](@ref) makes is derived from
 `mi.specTypes`, so compile that signature.
 """
 function codeinst(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
-    @static if VERSION >= v"1.12-"
-        CC = Core.Compiler
-        interp = CC.NativeInterpreter(world)
-        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
-        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
-        return ci isa Core.CodeInstance ? ci : nothing
-    else
-        # The runtime's own compilation entry: infer with the native
-        # interpreter, hand the result to the JIT, and return the
-        # `CodeInstance` with its entry points set. When codegen fails it
-        # falls back to the unspecialized code, which `native_codeinst`
-        # rejects for lacking a specialized entry point.
-        ci = ccall(:jl_compile_method_internal, Any, (Any, UInt), mi, world)
-        return ci isa Core.CodeInstance ? ci : nothing
-    end
+    return Enzyme._invoke_current_world(
+        _codeinst_impl,
+        mi,
+        world,
+    )::Union{Nothing, Core.CodeInstance}
 end
 
 """
@@ -602,7 +603,7 @@ function invoke_codegen!(
         mod::LLVM.Module,
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
-    )
+    )::LLVM.Function
     if !(funcspec.specTypes isa DataType) || !native_invoke_available(mod)
         return nested_codegen!(mode, mod, funcspec, alwaysinline)
     end
@@ -628,7 +629,8 @@ function invoke_codegen!(
     end
     ci, specptr = native
 
-    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(funcspec.def.name)) * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
+    def = funcspec.def::Method
+    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(def.name))::String * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
     fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world)
 
     # The native code stays valid as long as its CodeInstance does.

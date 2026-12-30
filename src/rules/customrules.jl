@@ -1,5 +1,45 @@
 import LinearAlgebra
 
+@noinline function _calling_conv_mismatch_msg(
+        world::UInt,
+        llvmf::LLVM.Function,
+        args::Vector{LLVM.Value},
+        orig::LLVM.CallInst,
+        bt,
+        @nospecialize(details::Tuple{Vararg{Pair{String, Any}}})
+    )::String
+    io = IOBuffer()
+    if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
+        Base.println(io, "Function uses the japi/jlcapi convention, which is not supported yet: ", llvmf.name)
+    else
+        Base.println(io, "args = ", _safe_string(world, args))
+        Base.println(io, "llvmf = ", string(llvmf))
+        Base.println(io, "value_type(llvmf) = ", string(LLVM.value_type(llvmf)))
+        Base.println(io, "orig = ", string(orig))
+        for (k, v) in details
+            Base.println(io, k, " = ", _safe_string(world, v))
+        end
+    end
+    Base.print(io, _safe_show_backtrace(world, bt))
+    return String(take!(io))
+end
+
+struct _CallingConvFixupMsg
+    world::UInt
+    llvmf::LLVM.Function
+    args::Vector{LLVM.Value}
+    i::Int
+    party::LLVM.LLVMType
+end
+
+function (m::_CallingConvFixupMsg)(io::IO)
+    println(io, string(m.llvmf))
+    println(io, "args = ", _safe_string(m.world, m.args))
+    println(io, "i = ", m.i)
+    println(io, "args[i] = ", string(m.args[m.i]))
+    return println(io, "party = ", string(m.party))
+end
+
 @inline add_fwd(prev, post) = recursive_add(prev, post)
 
 @generated function EnzymeCore.EnzymeRules.multiply_fwd_into(prev, partial::Union{AbstractArray, Number}, dx::Union{AbstractArray, Number})
@@ -186,7 +226,7 @@ function push_box_for_argument!(
 
     if shadow_roots !== nothing
         if num_inline_roots < inline_roots_type(arg.typ)
-            throw(AssertionError("inline_roots_type(Ty = $Ty) [ $num_inline_roots ] < inline_roots_type(arg.typ = $(arg.typ))  [ $(inline_roots_type(arg.typ)) ]"))
+            throw(AssertionError(lazy"inline_roots_type(Ty = $Ty) [ $num_inline_roots ] < inline_roots_type(arg.typ = $(arg.typ))  [ $(inline_roots_type(arg.typ)) ]"))
         end
     else
         @assert num_inline_roots == inline_roots_type(arg.typ)
@@ -360,7 +400,7 @@ function enzyme_custom_setup_args(
     byval_tapes = LLVM.Value[]
 
     for arg in jlargs
-        @assert arg.cc != RemovedParam
+        @assert arg.cc !== RemovedParam
 
         if arg.rooted_typ !== nothing
             continue
@@ -369,11 +409,11 @@ function enzyme_custom_setup_args(
         roots = inline_roots_type(arg.typ)
         # TODO(wmoses,vchuravy) if a parameter is removed, it is not possible to know if it was byref or not, we will assume it is byref for now.
         # Note that getting this wrong can result in segfaults, invalid IR, or worse.
-        if arg.cc == GPUCompiler.BITS_VALUE
+        if arg.cc === GPUCompiler.BITS_VALUE
             roots = false
         end
 
-        if arg.cc == GPUCompiler.GHOST
+        if arg.cc === GPUCompiler.GHOST
             @assert roots == 0
             @assert guaranteed_const_nongen(arg.typ, world)
             if isKWCall && arg.arg_i == 2
@@ -438,13 +478,13 @@ function enzyme_custom_setup_args(
                         bt = GPUCompiler.backtrace(orig)
                         arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                         msg_info = """
-                        Custom rule for method argument $arg_idx of type $(arg.typ) has constant non-rooted types ($(tuple_non_rooted_types(arg.typ))) but active rooted types ($(tuple_rooted_types(arg.typ))).
+                        Custom rule for method argument $arg_idx of type $(_safe_string(world, arg.typ)) has constant non-rooted types ($(_safe_string(world, tuple_non_rooted_types(arg.typ)))) but active rooted types ($(_safe_string(world, tuple_rooted_types(arg.typ)))).
                         """
-                        msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                        msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                         return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                     else
-                        throw(AssertionError("v1 roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
+                        throw(AssertionError(lazy"v1 roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
                 end
                 activep = roots_activep
@@ -460,19 +500,19 @@ function enzyme_custom_setup_args(
                             arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                             msg_info = """
                             Custom rule was passed an argument with mismatched activity between its rooted and non-rooted fields.
-                            Argument $arg_idx of type $(arg.typ):
-                              - Non-rooted types: $(tuple_non_rooted_types(arg.typ)) (differentiable / active)
-                              - Rooted types: $(tuple_rooted_types(arg.typ)) (constant / inactive)
+                            Argument $arg_idx of type $(_safe_string(world, arg.typ)):
+                              - Non-rooted types: $(_safe_string(world, tuple_non_rooted_types(arg.typ))) (differentiable / active)
+                              - Rooted types: $(_safe_string(world, tuple_rooted_types(arg.typ))) (constant / inactive)
 
                             To fix this, either:
                               a) Pass this argument as Duplicated(...) or Active(...) instead of Const(...), or
                               b) Enable runtime activity on the autodiff mode, e.g.: autodiff(set_runtime_activity(Forward), ...).
                             """
-                            msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                            msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                             emit_error(B, orig, (msg2, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt})
                             return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                         else
-                            throw(AssertionError("roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
+                            throw(AssertionError(lazy"roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                         end
                     end
                 else
@@ -480,15 +520,15 @@ function enzyme_custom_setup_args(
                         bt = GPUCompiler.backtrace(orig)
                         arg_idx = isKWCall ? (arg.arg_jl_i >= 3 ? arg.arg_jl_i - 2 : arg.arg_jl_i) : (arg.arg_jl_i >= 2 ? arg.arg_jl_i - 1 : arg.arg_jl_i)
                         msg_info = """
-                        Custom rule for method argument $arg_idx of type $(arg.typ) has mismatch between roots_activep ($roots_activep) and activep ($activep).
-                          - Non-rooted types: $(tuple_non_rooted_types(arg.typ))
-                          - Rooted types: $(tuple_rooted_types(arg.typ))
+                        Custom rule for method argument $arg_idx of type $(_safe_string(world, arg.typ)) has mismatch between roots_activep ($roots_activep) and activep ($activep).
+                          - Non-rooted types: $(_safe_string(world, tuple_non_rooted_types(arg.typ)))
+                          - Rooted types: $(_safe_string(world, tuple_rooted_types(arg.typ)))
                         """
-                        msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                        msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                         return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
                     else
-                        throw(AssertionError("roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
+                        throw(AssertionError(lazy"roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
                 end
             end
@@ -523,7 +563,7 @@ function enzyme_custom_setup_args(
         # val will contain nothing
         ogval = val
         roots_cache = nothing
-        if arg.cc == GPUCompiler.BITS_REF
+        if arg.cc === GPUCompiler.BITS_REF
             @assert val.value_type == LLVM.PointerType(arty, Derived)
 
             if uncacheable[arg.codegen.i] != 0
@@ -715,7 +755,7 @@ function enzyme_custom_setup_args(
             siarty = LLVM.LLVMType(API.EnzymeGetShadowType(width, iarty))
 
             if mixed
-                @assert arg.cc == GPUCompiler.BITS_REF
+                @assert arg.cc === GPUCompiler.BITS_REF
             end
 
             ival = nothing
@@ -820,7 +860,7 @@ function enzyme_custom_setup_args(
                 n_shadow_roots = inline_roots_type(Ty)
                 n_primal_roots = inline_roots_type(arg.typ)
                 if n_primal_roots != 0
-                    @assert arg.cc != GPUCompiler.BITS_VALUE "Unimplemented: byval arguments with rooting on the type (but not call) not yet supported"
+                    @assert arg.cc !== GPUCompiler.BITS_VALUE "Unimplemented: byval arguments with rooting on the type (but not call) not yet supported"
                 end
 
                 sroots_ty = nothing
@@ -833,7 +873,7 @@ function enzyme_custom_setup_args(
                 T_jlvalue = LLVM.StructType(LLVMType[])
                 T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
-                if arg.cc == GPUCompiler.BITS_REF && !mixed
+                if arg.cc === GPUCompiler.BITS_REF && !mixed
                     @assert n_shadow_roots == (width + 1) * n_primal_roots
 
                     ptr_val = if !is_constant_value(gutils, op)
@@ -952,7 +992,7 @@ function enzyme_custom_setup_args(
 
                 if mixed
                     @assert !is_constant_value(gutils, op)
-                    @assert arg.cc == GPUCompiler.BITS_REF
+                    @assert arg.cc === GPUCompiler.BITS_REF
                     RefTy = arg.typ
                     if width != 1
                         RefTy = NTuple{Int(width), RefTy}
@@ -1115,14 +1155,14 @@ function enzyme_custom_setup_ret(
             if roots_activep != activep
                 if B !== nothing
                     bt = GPUCompiler.backtrace(orig)
-                    msg_info = "Custom rule for method return value of type $(RealRt) has mismatch between returned roots_activep ($roots_activep) and activep ($activep).\n"
+                    msg_info = "Custom rule for method return value of type $(_safe_string(world, RealRt)) has mismatch between returned roots_activep ($roots_activep) and activep ($activep).\n"
                     if RealRt isa DataType
                         msg_info *= """
-                          - Non-rooted types: $(tuple_non_rooted_types(RealRt))
-                          - Rooted types: $(tuple_rooted_types(RealRt))
+                          - Non-rooted types: $(_safe_string(world, tuple_non_rooted_types(RealRt)))
+                          - Rooted types: $(_safe_string(world, tuple_rooted_types(RealRt)))
                         """
                     end
-                    msg2 = msg_info * "\n" * sprint(Base.Fix2(Base.show_backtrace, bt))
+                    msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                     emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
                     # The error is thrown at run time. Continue with a constant
                     # return, for which the buffer and the roots agree.
@@ -1130,11 +1170,11 @@ function enzyme_custom_setup_ret(
                     needsPrimal = true
                     needsShadowP[] = false
                 else
-                    msg = "Returned roots_activep ($roots_activep) != activep ($activep) arg.typ=$(RealRt)"
                     if RealRt isa DataType
-                        msg *= " equivalent_rooted_type=$(equivalent_rooted_type(RealRt)) non_rooted_types=$(non_rooted_types(RealRt))"
+                        throw(lazy"Returned roots_activep ($roots_activep) != activep ($activep) arg.typ=$(RealRt) equivalent_rooted_type=$(equivalent_rooted_type(RealRt)) non_rooted_types=$(non_rooted_types(RealRt))")
+                    else
+                        throw(lazy"Returned roots_activep ($roots_activep) != activep ($activep) arg.typ=$(RealRt)")
                     end
-                    throw(msg)
                 end
             end
             roots_needsPrimal = roots_activep == API.DFT_DUP_ARG || roots_activep == API.DFT_CONSTANT
@@ -1152,7 +1192,7 @@ function enzyme_custom_setup_ret(
     elseif activep == API.DFT_OUT_DIFF || may_have_active_reg
         if active_reg(RealRt, world) == MixedState && B !== nothing
             bt = GPUCompiler.backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = _safe_show_backtrace(world, bt)
             mi, _ = enzyme_custom_extract_mi(orig)
             emit_error(
                 B,
@@ -1394,8 +1434,8 @@ function unboxed_union_value!(B::LLVM.IRBuilder, uty::LLVM.LLVMType, boxed::LLVM
     T_int64 = LLVM.Int64Type()
     return union_member_dispatch!(B, "enzyme.unboxed_union_return", uty, LLVM.Value[boxed, buffer], UT) do B2, k, T, params
         obj, bufp = params
-        if sizeof(T) != 0
-            memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+        if Core.sizeof(T) != 0
+            memcpy!(B2, bufp, 0, obj, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
         end
         v = insert_value!(B2, LLVM.UndefValue(uty), LLVM.null(LLVM.elements(uty)[1]), 0)
         insert_value!(B2, v, LLVM.ConstantInt(T_int8, k), 1)
@@ -1484,7 +1524,7 @@ end
         mi, _ = enzyme_custom_extract_mi(orig)
 
         bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = _safe_show_backtrace(world, bt)
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         return false
     end
@@ -1515,7 +1555,7 @@ end
         # single union: the shadows are an `NTuple`, which holds them boxed.
         if fwd_RT != RealRt || (width != 1 && !(RT <: Const))
             bt = GPUCompiler.backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = _safe_show_backtrace(world, bt)
             emit_error(B, orig, (msg2, fmi, world), ForwardRuleReturnError{C, RT, fwd_RT})
             return false
         end
@@ -1549,21 +1589,10 @@ end
 
     if length(args) != length(llvmf.parameters)
         bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint() do io
-            if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
-                Base.println(io, "Function uses the japi/jlcapi convention, which is not supported yet: ", llvmf.name)
-            else
-                Base.println(io, "args = ", args)
-                Base.println(io, "llvmf = ", string(llvmf))
-                Base.println(io, "value_type(llvmf) = ", string(llvmf.value_type))
-                Base.println(io, "orig = ", string(orig))
-                Base.println(io, "kwtup = ", string(kwtup))
-                Base.println(io, "TT = ", string(TT))
-                Base.println(io, "sret = ", string(sret))
-                Base.println(io, "returnRoots = ", string(returnRoots))
-            end
-            Base.show_backtrace(io, bt)
-        end
+        msg2 = _calling_conv_mismatch_msg(
+            world, llvmf, args, orig, bt,
+            ("kwtup" => kwtup, "TT" => TT, "sret" => sret, "returnRoots" => returnRoots),
+        )
         emit_error(B, orig, (msg2, fmi, world), CallingConventionMismatchError{Cstring})
         return false
     end
@@ -1591,14 +1620,14 @@ end
     if rule_sret_union
         # `res` is the `{ptr, i8}` union return, its data already in place.
         if returnRoots !== nothing
-            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1]))))
+            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0))))
         end
     elseif sret !== nothing
         sty = sret_ty(llvmf, 1)
         attr = TypeAttribute(:sret, sty)
         push!(res.argument_attributes[1], attr)
         if returnRoots !== nothing
-            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1]))))
+            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0))))
         end
 
         if returnRoots !== nothing && VERSION >= v"1.12"
@@ -1614,7 +1643,7 @@ end
     ExpRT = EnzymeRules.forward_rule_return_type(C, RT)
     if ExpRT != fwd_RT
         bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = _safe_show_backtrace(world, bt)
         emit_error(
             B,
             orig,
@@ -1839,13 +1868,15 @@ end
 
         best = nothing
         best_legacy = 0
+        TT_dt = TT::DataType
+        relaxed_params = (relaxed::DataType).parameters
         for match in result.matches
             match = match::Core.MethodMatch
-            spec = Base.unwrap_unionall(match.spec_types)
-            params = collect(Any, TT.parameters)
+            spec = Base.unwrap_unionall(match.spec_types)::DataType
+            params = collect(Any, TT_dt.parameters)::Vector{Any}
             legacy = 0
             for i in 1:length(params)
-                relaxed.parameters[i] === params[i] && continue
+                relaxed_params[i] === params[i] && continue
                 # The first parameter of `spec` is the type of the rule function.
                 length(spec.parameters) > i || continue
                 S = spec.parameters[i + 1]
@@ -2109,7 +2140,7 @@ function box_inline_union!(B::LLVM.IRBuilder, alloctx::LLVM.IRBuilder, val::LLVM
             push!(boxed, unsafe_to_llvm(B, T.instance))
         else
             box = emit_allocobj!(B, T, "union.tape")
-            memcpy!(B, box, 0, payload, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+            memcpy!(B, box, 0, payload, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
             push!(boxed, box)
         end
     end
@@ -2151,7 +2182,7 @@ function bitsunion_tape_select!(B::LLVM.IRBuilder, sret::LLVM.Value, offset::Int
     for (j, S) in enumerate(Base.uniontypes(U))
         is_singleton = Base.issingletontype(S)
         S_jlty = type_tag_to_llvm(B, S)
-        S_size = LLVM.ConstantInt(sizeof(S))
+        S_size = LLVM.ConstantInt(Core.sizeof(S))
         S_singleton = LLVM.ConstantInt(T_int1, is_singleton)
         S_singleton_val = unsafe_to_llvm(B, is_singleton ? S.instance : nothing)
         if jlty === nothing
@@ -2219,7 +2250,7 @@ function fill_sret_union_tape!(B::LLVM.IRBuilder, tape::LLVM.Value, sret::LLVM.V
             inline = !deserves_argbox(T)
             tape_roots = bitsunion ? 0 : inline ? datatype_npointers(T) : 1
             if rootsp === nothing
-                @assert tape_roots == 0 "Split union member $M has GC pointers, but the call has no return roots"
+                tape_roots == 0 || throw(AssertionError(lazy"Split union member $M has GC pointers, but the call has no return roots"))
             end
 
             bb = BasicBlock(func, "member")
@@ -2233,7 +2264,7 @@ function fill_sret_union_tape!(B::LLVM.IRBuilder, tape::LLVM.Value, sret::LLVM.V
                 _, size, _, _ = bitsunion_tape_select!(B2, sretp, offset, T)
                 memcpy!(B2, objp, 0, src, 0, size)
             elseif tape_roots == 0
-                memcpy!(B2, objp, 0, src, 0, LLVM.ConstantInt(T_int64, sizeof(T)))
+                memcpy!(B2, objp, 0, src, 0, LLVM.ConstantInt(T_int64, Core.sizeof(T)))
             else
                 # The tape is the last field, so its roots are the last roots of the member.
                 r0 = datatype_npointers(M) - tape_roots
@@ -2309,7 +2340,7 @@ function enzyme_custom_common_rev(
         gutils::GradientUtils,
         normalR::Ptr{LLVM.API.LLVMValueRef},
         shadowR::Ptr{LLVM.API.LLVMValueRef},
-        tape::Union{Nothing, LLVM.Value},
+        @nospecialize(tape::Union{Nothing, LLVM.Value}),
     )::LLVM.API.LLVMValueRef
 
     ctx = orig.context
@@ -2383,7 +2414,7 @@ function enzyme_custom_common_rev(
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
         bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+        msg2 = _safe_show_backtrace(world, bt)
         emit_error(B, orig, (msg2, mi, world), NonConstantKeywordArgException)
         # The reverse pass reads the cached arguments from the tape before it
         # reaches this check, so they must still be passed to it.
@@ -2436,14 +2467,12 @@ function enzyme_custom_common_rev(
         TapeT = Any
     end
 
-    llvmf = nothing
     applicablefn = true
 
     final_mi = nothing
 
     if forward
         llvmf = invoke_codegen!(mode, mod, ami, true)
-        @assert llvmf !== nothing
         rev_RT = nothing
         final_mi = ami
     else
@@ -2519,7 +2548,7 @@ function enzyme_custom_common_rev(
         end
     elseif tape isa LLVM.Value && length(byval_tapes) != 0
         if needsTape
-            @assert length(tape.value_type.elements) == length(byval_tapes) + 1
+            @assert length(LLVM.elements(LLVM.value_type(tape)::LLVM.StructType)) == length(byval_tapes) + 1
             tape = extract_value!(B, tape, length(byval_tapes))
         else
             tape = nothing
@@ -2589,40 +2618,40 @@ function enzyme_custom_common_rev(
                 end
             end
 
-            innerTy = llvmf.parameters[trueidx].value_type
+            innerTy = LLVM.value_type(llvmf.parameters[trueidx])
             tape_al = nothing
-            if innerTy != tape.value_type
+            tape_ty = LLVM.value_type(tape)
+            if innerTy != tape_ty
                 if isabstracttype(TapeT) ||
                         TapeT isa UnionAll ||
                         TapeT == Tuple ||
                         TapeT.layout == C_NULL ||
                         TapeT == Array
-                    msg = sprint() do io
-                        println(
-                            io,
-                            "Enzyme : mismatch between innerTy $innerTy and tape type $(tape.value_type)",
+                    throw(
+                        AssertionError(
+                            lazy"""Enzyme : mismatch between innerTy $(string(innerTy)) and tape type $(string(tape_ty))
+                            tape_idx=$tape_idx
+                            true_idx=$trueidx
+                            isKWCall=$isKWCall
+                            kwtup=$kwtup
+                            funcTy=$funcTy
+                            isghostty(funcTy)=$(isghostty(funcTy))
+                            miRT=$miRT
+                            sret=$sret
+                            returnRoots=$returnRoots
+                            gcstack_arg=$gcstack_arg
+                            RT=$RT
+                            rev_RT=$rev_RT
+                            applicablefn=$applicablefn
+                            tape=$(string(tape))
+                            llvmf=$(string(llvmf.function_type))
+                            TapeT=$TapeT
+                            mi=$mi
+                            ami=$ami
+                            rev_TT =$rev_TT
+                            """
                         )
-                        println(io, "tape_idx=", tape_idx)
-                        println(io, "true_idx=", trueidx)
-                        println(io, "isKWCall=", isKWCall)
-                        println(io, "kwtup=", kwtup)
-                        println(io, "funcTy=", funcTy)
-                        println(io, "isghostty(funcTy)=", isghostty(funcTy))
-                        println(io, "miRT=", miRT)
-                        println(io, "sret=", sret)
-                        println(io, "returnRoots=", returnRoots)
-                        println(io, "gcstack_arg=", gcstack_arg)
-                        println(io, "RT=", RT)
-                        println(io, "rev_RT=", rev_RT)
-                        println(io, "applicablefn=", applicablefn)
-                        println(io, "tape=", tape)
-                        println(io, "llvmf=", string(llvmf.function_type))
-                        println(io, "TapeT=", TapeT)
-                        println(io, "mi=", mi)
-                        println(io, "ami=", ami)
-                        println(io, "rev_TT =", rev_TT)
-                    end
-                    throw(AssertionError(msg))
+                    )
                 end
                 llty = convert(LLVMType, TapeT; allow_boxed = true)
 
@@ -2669,7 +2698,11 @@ function enzyme_custom_common_rev(
             else
                 llety = convert(LLVMType, eltype(RT); allow_boxed = true)
                 if active_roots != 0
-                    msg2 = "Unimplemented in 1.12 (use 1.10 or 1.11): Active Return with rooted types, RT=$RT"
+                    msg2 = _safe_string(
+                        world,
+                        "Unimplemented in 1.12 (use 1.10 or 1.11): Active Return with rooted types, RT=",
+                        RT,
+                    )
                     emit_error(B, orig, (msg2, final_mi, world), CallingConventionMismatchError{Cstring})
                     return tapeV
                 end
@@ -2799,24 +2832,18 @@ function enzyme_custom_common_rev(
 
     if length(args) != length(llvmf.parameters)
         bt = GPUCompiler.backtrace(orig)
-        msg2 = sprint() do io
-            if startswith(llvmf.name, "japi3") || startswith(llvmf.name, "japi1") || startswith(llvmf.name, "jlcapi")
-                Base.println(io, "Function uses the japi/jlcapi convention, which is not supported yet: ", llvmf.name)
-            else
-                Base.println(io, "args = ", args)
-                Base.println(io, "llvmf = ", string(llvmf))
-                Base.println(io, "value_type(llvmf) = ", string(llvmf.value_type))
-                Base.println(io, "orig = ", string(orig))
-                Base.println(io, "isKWCall = ", string(isKWCall))
-                Base.println(io, "kwtup = ", string(kwtup))
-                Base.println(io, "augprimal_TT = ", string(augprimal_TT))
-                Base.println(io, "rev_TT = ", string(rev_TT))
-                Base.println(io, "fn = ", string(fn))
-                Base.println(io, "sret = ", string(sret))
-                Base.println(io, "returnRoots = ", string(returnRoots))
-            end
-            Base.show_backtrace(io, bt)
-        end
+        msg2 = _calling_conv_mismatch_msg(
+            world, llvmf, args, orig, bt,
+            (
+                "isKWCall" => isKWCall,
+                "kwtup" => kwtup,
+                "augprimal_TT" => augprimal_TT,
+                "rev_TT" => rev_TT,
+                "fn" => fn,
+                "sret" => sret,
+                "returnRoots" => returnRoots,
+            ),
+        )
         emit_error(B, orig, (msg2, final_mi, world), CallingConventionMismatchError{Cstring})
         return tapeV
     end
@@ -2826,8 +2853,8 @@ function enzyme_custom_common_rev(
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
     for i in 1:length(args)
-        party = llvmf.parameters[i].value_type
-        if args[i].value_type != party
+        party = LLVM.value_type(llvmf.parameters[i])
+        if LLVM.value_type(args[i]) != party
             if party == T_prjlvalue
                 while true
                     if isa(args[i], LLVM.BitCastInst)
@@ -2843,17 +2870,10 @@ function enzyme_custom_common_rev(
             end
         end
 
-        if args[i].value_type == party
+        if LLVM.value_type(args[i]) == party
             continue
         end
         # Fix calling convention within julia that Tuple{Float,Float} ->[2 x float] rather than {float, float}
-        function msg(io)
-            println(io, string(llvmf))
-            println(io, "args = ", args)
-            println(io, "i = ", i)
-            println(io, "args[i] = ", args[i])
-            return println(io, "party = ", party)
-        end
         args[i] = calling_conv_fixup(
             B,
             args[i],
@@ -2861,7 +2881,7 @@ function enzyme_custom_common_rev(
             LLVM.UndefValue(party),
             Cuint[],
             Cuint[],
-            msg,
+            _CallingConvFixupMsg(world, llvmf, args, i, party),
         )
     end
 
@@ -2891,8 +2911,9 @@ function enzyme_custom_common_rev(
             needsShadowJL ? ShadT : Nothing,
             TapeT,
         }
-        if ST != EnzymeRules.augmented_rule_return_type(C, RT, TapeT)
-            throw(AssertionError("Unexpected augmented rule return computation\nST = $ST\nER = $(EnzymeRules.augmented_rule_return_type(C, RT, TapeT))\nC = $C\nRT = $RT\nTapeT = $TapeT"))
+        ER = EnzymeRules.augmented_rule_return_type(C, RT, TapeT)::Type
+        if ST != ER
+            throw(AssertionError(lazy"Unexpected augmented rule return computation\nST = $ST\nER = $ER\nC = $C\nRT = $RT\nTapeT = $TapeT"))
         end
         if !(aug_RT <: EnzymeRules.AugmentedReturnFlexShadow) && !(
                 aug_RT <: EnzymeRules.AugmentedReturn{
@@ -2902,13 +2923,13 @@ function enzyme_custom_common_rev(
             )
 
             bt = GPUCompiler.backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = _safe_show_backtrace(world, bt)
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
         end
 
-        if ST != EnzymeRules.augmented_rule_return_type(C, RT, TapeT)
-            throw(AssertionError("Unexpected augmented rule return computation\nST = $ST\nER = $(EnzymeRules.augmented_rule_return_type(C, RT, TapeT))\nC = $C\nRT = $RT\nTapeT = $TapeT"))
+        if ST != ER
+            throw(AssertionError(lazy"Unexpected augmented rule return computation\nST = $ST\nER = $ER\nC = $C\nRT = $RT\nTapeT = $TapeT"))
         end
 
         cur = nothing
@@ -2940,7 +2961,7 @@ function enzyme_custom_common_rev(
                 singleton = Base.issingletontype(jlrettype)
                 any_singleton |= singleton
                 m_ty = type_tag_to_llvm(B, jlrettype)
-                m_size = LLVM.ConstantInt(sizeof(jlrettype))
+                m_size = LLVM.ConstantInt(Core.sizeof(jlrettype))
                 m_singleton = LLVM.ConstantInt(T_int1, singleton)
                 m_singleton_val = unsafe_to_llvm(B, singleton ? jlrettype.instance : nothing)
             end
@@ -2976,7 +2997,7 @@ function enzyme_custom_common_rev(
             sret_union_tape = select!(B, use_singleton, cur_singleton_val, sret_union_tape)
         end
         if returnRoots !== nothing
-            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1]))))
+            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0))))
         end
 
         res = sret
@@ -2986,7 +3007,7 @@ function enzyme_custom_common_rev(
         attr = TypeAttribute(:sret, sty)
         push!(res.argument_attributes[1], attr)
         if returnRoots !== nothing
-            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1]))))
+            push!(res.argument_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0))))
         end
         if returnRoots !== nothing && VERSION >= v"1.12"
             res = recombine_value_ptr!(B, sty, sret, returnRoots; must_cache = true)
@@ -3011,8 +3032,9 @@ function enzyme_custom_common_rev(
             needsShadowJL ? ShadT : Nothing,
             TapeT,
         }
-        if ST != EnzymeRules.augmented_rule_return_type(C, RT, TapeT)
-            throw(AssertionError("Unexpected augmented rule return computation\nST = $ST\nER = $(EnzymeRules.augmented_rule_return_type(C, RT, TapeT))\nC = $C\nRT = $RT\nTapeT = $TapeT"))
+        ER = EnzymeRules.augmented_rule_return_type(C, RT, TapeT)::Type
+        if ST != ER
+            throw(AssertionError(lazy"Unexpected augmented rule return computation\nST = $ST\nER = $ER\nC = $C\nRT = $RT\nTapeT = $TapeT"))
         end
         if !(aug_RT <: EnzymeRules.AugmentedReturnFlexShadow) && !(
                 aug_RT <: EnzymeRules.AugmentedReturn{
@@ -3022,7 +3044,7 @@ function enzyme_custom_common_rev(
             )
 
             bt = GPUCompiler.backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = _safe_show_backtrace(world, bt)
             emit_error(B, orig, (msg2, ami, world), AugmentedRuleReturnError{C, RT, aug_RT})
             return tapeV
         end
@@ -3036,11 +3058,11 @@ function enzyme_custom_common_rev(
                         B,
                         orig,
                         "Enzyme: Augmented forward pass custom rule " *
-                            string(augprimal_TT) *
+                            _safe_string(world, augprimal_TT) *
                             " flex shadow ABI return type mismatch, expected " *
-                            string(ST) *
+                            _safe_string(world, ST) *
                             " found " *
-                            string(aug_RT),
+                            _safe_string(world, aug_RT),
                     )
                     return tapeV
                 end
@@ -3248,9 +3270,9 @@ function enzyme_custom_common_rev(
             A <: Active ? (width == 1 ? eltype(A) : NTuple{Int(width), eltype(A)}) : Nothing for A in activity[(2 + isKWCall):end]
         )
         ST = Tuple{Tys...}
-        if rev_RT != ST
+        if (rev_RT::Type) != ST
             bt = GPUCompiler.backtrace(orig)
-            msg2 = sprint(Base.Fix2(Base.show_backtrace, bt))
+            msg2 = _safe_show_backtrace(world, bt)
             emit_error(B, orig, (msg2, rmi, world), ReverseRuleReturnError{C, Tuple{activity[(2 + isKWCall):end]...}, rev_RT})
             return tapeV
         end
@@ -3272,7 +3294,7 @@ function enzyme_custom_common_rev(
             ext = extract_value!(B, res, idx)
             shadowVType = LLVM.LLVMType(API.EnzymeGetShadowType(width, v.value_type))
             if ext.value_type != shadowVType
-                size = sizeof(Ty)
+                size = Core.sizeof(Ty)
                 align = Base.datatype_alignment(Ty)
                 premask = C_NULL
                 API.EnzymeGradientUtilsAddToInvertedPointerDiffeTT(
