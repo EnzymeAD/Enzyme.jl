@@ -273,6 +273,43 @@ end
     end
 end
 
+@noinline _imported_thunk_inner(x) = x[1]^2 + 3.0 * x[2]
+@noinline _imported_thunk_call_inner(x) = Enzyme.gradient(Reverse, _imported_thunk_inner, x)[1][1]
+@noinline _imported_thunk_target(x::Vector{Float64}) = sum(x)
+
+@inline function Enzyme.EnzymeRules.augmented_primal(
+        config::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_imported_thunk_target)},
+        ::Type{<:Active},
+        x::Duplicated{Vector{Float64}},
+    )
+    v = _imported_thunk_call_inner(x.val)
+    primal = Enzyme.EnzymeRules.needs_primal(config) ? v : nothing
+    return Enzyme.EnzymeRules.AugmentedReturn(primal, nothing, v)
+end
+
+@inline function Enzyme.EnzymeRules.reverse(
+        config::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_imported_thunk_target)},
+        dret::Active,
+        tape,
+        x::Duplicated{Vector{Float64}},
+    )
+    g = _imported_thunk_call_inner(x.val)
+    x.dval[1] += dret.val * (g + tape)
+    return (nothing,)
+end
+
+@testset "import_cached_autodiff! across nested_codegen! modules" begin
+    # Populate `autodiff_cache` with the inner thunk before outer differentiation.
+    @test Enzyme.gradient(Reverse, _imported_thunk_inner, [1.0, 2.0]) == ([2.0, 3.0],)
+    # Outer primal (`sum`) does not reference the cached thunk; both `@inline` custom
+    # rules emit via `nested_codegen!`, so the first imports the definition and the
+    # second emits a declaration that must bind to it at link time.
+    outer(x) = _imported_thunk_target(x)
+    @test Enzyme.gradient(Reverse, outer, [2.0, 3.0]) == ([8.0, 0.0],)
+end
+
 @testset "link_split_existing!" begin
     LLVM.Context() do ctx
         # Test 1: Differing definitions are preserved as distinct internal specializations
@@ -1454,6 +1491,37 @@ end
     @test !occursin("julia.gc_alloc_obj", ir)
 end
 
+# A back-end that reports exceptions by throw site does not provide `gpu_report_exception`
+# and the functions that go with it (#4154).
+struct ExceptionSiteParams <: GPUCompiler.AbstractCompilerParams end
+@static if isdefined(GPUCompiler, :uses_exception_sites)
+    GPUCompiler.uses_exception_sites(@nospecialize(job::GPUCompiler.CompilerJob{<:Any, ExceptionSiteParams})) = true
+
+    @testset "emit_error with exception sites" begin
+        world = Base.get_world_counter()
+        config = GPUCompiler.CompilerConfig(GPUCompiler.GCNCompilerTarget(; dev_isa = "gfx1030"), ExceptionSiteParams(); debug_level = 1)
+        ctx = Enzyme.Compiler.EnzymeContext(world)
+        ctx.primal_job = GPUCompiler.CompilerJob(GPUCompiler.methodinstance(typeof(identity), Tuple{Int}, world), config, world)
+        ir = LLVM.Context() do _
+            mod = LLVM.Module("gcn")
+            mod.triple = "amdgcn-amd-amdhsa"
+            f = LLVM.Function(mod, "f", LLVM.FunctionType(LLVM.VoidType()))
+            LLVM.IRBuilder() do B
+                LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(f, "entry")))
+                Enzyme.@with Enzyme.ENZYME_CONTEXT => ctx Enzyme.Compiler.emit_error(B, nothing, "boom")
+                LLVM.unreachable!(B)
+            end
+            LLVM.verify(mod)
+            string(mod)
+        end
+        @test occursin("@gpu_exception_site(", ir)
+        @test occursin("boom", ir)
+        @test occursin("call void @llvm.trap()", ir)
+        @test !occursin("gpu_report_exception", ir)
+        @test !occursin("gpu_signal_exception", ir)
+    end
+end
+
 @testset "preserve_safepoint_effects!" begin
     LLVM.Context() do ctx
         mod = LLVM.Module("safepoint_effects")
@@ -1561,5 +1629,216 @@ end
         @test LLVM.MemoryEffects(pure_fn.memory_effects) == LLVM.MemoryEffects(:none)
         @test LLVM.MemoryEffects(ext_caller.memory_effects) == LLVM.MemoryEffects(:read)
         @test LLVM.MemoryEffects(ext_call.memory_effects) == LLVM.MemoryEffects(:read)
+    end
+end
+
+@testset "Dead julia.enzyme.ntuple_type elimination" begin
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_size = convert(LLVM.LLVMType, Int)
+
+        # 1. All calls unused: `define_ntuple_type!` erases the dead calls and removes the declaration.
+        mod = LLVM.Module("dead_ntuple_only")
+        nt_fn, nt_ft = Enzyme.Compiler.declare_ntuple_type!(mod)
+        @test haskey(nt_fn.function_attributes, :willreturn)
+        @test haskey(nt_fn.function_attributes, :nosync)
+        @test haskey(nt_fn.function_attributes, :nounwind)
+
+        caller = LLVM.Function(mod, "dead_caller", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            p1, p2 = collect(caller.parameters)
+            LLVM.call!(B, nt_ft, nt_fn, LLVM.Value[p1, p2])
+            LLVM.ret!(B)
+        end
+
+        Enzyme.Compiler.define_ntuple_type!(mod)
+        @test !haskey(mod.functions, "julia.enzyme.ntuple_type")
+        @test !haskey(mod.functions, "ijl_svec_fill")
+        @test !occursin("ntuple_type", string(caller))
+        LLVM.verify(mod)
+
+        # 2. Mixed dead and live calls: dead call is erased while live call keeps the body;
+        # a call that only feeds a dead instruction is also DCE'd before inlining.
+        mod2 = LLVM.Module("mixed_ntuple")
+        nt_fn2, nt_ft2 = Enzyme.Compiler.declare_ntuple_type!(mod2)
+
+        dead_f = LLVM.Function(mod2, "dead_user", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(dead_f, "top")))
+            p1, p2 = collect(dead_f.parameters)
+            LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.ret!(B)
+        end
+
+        indirect_dead_f = LLVM.Function(mod2, "indirect_dead_user", LLVM.FunctionType(LLVM.VoidType(), [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(indirect_dead_f, "top")))
+            p1, p2 = collect(indirect_dead_f.parameters)
+            c = LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.addrspacecast!(B, c, LLVM.PointerType(T_jlvalue, 11))
+            LLVM.ret!(B)
+        end
+
+        live_f = LLVM.Function(mod2, "live_user", LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_size]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(live_f, "top")))
+            p1, p2 = collect(live_f.parameters)
+            c = LLVM.call!(B, nt_ft2, nt_fn2, LLVM.Value[p1, p2])
+            LLVM.ret!(B, c)
+        end
+
+        Enzyme.Compiler.define_ntuple_type!(mod2)
+        @test !occursin("ntuple_type", string(dead_f))
+        @test occursin("ntuple_type", string(live_f))
+        # DCE removes the indirectly dead call too, thanks to `willreturn` + `memory(none)`
+        LLVM.run!(LLVM.DCEPass(), indirect_dead_f)
+        @test !occursin("ntuple_type", string(indirect_dead_f))
+        LLVM.verify(mod2)
+    end
+end
+
+mutable struct _BoxedPair
+    x::Float64
+    y::Float64
+end
+
+struct _FullInitPair
+    a::_BoxedPair
+    b::_BoxedPair
+    tag::Nothing
+end
+
+struct _NestedFullInit
+    inner::_FullInitPair
+    tag::Int
+end
+
+struct _PartialInitPair
+    a::_BoxedPair
+    b::_BoxedPair
+    _PartialInitPair(a) = new(a)
+end
+
+@testset "mark_loads_dereferenceable! nonnull and align" begin
+    @test Enzyme.Compiler.all_fields_initialized(_FullInitPair)
+    @test Enzyme.Compiler.all_fields_initialized(_NestedFullInit)
+    @test !Enzyme.Compiler.all_fields_initialized(_PartialInitPair)
+    @test !Enzyme.Compiler.all_fields_initialized(Core.Box)
+    @test !Enzyme.Compiler.all_fields_initialized(Base.RefValue{Vector{Float64}})
+    @static if VERSION >= v"1.11"
+        @test !Enzyme.Compiler.all_fields_initialized(Memory{Vector{Float64}})
+        @test Enzyme.Compiler.all_fields_initialized(Vector{Float64})
+    end
+
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, 10)
+        T_pprjlvalue = LLVM.PointerType(T_prjlvalue)
+        T_pair = Tuple{_BoxedPair, _BoxedPair}
+        pair_size = Int64(Enzyme.Compiler.datatype_layoutsize(_BoxedPair))
+        pair_align = Int64(Base.datatype_alignment(_BoxedPair))
+
+        mod = LLVM.Module("mark_nonnull_test")
+        for (name, rooted_ty, expect_nonnull) in [
+                ("load_full", _FullInitPair, true),
+                ("load_nested_full", _NestedFullInit, true),
+                ("load_partial", _PartialInitPair, false),
+            ]
+            fn = LLVM.Function(mod, name, LLVM.FunctionType(T_prjlvalue, [T_pprjlvalue]))
+            pattrs = fn.parameter_attributes[1]
+            push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(T_pair)))))
+            push!(pattrs, LLVM.StringAttribute("enzymejl_parmtype_ref", string(UInt(GPUCompiler.BITS_REF))))
+            push!(pattrs, LLVM.StringAttribute("enzymejl_rooted_typ", string(convert(UInt, Enzyme.Compiler.unsafe_to_pointer(rooted_ty)))))
+            ld = LLVM.IRBuilder() do B
+                LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "top")))
+                p = first(fn.parameters)
+                g = LLVM.inbounds_gep!(B, T_prjlvalue, p, [LLVM.ConstantInt(1)])
+                v = LLVM.load!(B, T_prjlvalue, g)
+                LLVM.ret!(B, v)
+                v
+            end
+            @test Enzyme.Compiler.mark_loads_dereferenceable!(fn, nothing)
+            @test !Enzyme.Compiler.mark_loads_dereferenceable!(fn, nothing)
+            md = ld.metadata
+            @test haskey(md, "align")
+            @test convert(Int64, LLVM.Value(first(md["align"].operands))) == pair_align
+            if expect_nonnull
+                @test haskey(md, "nonnull")
+                @test haskey(md, "dereferenceable")
+                @test !haskey(md, "dereferenceable_or_null")
+                @test convert(Int64, LLVM.Value(first(md["dereferenceable"].operands))) == pair_size
+            else
+                @test !haskey(md, "nonnull")
+                @test !haskey(md, "dereferenceable")
+                @test haskey(md, "dereferenceable_or_null")
+                @test convert(Int64, LLVM.Value(first(md["dereferenceable_or_null"].operands))) == pair_size
+            end
+        end
+        LLVM.verify(mod)
+    end
+
+    # End-to-end: writing to a closure-captured Vector after a may-throw math call
+    # should hoist its Array/Memory loads out of the loop instead of taping them per iteration.
+    function sin_cos_map(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(x)
+            @inbounds y[i] = sin(x[i]) + cos(x[i])
+        end
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 1024))
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, sin_cos_map, Active, Duplicated(x, dx))
+    @test dx ≈ cos.(x) .- sin.(x)
+    @static if v"1.12" <= VERSION < v"1.14-"
+        ir = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(io, sin_cos_map, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true)
+        end
+        @test !occursin("ijl_svec_fill", ir)
+    end
+end
+
+@testset "decay_tracked_geps!" begin
+    Compiler = Enzyme.Compiler
+    LLVM.Context() do ctx
+        T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+        T_prjlvalue = LLVM.PointerType(T_jlvalue, Compiler.Tracked)
+        T_slot = LLVM.PointerType(T_prjlvalue, Compiler.Tracked)
+        T_i8 = LLVM.Int8Type()
+        T_i8_tracked = LLVM.PointerType(T_i8, Compiler.Tracked)
+        T_i8_derived = LLVM.PointerType(T_i8, Compiler.Derived)
+        T_word = LLVM.IntType(8 * sizeof(Int))
+
+        mod = LLVM.Module("tracked_gep")
+        fn = LLVM.Function(mod, "f", LLVM.FunctionType(T_prjlvalue, LLVM.LLVMType[T_slot, T_word]))
+        LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(fn, "entry")))
+            g1 = LLVM.inbounds_gep!(B, T_prjlvalue, fn.parameters[1], LLVM.Value[fn.parameters[2]])
+            v = LLVM.load!(B, T_prjlvalue, g1)
+            g2 = LLVM.gep!(B, T_prjlvalue, fn.parameters[1], LLVM.Value[LLVM.ConstantInt(T_word, 1)])
+            g3 = LLVM.inbounds_gep!(B, T_prjlvalue, g2, LLVM.Value[LLVM.ConstantInt(T_word, 1)])
+            LLVM.store!(B, v, g3)
+            bc = LLVM.bitcast!(B, g2, T_i8_tracked)
+            LLVM.memset!(B, bc, LLVM.ConstantInt(T_i8, 0), LLVM.ConstantInt(T_word, 8), 0)
+            dc = LLVM.addrspacecast!(B, bc, T_i8_derived)
+            LLVM.store!(B, LLVM.ConstantInt(T_i8, 1), dc)
+            LLVM.ret!(B, v)
+        end
+
+        @test Compiler.decay_tracked_geps!(mod)
+        @test !Compiler.decay_tracked_geps!(mod)
+        LLVM.verify(mod)
+        has_tracked_gep = any(fn.blocks) do bb
+            any(bb.instructions) do inst
+                inst isa LLVM.GetElementPtrInst &&
+                    inst.operands[1].value_type isa LLVM.PointerType &&
+                    inst.operands[1].value_type.addrspace == Compiler.Tracked
+            end
+        end
+        @test !has_tracked_gep
+        LLVM.run!(GPUCompiler.GCInvariantVerifierPass(strong = true), mod)
+        LLVM.dispose(mod)
     end
 end

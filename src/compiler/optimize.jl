@@ -575,9 +575,11 @@ function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
 end
 
 PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
+DecayTrackedGEPsPass() = ModulePass("decay_tracked_geps", decay_tracked_geps!)
 
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
+        add!(mpm, DecayTrackedGEPsPass())
         add!(mpm, FunctionPassManager()) do fpm
             add!(fpm, ReinsertGCMarkerPass())
             if VERSION < v"1.13.0-DEV.36"
@@ -762,6 +764,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RestoreAllocaType())
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
+        register!(pb, DecayTrackedGEPsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())

@@ -2,6 +2,19 @@
 # they do not keep the primal if shadow(x.y) == primal(x.y)
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base.deepcopy)},
+        ::Type{<:Const},
+        x::Annotation,
+    )
+    if EnzymeRules.needs_primal(config)
+        return func.val(x.val)
+    else
+        return nothing
+    end
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
         ::Const{typeof(Base.deepcopy)},
         ::Type{<:DuplicatedNoNeed},
         x::Duplicated,
@@ -15,8 +28,8 @@ function EnzymeRules.forward(
         ::Type{<:BatchDuplicatedNoNeed},
         x::BatchDuplicated{T, N},
     ) where {T, N}
-    return ntuple(Val(N)) do _
-        deepcopy(x.dval)
+    return ntuple(Val(N)) do i
+        deepcopy(x.dval[i])
     end
 end
 
@@ -318,6 +331,9 @@ end
         return seen[into]
     else
         nf = fieldcount(RT)
+        if nf == 0
+            return (into, from)
+        end
         flds_into = Vector{Any}(undef, nf)
         flds_from = Vector{Any}(undef, nf)
         nf_def = nf
@@ -352,9 +368,21 @@ function EnzymeRules.reverse(
         shadow,
         x::Annotation{Ty},
     ) where {RT, Ty}
-    @assert !(x isa Active)
+    if x isa Active
+        @assert !EnzymeRules.needs_shadow(config)
+        if EnzymeRules.width(config) == 1
+            return (Enzyme.make_zero(x.val),)
+        else
+            return (
+                ntuple(Val(EnzymeRules.width(config))) do _
+                    Base.@_inline_meta
+                    Enzyme.make_zero(x.val)
+                end,
+            )
+        end
+    end
     rtact = EnzymeRules.runtime_activity(config)
-    if EnzymeRules.needs_shadow(config)
+    if EnzymeRules.needs_shadow(config) && !(x isa Const)
         if EnzymeRules.width(config) == 1
             accumulate_into(x.dval, IdDict(), shadow, x.val, Val(rtact))
         else
@@ -374,7 +402,26 @@ function EnzymeRules.reverse(
         shadow,
         x::Annotation,
     )
-    return (dret.val,)
+    return (x isa Active ? dret.val : nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        dret::NTuple{N, Active},
+        shadow,
+        x::Annotation,
+    ) where {N}
+    if x isa Active
+        return (
+            ntuple(Val(N)) do i
+                Base.@_inline_meta
+                dret[i].val
+            end,
+        )
+    else
+        return (nothing,)
+    end
 end
 
 

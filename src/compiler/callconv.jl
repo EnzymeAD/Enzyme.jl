@@ -291,7 +291,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
     _, sret, returnRoots = get_return_info(RT)
     jlargs = classify_arguments(mi.specTypes, fn.function_type, sret !== nothing, returnRoots !== nothing, jit_gcstack_arg(), UInt64[], mi, world)
     for arg in jlargs
-        if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+        if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
             continue
         end
         pattrs = fn.parameter_attributes[arg.codegen.i]
@@ -305,7 +305,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
         end
     end
     if returnRoots !== nothing
-        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots).parameters[1]))))
+        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots))))
     end
     return fn
 end
@@ -406,9 +406,17 @@ end
 function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
     @static if VERSION >= v"1.12-"
         CC = Core.Compiler
-        interp = CC.NativeInterpreter(world)
-        ci = CC.typeinf_ext(interp, mi, CC.SOURCE_MODE_ABI)
-        ci = CC.add_codeinsts_to_jit!(interp, ci, CC.SOURCE_MODE_ABI)
+        # Run `NativeInterpreter` in Julia's frozen compiler world (`jl_typeinf_world`)
+        # rather than the current session world, where custom `AbstractInterpreter`
+        # methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage `typeinf_ext`
+        # specializations.
+        tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
+        if tw == 0
+            tw = ccall(:jl_get_tls_world_age, UInt, ())
+        end
+        interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
+        ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)
         return ci isa Core.CodeInstance ? ci : nothing
     else
         # The runtime's own compilation entry: infer with the native
@@ -595,7 +603,7 @@ function invoke_codegen!(
         mod::LLVM.Module,
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
-    )
+    )::LLVM.Function
     if !(funcspec.specTypes isa DataType) || !native_invoke_available(mod)
         return nested_codegen!(mode, mod, funcspec, alwaysinline)
     end
@@ -621,7 +629,8 @@ function invoke_codegen!(
     end
     ci, specptr = native
 
-    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(funcspec.def.name)) * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
+    def = funcspec.def::Method
+    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(def.name))::String * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
     fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world)
 
     # The native code stays valid as long as its CodeInstance does.

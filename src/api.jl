@@ -1,5 +1,6 @@
 module API
 
+import ..ProcessOnce, ..has_codegen
 import LLVM.API: LLVMValueRef, LLVMModuleRef, LLVMTypeRef, LLVMContextRef
 using Enzyme_jll
 using EnzymeCore
@@ -402,7 +403,7 @@ EnzymeCloneFunctionWithoutReturnOrArgs(fn::LLVM.Function, keepret, args) = ccall
     args,
     length(args),
 )
-EnzymeGetShadowType(width, T) =
+EnzymeGetShadowType(width::Integer, T::Union{LLVM.LLVMType, LLVMTypeRef}) =
     ccall((:EnzymeGetShadowType, libEnzyme), LLVMTypeRef, (UInt64, LLVMTypeRef), width, T)
 
 EnzymeGradientUtilsReplaceAWithB(gutils, a, b) = ccall(
@@ -839,6 +840,7 @@ function EnzymeGetCLBool(ptr)
     return ccall((:EnzymeGetCLBool, libEnzyme), UInt8, (Ptr{Cvoid},), ptr)
 end
 function zcache!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeZeroCache, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1049,6 +1051,7 @@ more information.
 Off by default.
 """
 function typeWarning!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeTypeWarning, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1072,11 +1075,13 @@ Whether to issue a warning when differentiating `memmove`.
 Off by default.
 """
 function memmove_warning!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeMemmoveWarning, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
 
 function EnzymeNonPower2Cache!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeNonPower2Cache, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1191,11 +1196,25 @@ function EnzymeHasCustomAllocatorSupport()
     return true
 end
 
+# Process-wide default flags of enzyme-core.
+function init_defaults!()
+    EnzymeSetCLBool(cglobal((:EnzymeJuliaAddrLoad, libEnzyme)), true)
+    EnzymeSetCLBool(cglobal((:EnzymeZeroCache, libEnzyme)), true)
+    EnzymeSetCLBool(cglobal((:EnzymeMemmoveWarning, libEnzyme)), false)
+    EnzymeSetCLBool(cglobal((:EnzymeTypeWarning, libEnzyme)), false)
+    EnzymeSetCLBool(cglobal((:EnzymeNonPower2Cache, libEnzyme)), false)
+    return nothing
+end
+
+const init_defaults = ProcessOnce(init_defaults!)
+
+# `__init__` does not run while a system image is generated. Set the defaults before the
+# first use then: before the compiler runs, and before a user changes one of them.
+@inline ensure_init!() = init_defaults()
+
 function __init__()
-    ptr = cglobal((:EnzymeJuliaAddrLoad, libEnzyme))
-    val = true
-    EnzymeSetCLBool(ptr, val)
-    return zcache!(true)
+    has_codegen() && init_defaults()
+    return nothing
 end
 
 # libEnzyme's EnzymeMoveBefore moves `i1` before `i2`, first advancing the insertion point of

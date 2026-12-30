@@ -963,3 +963,196 @@ end
         end
     end
 end
+
+@noinline function _threads_noinline_sq!(y, x)
+    Threads.@threads for i in eachindex(x)
+        @inbounds y[i] = x[i]^2
+    end
+    return nothing
+end
+
+@testset "Batched reverse @noinline @threads helper $(Threads.nthreads())" begin
+    function call_noinline_threads(x)
+        y = similar(x)
+        _threads_noinline_sq!(y, x)
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 32))
+    dx1, dx2 = zero(x), zero(x)
+    Enzyme.autodiff(Reverse, call_noinline_threads, Active, BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ 2.0 .* x
+    @test dx2 ≈ 2.0 .* x
+end
+
+@testset "Multiple @threads loops in one function $(Threads.nthreads())" begin
+    function threads_two_inplace(x)
+        y = copy(x)
+        Threads.@threads for i in eachindex(y)
+            @inbounds y[i] = sin(y[i])
+        end
+        Threads.@threads for i in eachindex(y)
+            @inbounds y[i] = y[i]^2
+        end
+        return sum(y)
+    end
+    x = collect(range(0.1, 1.0, length = 32))
+    dx = zero(x)
+    Enzyme.autodiff(Reverse, threads_two_inplace, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* sin.(x) .* cos.(x)
+end
+
+# Shared @noinline helper called with mixed modifiedBetween (first mutated after, second read-only)
+function _threads_mixed_mod(x)
+    buf = copy(x)
+    y1 = similar(x)
+    y2 = similar(x)
+    _threads_noinline_sq!(y1, buf)
+    buf .= 3.0 .* x
+    _threads_noinline_sq!(y2, buf)
+    return sum(y1) + sum(y2)
+end
+
+@testset "Threads modifiedBetween $(Threads.nthreads())" begin
+    # Read-only captured input not modified after @threads should not allocate an O(n) tape
+    function threads_readonly_reduce(x)
+        n = length(x)
+        nt = Threads.nthreads()
+        partial = zeros(eltype(x), nt)
+        chunk = cld(n, nt)
+        Threads.@threads for t in 1:nt
+            lo = (t - 1) * chunk + 1
+            hi = min(t * chunk, n)
+            s = zero(eltype(x))
+            for i in lo:hi
+                @inbounds s += sin(x[i])
+            end
+            @inbounds partial[t] = s
+        end
+        return sum(partial)
+    end
+
+    # Captured array mutated after @threads must still be cached
+    function threads_post_mutate(x)
+        buf = copy(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(buf)
+            @inbounds y[i] = buf[i]^2
+        end
+        buf .= 0.0
+        return sum(y)
+    end
+
+    # Direct scalar mutation of captured array / Ref after @threads without a trailing call
+    function threads_post_mutate_scalar(x)
+        buf = copy(x)
+        y = similar(x)
+        Threads.@threads for i in eachindex(buf)
+            @inbounds y[i] = buf[i]^2
+        end
+        @inbounds buf[1] = 0.0
+        s = zero(eltype(y))
+        for i in eachindex(y)
+            @inbounds s += y[i]
+        end
+        return s
+    end
+
+    function threads_post_mutate_ref(x)
+        r = Ref(x[1])
+        y = similar(x)
+        Threads.@threads for i in eachindex(x)
+            @inbounds y[i] = r[] * x[i]
+        end
+        r[] = 0.0
+        s = zero(eltype(y))
+        for i in eachindex(y)
+            @inbounds s += y[i]
+        end
+        return s
+    end
+
+    function threads_in_loop(x, n)
+        y = copy(x)
+        for _ in 1:n
+            Threads.@threads for i in eachindex(y)
+                @inbounds y[i] = y[i] * y[i] + 0.5
+            end
+        end
+        return sum(y)
+    end
+
+    x = collect(range(0.1, 1.0, length = 1024))
+    dx = zero(x)
+
+    call_readonly!(dx, x) = (Enzyme.autodiff(Reverse, threads_readonly_reduce, Active, Duplicated(x, dx)); nothing)
+    call_readonly!(dx, x)
+    @test dx ≈ cos.(x)
+    # Tape allocation must stay O(1) w.r.t. length(x) (no per-element tape)
+    x_big = collect(range(0.1, 1.0, length = 65536))
+    dx_big = zero(x_big)
+    call_readonly!(dx_big, x_big)
+    @test dx_big ≈ cos.(x_big)
+    fill!(dx_big, 0.0)
+    @test (@allocated call_readonly!(dx_big, x_big)) < sizeof(x_big) ÷ 4
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* x
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate_scalar, Active, Duplicated(x, dx))
+    @test dx ≈ 2.0 .* x
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_post_mutate_ref, Active, Duplicated(x, dx))
+    expected_ref = fill(x[1], length(x))
+    expected_ref[1] += sum(x)
+    @test dx ≈ expected_ref
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, threads_in_loop, Active, Duplicated(x, dx), Const(3))
+    y1 = x .^ 2 .+ 0.5
+    y2 = y1 .^ 2 .+ 0.5
+    @test dx ≈ 8.0 .* x .* y1 .* y2
+
+    fill!(dx, 0.0)
+    Enzyme.autodiff(Reverse, _threads_mixed_mod, Active, Duplicated(x, dx))
+    @test dx ≈ 20.0 .* x
+
+    dx1, dx2 = zero(x), zero(x)
+    Enzyme.autodiff(Reverse, _threads_mixed_mod, Active, BatchDuplicated(x, (dx1, dx2)))
+    @test dx1 ≈ 20.0 .* x
+    @test dx2 ≈ 20.0 .* x
+end
+
+# Julia compiles the code of this module without optimization, as it compiles all code while
+# it generates an image. Its GC lowering then gets the code of an `InlineABI` thunk as Enzyme
+# wrote it.
+module UnoptimizedThreads
+    using Enzyme
+    Base.Experimental.@optlevel 0
+
+    function squares(x::Vector{Float64})
+        y = zero(x)
+        Threads.@threads for i in eachindex(x)
+            # The collection runs while the rule of `Threads.@threads` waits for the loop.
+            GC.gc()
+            y[i] = x[i] * x[i]
+        end
+        return sum(y)
+    end
+
+    function reverse(x::Vector{Float64})
+        dx = zero(x)
+        Enzyme.autodiff(set_abi(Reverse, InlineABI), squares, Active, Duplicated(x, dx))
+        return dx
+    end
+
+    forward(x::Vector{Float64}, dx::Vector{Float64}) =
+        Enzyme.autodiff(set_abi(Forward, InlineABI), squares, Duplicated, Duplicated(x, dx))[1]
+end
+
+@testset "Threads.@threads in unoptimized InlineABI code ($(Threads.nthreads()))" begin
+    @test UnoptimizedThreads.reverse([1.0, 2.0, 3.0]) ≈ [2.0, 4.0, 6.0]
+    @test UnoptimizedThreads.forward([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]) ≈ 8.0
+end
