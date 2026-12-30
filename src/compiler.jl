@@ -1828,6 +1828,15 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         strip_custom_rule_attrs!(llvmfn)
     end
 
+    # `bc_mapreduce` omits `@inline` so Julia keeps wrappers like
+    # `Base._mapreduce_dim` small enough to inline during inference. Tag it
+    # `alwaysinline` after inference so LLVM inlines it before AD (folding
+    # `SubArray` wrappers and constant `StepRange` strides).
+    if func === typeof(Interpreter.bc_mapreduce) &&
+            !haskey(llvmfn.function_attributes, :noinline)
+        push!(llvmfn.function_attributes, EnumAttribute(:alwaysinline))
+    end
+
 
     sparam_vals = (mi.specTypes.parameters::Core.SimpleVector)[2:end] # mi.sparam_vals
     if func == typeof(Base.eps) ||
