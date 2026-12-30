@@ -3004,6 +3004,21 @@ function shadow_alloc_rewrite(V::LLVM.API.LLVMValueRef, gutils::API.EnzymeGradie
 
             create_recursive_stores(B, Ty, V, count)
         end
+
+        # Likewise, initialize the kept primal allocation itself: when
+        # ReturnPrimal=false, Enzyme's `isNoNeed` may erase the primal
+        # initializing stores while keeping `%orig` alive (e.g., cached in the
+        # tape for runtime-activity checks), leaving GC pointer fields or
+        # `svec->length` uninitialized across safepoints.
+        if idx == 0
+            orig_new = new_from_original(gutils, LLVM.Value(Orig))
+            if Ty == Core.SimpleVector || !has_gc_zeroing_bundle(orig_new)
+                B = LLVM.IRBuilder()
+                position!(B, LLVM.after(orig_new))
+
+                create_recursive_stores(B, Ty, orig_new, count)
+            end
+        end
     end
 
     return nothing
