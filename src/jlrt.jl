@@ -1443,7 +1443,7 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         )
 
         if orig !== nothing
-            bt = GPUCompiler.backtrace(orig)
+            bt = Enzyme._invoke_current_world(GPUCompiler.backtrace, orig)::Vector{Base.StackTraces.StackFrame}
             for (i, frame) in enumerate(bt)
                 idx = ConstantInt(ft.parameters[1], i)
                 func = globalstring_ptr!(B, String(frame.func), "di_func")
