@@ -1277,6 +1277,7 @@ module TestInterpreterHandler
     using Enzyme
     const CC = Core.Compiler
     const called = Ref(false)
+    const saw_vtypes = Ref(false)
 
     @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
         function custom_handler(
@@ -1289,6 +1290,9 @@ module TestInterpreterHandler
                 max_methods::Int,
             )
             called[] = true
+            if vtypes !== nothing
+                saw_vtypes[] = true
+            end
             return Enzyme.Compiler.Interpreter.invoke_abstract_call_known(
                 interp, f, arginfo, si, vtypes, sv, max_methods,
             )
@@ -1310,11 +1314,23 @@ module TestInterpreterHandler
     end
 
     struct TestHandlerToken end
+    struct TestHandlerBroadcastToken end
+    struct NarrowBox
+        a::Union{Nothing, Int}
+    end
+
     handler_probe(x::Float64) = sin(x) + 1.0
+    @noinline _narrow_inc(x::Int) = x + 1
+    handler_narrow_isnothing(x::Union{Nothing, Int}) = x === nothing ? 0 : _narrow_inc(x)
+    handler_narrow_isa(x::Union{Float64, Int}) = x isa Int ? _narrow_inc(x) : 0
+    handler_narrow_field(b::NarrowBox) = b.a === nothing ? 0 : _narrow_inc(b.a)
+    _nonconcrete_elt(y::Float64) = y > 0 ? 1 : 1.0
+    handler_nonconcrete_bcast(x::Vector{Float64}) = _nonconcrete_elt.(x)
 end
 
 @testset "EnzymeInterpreter custom handler" begin
     TestInterpreterHandler.called[] = false
+    TestInterpreterHandler.saw_vtypes[] = false
     cache = @static if GPUCompiler.HAS_INTEGRATED_CACHE
         TestInterpreterHandler.TestHandlerToken()
     else
@@ -1333,5 +1349,50 @@ end
     )
     rt = Core.Compiler._return_type(interp, Tuple{typeof(TestInterpreterHandler.handler_probe), Float64})
     @test rt === Float64
+    @test TestInterpreterHandler.called[]
+
+    # Slot/field narrowing relies on forwarding real `vtypes` on Julia 1.14+;
+    # passing `vtypes = nothing` with non-nothing `fargs` hits `@assert vtypes !== nothing`.
+    for (fn, argT) in (
+            (TestInterpreterHandler.handler_narrow_isnothing, Tuple{Union{Nothing, Int}}),
+            (TestInterpreterHandler.handler_narrow_isa, Tuple{Union{Float64, Int}}),
+            (TestInterpreterHandler.handler_narrow_field, Tuple{TestInterpreterHandler.NarrowBox}),
+        )
+        ci, nrt = only(Base.code_typed(fn, argT; interp))
+        @test nrt === Int
+        if isdefined(Core, :throw_methoderror)
+            @test !any(
+                s -> s isa Expr && s.head === :call && s.args[1] === Core.throw_methoderror,
+                ci.code,
+            )
+        end
+    end
+    @static if Enzyme.Compiler.Interpreter.HAS_CALL_VTYPES
+        @test TestInterpreterHandler.saw_vtypes[]
+    end
+
+    # Exercise `broadcast_rewriter` fallback to `interp.handler` when `ElType` is non-concrete.
+    TestInterpreterHandler.called[] = false
+    bc_cache = @static if GPUCompiler.HAS_INTEGRATED_CACHE
+        TestInterpreterHandler.TestHandlerBroadcastToken()
+    else
+        GPUCompiler.CodeCache()
+    end
+    interp_bc = Enzyme.Compiler.Interpreter.EnzymeInterpreter(
+        bc_cache,
+        nothing,
+        Base.get_world_counter(),
+        false,
+        false,
+        false,
+        true,
+        false,
+        TestInterpreterHandler.custom_handler,
+    )
+    bc_rt = Core.Compiler._return_type(
+        interp_bc,
+        Tuple{typeof(TestInterpreterHandler.handler_nonconcrete_bcast), Vector{Float64}},
+    )
+    @test bc_rt <: Vector
     @test TestInterpreterHandler.called[]
 end

@@ -582,6 +582,17 @@ end
     end
 end
 
+@inline function call_handler(
+        interp::EnzymeInterpreter, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo,
+        @nospecialize(vtypes), sv::AbsIntState, max_methods::Int
+    )
+    @static if HAS_CALL_VTYPES
+        return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+    else
+        return interp.handler(interp, f, arginfo, si, sv, max_methods)
+    end
+end
+
 struct FutureCallinfoByType
     atype::Any
 end
@@ -1576,14 +1587,9 @@ else
                 [Core.Const(fn2), argtypes[2:end]...],
             )
             invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
+        elseif interp.handler !== nothing
+            call_handler(interp, f, arginfo, si, vtypes, sv, max_methods)
         else
-            if interp.handler !== nothing
-                @static if HAS_CALL_VTYPES
-                    return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
-                else
-                    return interp.handler(interp, f, arginfo, si, sv, max_methods)
-                end
-            end
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
         end::Core.Compiler.Future{CallMeta}
 
@@ -1846,11 +1852,7 @@ function enzyme_abstract_call_known(
         end
     end
     if interp.handler !== nothing
-        @static if HAS_CALL_VTYPES
-            return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
-        else
-            return interp.handler(interp, f, arginfo, si, sv, max_methods)
-        end
+        return call_handler(interp, f, arginfo, si, vtypes, sv, max_methods)
     end
 
     return invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
