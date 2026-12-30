@@ -1163,4 +1163,125 @@ end
     @test ok
 end
 
+@testset "Custom rules, set_module_types!, and invoke_codegen! survive Base extensions" begin
+    code = raw"""
+        using Enzyme
+        const LLVM = Enzyme.LLVM
+        const GPUCompiler = Enzyme.GPUCompiler
+
+        function isvalid_code(f, types)
+            for mi in Base.method_instances(f, types, Base.get_world_counter())
+                isdefined(mi, :cache) || continue
+                ci = mi.cache
+                while true
+                    if ci.max_world == typemax(UInt)
+                        return true
+                    end
+                    isdefined(ci, :next) || break
+                    ci = ci.next
+                end
+            end
+            return false
+        end
+
+        specs = [
+            "set_module_types!" => (
+                Enzyme.Compiler.set_module_types!,
+                (
+                    Enzyme.Compiler.Interpreter.EnzymeInterpreter{Nothing},
+                    LLVM.Module,
+                    Nothing,
+                    GPUCompiler.CompilerJob{GPUCompiler.NativeCompilerTarget, Enzyme.Compiler.PrimalCompilerParams},
+                    Vector{Any},
+                    Bool,
+                    Enzyme.API.LibEnzyme.CDerivativeMode,
+                    Enzyme.EnzymeContext,
+                ),
+            ),
+            "invoke_codegen!" => (
+                Enzyme.Compiler.invoke_codegen!,
+                (Enzyme.API.LibEnzyme.CDerivativeMode, LLVM.Module, Core.MethodInstance, Bool),
+            ),
+            "enzyme_custom_setup_args" => (
+                Enzyme.Compiler.enzyme_custom_setup_args,
+                (
+                    Union{Nothing, LLVM.IRBuilder},
+                    LLVM.CallInst,
+                    Enzyme.Compiler.GradientUtils,
+                    Core.MethodInstance,
+                    Type,
+                    Bool,
+                    Bool,
+                    Union{Nothing, LLVM.Value},
+                ),
+            ),
+            "enzyme_custom_setup_ret" => (
+                Enzyme.Compiler.enzyme_custom_setup_ret,
+                (
+                    Enzyme.Compiler.GradientUtils,
+                    LLVM.CallInst,
+                    Core.MethodInstance,
+                    Type,
+                    Union{Nothing, LLVM.IRBuilder},
+                ),
+            ),
+            "enzyme_custom_fwd" => (
+                Enzyme.Compiler.enzyme_custom_fwd,
+                (
+                    LLVM.IRBuilder,
+                    LLVM.CallInst,
+                    Enzyme.Compiler.GradientUtils,
+                    Ptr{Ptr{LLVM.API.LLVMOpaqueValue}},
+                    Ptr{Ptr{LLVM.API.LLVMOpaqueValue}},
+                ),
+            ),
+            "enzyme_custom_common_rev" => (
+                Enzyme.Compiler.enzyme_custom_common_rev,
+                (
+                    Bool,
+                    LLVM.IRBuilder,
+                    LLVM.CallInst,
+                    Enzyme.Compiler.GradientUtils,
+                    Ptr{Ptr{LLVM.API.LLVMOpaqueValue}},
+                    Ptr{Ptr{LLVM.API.LLVMOpaqueValue}},
+                    Union{Nothing, LLVM.Value},
+                ),
+            ),
+            "_relax_rule_signature" => (
+                Enzyme.EnzymeCore.EnzymeRules._relax_rule_signature,
+                (Type,),
+            ),
+        ]
+        for (name, (f, types)) in specs
+            precompile(f, types)
+            isvalid_code(f, types) || error("$name failed to compile")
+        end
+
+        struct FakeType end
+        struct FakeDim end
+        struct FakeTracked <: Real end
+        struct FakeOnes <: AbstractVector{Int} end
+        struct FakeInit end
+
+        Base.show(io::IO, ::Type{FakeType}) = print(io, "FakeType")
+        Base.string(::FakeType) = "FakeType"
+        Base.show(io::IO, ::Tuple{FakeDim, Vararg{FakeDim}}) = print(io, "FakeDims")
+        Base.:(!=)(::Integer, ::FakeTracked) = true
+        Base.:(!=)(::FakeTracked, ::Integer) = true
+        Base.:(>)(::FakeTracked, ::Number) = true
+        Base.reduce_first(::typeof(+), ::FakeOnes) = 0
+        Base.convert(::Type{R}, ::FakeTracked) where {R <: Real} = error()
+        Base.convert(::Type{T}, ::FakeInit) where {T <: Union{AbstractString, Number}} = error()
+
+        invalidated = [name for (name, (f, types)) in specs if !isvalid_code(f, types)]
+        isempty(invalidated) || error("Invalidated: " * join(invalidated, ", "))
+    """
+    cmd = `$(child_julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $code`
+    out = IOBuffer()
+    err = IOBuffer()
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(stderr, "Child process failed:\n", String(take!(err)))
+    @test ok
+end
+
 end # module InvalidationTests

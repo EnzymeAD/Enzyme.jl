@@ -305,7 +305,7 @@ function specsig_function!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecial
         end
     end
     if returnRoots !== nothing
-        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots).parameters[1]))))
+        push!(fn.parameter_attributes[2], StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots))))
     end
     return fn
 end
@@ -603,7 +603,7 @@ function invoke_codegen!(
         mod::LLVM.Module,
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
-    )
+    )::LLVM.Function
     if !(funcspec.specTypes isa DataType) || !native_invoke_available(mod)
         return nested_codegen!(mode, mod, funcspec, alwaysinline)
     end
@@ -629,7 +629,8 @@ function invoke_codegen!(
     end
     ci, specptr = native
 
-    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(funcspec.def.name)) * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
+    def = funcspec.def::Method
+    name = "ejl_enzyme_" * GPUCompiler.safe_name(string(def.name))::String * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
     fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world)
 
     # The native code stays valid as long as its CodeInstance does.

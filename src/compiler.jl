@@ -903,7 +903,7 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
 
         if returnRoots
-            attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+            attr = StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0)))
             push!(llvmfn.parameter_attributes[2], attr)
             for u in llvmfn.users
                 @assert isa(u, LLVM.CallInst)
@@ -2196,7 +2196,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                         f.parameter_attributes[arg.codegen.i],
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(arg.typ),
+                            _safe_string(world, arg.typ),
                         ),
                     )
                 end
@@ -2347,7 +2347,7 @@ function nested_codegen!(
         mod::LLVM.Module,
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
-    )
+    )::LLVM.Function
     enzyme_ctx = enzyme_context()
     world = enzyme_ctx.world
     cache_key = funcspec
@@ -7203,7 +7203,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             _, _, returnRoots0 = get_return_info(rt)
             returnRoots = returnRoots0 !== nothing
             if returnRoots
-                attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+                attr = StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0)))
                 push!(wrapper_f.parameter_attributes[2], attr)
                 push!(res.argument_attributes[2], attr)
             end
