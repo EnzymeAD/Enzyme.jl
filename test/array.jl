@@ -461,3 +461,83 @@ end
 @testset "Shadow of an isbits-Union array" begin
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
+
+function gm_copyto_only!(dst, src)
+    copyto!(dst, src)
+    return nothing
+end
+
+function gm_any_push_loss(x)
+    v = Any[]
+    for i in 1:6
+        push!(v, [x * i])
+    end
+    s = 0.0
+    for e in v
+        s += (e::Vector{Float64})[1]
+    end
+    return s
+end
+
+function gm_any_const_loss(dst, src, x)
+    copyto!(dst, src)
+    return (dst[1]::Float64) * x + (dst[2]::Vector{Float64})[1] * x
+end
+
+function gm_any_undef_copy_loss(src)
+    dst = Vector{Any}(undef, 2)
+    unsafe_copyto!(dst, 1, src, 1, 2)
+    return (dst[1]::Vector{Float64})[1] * 5.0
+end
+
+function gm_any_shift_right(v)
+    unsafe_copyto!(v, 2, v, 1, 2)
+    return (v[2]::Vector{Float64})[1] * 2.0 + (v[3]::Vector{Float64})[1] * 5.0
+end
+
+@static if VERSION >= v"1.11-"
+    @testset "GenericMemory copyto (boxed)" begin
+        @testset "Boxed Vector{Any} push! and Const(src) non-interned zero boxes" begin
+            @test autodiff(Reverse, gm_any_push_loss, Active, Active(0.5))[1][1] ≈ 21.0
+            @test autodiff(Forward, gm_any_push_loss, Duplicated(0.5, 1.0))[1] ≈ 21.0
+
+            # Repeated Rev -> Fwd must never mutate Julia's interned boxed 0.0
+            for _ in 1:2
+                src = Any[2.0, [3.0]]
+                dst = Any[0.0, [0.0]]
+                ddst = Any[0.0, [0.0]]
+                @test autodiff(Reverse, gm_any_const_loss, Active, Duplicated(dst, ddst), Const(src), Active(5.0))[1][3] ≈ 5.0
+                @test src == Any[2.0, [3.0]]
+
+                dst2 = Any[0.0, [0.0]]
+                ddst2 = Any[0.0, [0.0]]
+                @test autodiff(Forward, gm_any_const_loss, Duplicated(dst2, ddst2), Const(src), Duplicated(5.0, 1.0))[1] ≈ 5.0
+                @test ddst2 == Any[0.0, [0.0]]
+            end
+            @test Enzyme.make_zero(2.0) === 0.0
+
+            src_a = Any[2.0, [3.0]]
+            dst_a = Any[0.0, [0.0]]
+            ddst_a = Any[0.0, [0.0]]
+            @test autodiff(set_runtime_activity(Reverse), gm_any_const_loss, Active, Duplicated(dst_a, ddst_a), Duplicated(src_a, src_a), Active(5.0))[1][3] ≈ 5.0
+            @test autodiff(set_runtime_activity(Forward), gm_any_const_loss, Duplicated(dst_a, ddst_a), Duplicated(src_a, src_a), Duplicated(5.0, 1.0))[1] ≈ 5.0
+
+            # #undef boxed slot and Const(src) with #undef
+            src_u = Vector{Any}(undef, 2)
+            src_u[1] = [3.0]
+            dsrc_u = Vector{Any}(undef, 2)
+            dsrc_u[1] = [0.0]
+            autodiff(Reverse, gm_any_undef_copy_loss, Active, Duplicated(src_u, dsrc_u))
+            @test dsrc_u[1] == [5.0]
+            @test !isassigned(dsrc_u, 2)
+
+            # Overlapping shift
+            dr1, dr2, dr3 = [0.0], [0.0], [0.0]
+            va = Any[[1.0], [2.0], [3.0]]
+            dva = Any[dr1, dr2, dr3]
+            autodiff(Reverse, gm_any_shift_right, Active, Duplicated(va, dva))
+            @test dr1 == [2.0] && dr2 == [5.0] && dr3 == [0.0]
+            @test dva[2] === dr1 && dva[3] === dr2
+        end
+    end
+end
