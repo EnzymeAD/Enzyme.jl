@@ -1,5 +1,7 @@
 using SpecialFunctions
 
+const _libopenlibm = SpecialFunctions.libopenlibm
+
 include("../common.jl")
 
 Enzyme.Compiler.VERBOSE_ERRORS[] = true
@@ -25,8 +27,8 @@ Enzyme.Compiler.VERBOSE_ERRORS[] = true
         @test autodiff(Forward, SpecialFunctions.gamma, Duplicated(x, Float16(1.0)))[1] ≈ expected rtol = 1.0e-2
     end
     # Direct libm tgamma/tgammaf ccalls without loggamma in the module
-    raw_tgamma(x) = ccall((:tgamma, SpecialFunctions.libopenlibm), Float64, (Float64,), x)
-    raw_tgammaf(x) = ccall((:tgammaf, SpecialFunctions.libopenlibm), Float32, (Float32,), x)
+    raw_tgamma(x) = ccall((:tgamma, _libopenlibm), Float64, (Float64,), x)
+    raw_tgammaf(x) = ccall((:tgammaf, _libopenlibm), Float32, (Float32,), x)
     @test autodiff(Reverse, raw_tgamma, Active, Active(2.5))[1][1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
     @test autodiff(Forward, raw_tgamma, Duplicated(2.5, 1.0))[1] ≈ SpecialFunctions.gamma(2.5) * SpecialFunctions.digamma(2.5)
     @test autodiff(Reverse, raw_tgammaf, Active, Active(2.5f0))[1][1] ≈ SpecialFunctions.gamma(2.5f0) * SpecialFunctions.digamma(2.5f0) rtol = 1.0e-5

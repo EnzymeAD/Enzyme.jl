@@ -1640,6 +1640,26 @@ include("compiler/aot.jl")
             ),
         )
     end
+else
+    const UnresolvedLLVMResult = Tuple{
+        LLVM.Module,
+        @NamedTuple{
+            entry::LLVM.Function,
+            compiled::Dict{Any, Any},
+            gv_to_value::Dict{String, Ptr{Cvoid}},
+        }
+    }
+    function _emit_unresolved_llvm_impl(@nospecialize(job::CompilerJob))::UnresolvedLLVMResult
+        ir, meta = GPUCompiler.emit_llvm(job)
+        return (
+            ir::LLVM.Module,
+            (;
+                entry = meta.entry::LLVM.Function,
+                compiled = meta.compiled::Dict{Any, Any},
+                gv_to_value = meta.gv_to_value::Dict{String, Ptr{Cvoid}},
+            ),
+        )
+    end
 end
 
 """
@@ -1652,14 +1672,10 @@ what each slot holds; [`link_julia_values!`](@ref) resolves them once the module
 GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
-    @static if HAS_GPUCOMPILER_2
-        return Enzyme._invoke_current_world(
-            _emit_unresolved_llvm_impl,
-            job,
-        )::UnresolvedLLVMResult
-    else
-        return GPUCompiler.emit_llvm(job)
-    end
+    return Enzyme._invoke_current_world(
+        _emit_unresolved_llvm_impl,
+        job,
+    )::UnresolvedLLVMResult
 end
 
 """
@@ -2389,7 +2405,7 @@ function nested_codegen!(
     params = PrimalCompilerParams(mode)
     job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
 
-    GPUCompiler.prepare_job!(job)
+    Enzyme._invoke_current_world(GPUCompiler.prepare_job!, job)
     otherMod_any, meta = emit_unresolved_llvm(job)
     otherMod = otherMod_any::LLVM.Module
     record_julia_values!(enzyme_ctx, job, meta)
