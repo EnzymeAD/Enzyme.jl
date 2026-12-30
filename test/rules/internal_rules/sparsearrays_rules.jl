@@ -280,19 +280,78 @@ end
         end
     end
 
-    @testset "Zero allocations in _sparse_accumulate_outer!" begin
-        function measure_allocs(dA, dC, B, α)
-            Enzyme._sparse_accumulate_outer!(dA, dC, B, α)
-            return @allocated Enzyme._sparse_accumulate_outer!(dA, dC, B, α)
+    @testset "Zero allocations in _sparse_mul_pullback!" begin
+        function measure_allocs(args::Vararg{Any, N}) where {N}
+            Enzyme._sparse_mul_pullback!(args...)
+            return @allocated Enzyme._sparse_mul_pullback!(args...)
         end
         A = sprand(ComplexF64, 50, 50, 0.2)
         dA = Enzyme.make_zero(A)
         dC = randn(ComplexF64, 50)
         B = randn(ComplexF64, 50)
-        @test measure_allocs(dA, dC, B, 1.0 + 2.0im) == 0
+        @test measure_allocs(dA, nothing, dC, nothing, B, 1.0 + 2.0im) == 0
+        @test measure_allocs(dA, zero(B), dC, A, B, 1.0 + 2.0im) == 0
         V = view(dA, :, 5:40)
         Bsub = randn(ComplexF64, size(V, 2))
-        @test measure_allocs(V, dC, Bsub, 1.0 + 2.0im) == 0
+        @test measure_allocs(V, nothing, dC, nothing, Bsub, 1.0 + 2.0im) == 0
+    end
+
+    @testset "Active α" begin
+        A = sparse([1.0 2.0; 0.0 3.0])
+        x = [5.0, 7.0]
+        dy = [1.0, 2.0]
+
+        # All the inputs are overwritten after the product
+        function overwrite!(y, A, x, α, β)
+            mul!(y, A, x, α, β)
+            nonzeros(A) .= 0
+            x .= 0
+            return nothing
+        end
+        y, dA, dx = [1.0, 1.0], Enzyme.make_zero(A), zero(x)
+        dα, dβ = Enzyme.autodiff(
+            Enzyme.Reverse, Const(overwrite!), Const,
+            Duplicated(y, copy(dy)), Duplicated(copy(A), dA), Duplicated(copy(x), dx), Active(0.5), Active(2.0),
+        )[1][4:5]
+        @test y ≈ 0.5 * A * x .+ 2
+        @test dA ≈ sparse([2.5 3.5; 0.0 7.0])
+        @test dx ≈ 0.5 * A' * dy
+        @test dα ≈ dot(dy, A * x)
+        @test dβ ≈ sum(dy)
+
+        # The output can be a matrix with one column
+        dA, dx = Enzyme.make_zero(A), zero(x)
+        dα = Enzyme.autodiff(
+            Enzyme.Reverse, Const(call_mul!), Const,
+            Duplicated(ones(2, 1), reshape(copy(dy), 2, 1)), Duplicated(A, dA), Duplicated(x, dx), Active(0.5), Const(2.0),
+        )[1][4]
+        @test dA ≈ sparse([2.5 3.5; 0.0 7.0])
+        @test dx ≈ 0.5 * A' * dy
+        @test dα ≈ dot(dy, A * x)
+    end
+
+    @testset "Inputs that are constant at runtime" begin
+        A, x, dy = sparse([1.0 2.0; 0.0 3.0]), [5.0, 7.0], [1.0, 2.0]
+        for active_A in (false, true), active_x in (false, true), α in (Const(0.5), Active(0.5))
+            dA = active_A ? Enzyme.make_zero(A) : A
+            dx = active_x ? zero(x) : x
+            derivs = Enzyme.autodiff(
+                Enzyme.set_runtime_activity(Enzyme.Reverse), Const(call_mul!), Const,
+                Duplicated(zeros(2), copy(dy)), Duplicated(A, dA), Duplicated(x, dx), α, Const(0.0),
+            )[1]
+            @test dA ≈ (active_A ? sparse([2.5 3.5; 0.0 7.0]) : A)
+            @test dx ≈ (active_x ? 0.5 * A' * dy : [5.0, 7.0])
+            α isa Active && @test derivs[4] ≈ dot(dy, A * x)
+        end
+    end
+
+    @testset "Shadow with other stored entries than the matrix" begin
+        A = sparse([1.0 2.0; 0.0 3.0])
+        dA = sparse([1, 2], [1, 1], [0.0, 0.0], 2, 2)
+        x, dx, dy = [5.0, 7.0], zeros(2), [1.0, 2.0]
+        @test Enzyme._sparse_mul_pullback!(dA, dx, dy, A, x, 0.5) ≈ dot(dy, A * x)
+        @test nonzeros(dA) ≈ [2.5, 5.0]
+        @test dx ≈ 0.5 * A' * dy
     end
 
     @testset "Mixed eltypes (wider B) and Int32 indices" begin

@@ -513,16 +513,14 @@ function EnzymeRules.augmented_primal(
             && !(typeof(C) <: Const)
         ) ? copy(A.val) : nothing
 
+    # With an active B, A is cached and the derivative of α comes from A' * dC, which needs B
     cache_B = (
-            !(typeof(A) <: Const)
+            (!(typeof(A) <: Const) || !(typeof(α) <: Const || typeof(B) <: Const))
             && !(typeof(C) <: Const)
         ) ? copy(B.val) : nothing
 
-    if !isa(α, Const)
-        cache_α = A.val * B.val
-    else
-        cache_α = nothing
-    end
+    # With a constant B, A * B is cheaper to keep than a copy of A
+    cache_α = !(typeof(α) <: Const) && typeof(B) <: Const ? A.val * B.val : nothing
 
     cache = (cache_C, cache_A, cache_B, cache_α)
 
@@ -534,49 +532,61 @@ _project(::Type{<:Real}, x) = x
 _project(::Type{<:Real}, x::Complex) = real(x)
 _project(::Type{<:Complex}, x) = x
 
-@noinline function _throw_sparse_mul_dim_mismatch(dA, dC, B)
-    return throw(
-        DimensionMismatch(
-            "incompatible dimensions for sparse mul! adjoint: size(dA)=$(size(dA)), size(dC)=$(size(dC)), size(B)=$(size(B))"
-        )
-    )
+_optional_eltype(X) = isnothing(X) ? Union{} : eltype(X)
+
+function _check_optional_axes(X, rows, cols)
+    isnothing(X) || (axes(X, 1) == rows && axes(X, 2) == cols) ||
+        throw(DimensionMismatch("incompatible dimensions for sparse mul! adjoint: got $(size(X)), expected $((length(rows), length(cols)))"))
+    return nothing
 end
 
-# dA[i, j] += α (dC * B')[i, j] for every stored entry (i, j) of dA, leaving its sparsity
-# pattern untouched.
-function _sparse_accumulate_outer!(dA::SparseArrays.SparseMatrixCSCUnion, dC, B, α)
-    if axes(dA, 1) != axes(dC, 1) || axes(dA, 2) != axes(B, 1) || axes(dC, 2) != axes(B, 2)
-        _throw_sparse_mul_dim_mismatch(dA, dC, B)
+# (A' * dC)[j, k]
+Base.@propagate_inbounds function _sparse_column_dot(A, dC, j, k)
+    rows, vals = SparseArrays.rowvals(A), SparseArrays.nonzeros(A)
+    s = zero(promote_type(eltype(A), eltype(dC)))
+    @simd for i in SparseArrays.nzrange(A, j)
+        s += conj(vals[i]) * dC[rows[i], k]
     end
-    α isa Bool && !α && return nothing
-    rows = SparseArrays.rowvals(dA)
-    vals = SparseArrays.nonzeros(dA)
-    cols = axes(dA, 2)
-    isempty(cols) && return nothing
-    nz = first(SparseArrays.nzrange(dA, first(cols))):last(SparseArrays.nzrange(dA, last(cols)))
-    checkbounds(rows, nz)
-    checkbounds(vals, nz)
-    TA = eltype(dA)
-    @inbounds for ti in axes(dC, 2), j in cols
-        rk = SparseArrays.nzrange(dA, j)
-        isempty(rk) && continue
-        αBj = α isa Bool ? conj(B[j, ti]) : α * conj(B[j, ti])
-        for k in rk
-            vals[k] += _project(TA, dC[rows[k], ti] * αBj)
-        end
+    return s
+end
+
+# dA[:, j] .+= dC[:, k] * x on the stored entries of dA
+Base.@propagate_inbounds function _sparse_column_axpy!(dA, dC, x, j, k)
+    rows, vals = SparseArrays.rowvals(dA), SparseArrays.nonzeros(dA)
+    for i in SparseArrays.nzrange(dA, j)
+        vals[i] += _project(eltype(dA), dC[rows[i], k] * x)
     end
     return nothing
 end
 
-function _muladdproject!(::Type{<:Number}, dB::AbstractArray, A::AbstractArray, C::AbstractArray, α)
-    return LinearAlgebra.mul!(dB, A, C, α, true)
-end
+# Reverse pass of C = α * A * B, in one loop over the columns of A:
+#   dA .+= α' * dC * B' on the stored entries of dA, so its sparsity pattern is preserved
+#   dB .+= α' * A' * dC
+# Returns the derivative of α, dot(A * B, dC) = dot(B, A' * dC). An argument is `nothing`
+# if it is constant (dA, dB) or if the reverse pass does not need it (A, B).
+function _sparse_mul_pullback!(dA, dB, dC, A, B, α)
+    dα = zero(promote_type(_optional_eltype(A), _optional_eltype(B), eltype(dC)))
+    isnothing(A) && isnothing(dA) && return dα
 
-function _muladdproject!(::Type{<:Complex}, dB::AbstractArray{<:Real}, A::AbstractArray, C::AbstractArray, α::Number)
-    tmp = A * C
-    return dB .+= real.(α .* tmp)
+    rows, cols = axes(dC, 1), axes(something(A, dA), 2)
+    foreach(X -> _check_optional_axes(X, rows, cols), (A, dA))
+    foreach(X -> _check_optional_axes(X, cols, axes(dC, 2)), (B, dB))
+    (isempty(cols) || α === false) && return dα
+    if !isnothing(dA)
+        nz = first(SparseArrays.nzrange(dA, first(cols))):last(SparseArrays.nzrange(dA, last(cols)))
+        checkbounds(SparseArrays.rowvals(dA), nz)
+        checkbounds(SparseArrays.nonzeros(dA), nz)
+    end
+    @inbounds for k in axes(dC, 2), j in cols
+        if !isnothing(A)
+            AdC = _sparse_column_dot(A, dC, j, k)
+            isnothing(dB) || (dB[j, k] += _project(eltype(dB), conj(α) * AdC))
+            isnothing(B) || (dα += conj(B[j, k]) * AdC)
+        end
+        isnothing(dA) || _sparse_column_axpy!(dA, dC, conj(α) * conj(B[j, k]), j, k)
+    end
+    return dα
 end
-
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
@@ -591,8 +601,6 @@ function EnzymeRules.reverse(
 
     cache_C, cache_A, cache_B, cache_α = cache
     Cval = !isnothing(cache_C) ? cache_C : C.val
-    Aval = !isnothing(cache_A) ? cache_A : A.val
-    Bval = !isnothing(cache_B) ? cache_B : B.val
 
     rta = EnzymeRules.runtime_activity(config)
     A_is_const = isa(A, Const) || (rta && A.dval === A.val)
@@ -602,19 +610,15 @@ function EnzymeRules.reverse(
     N = EnzymeRules.width(config)
     if !C_is_const
         dCs = C.dval
-        dBs = B_is_const ? dCs : B.dval
-        dα = if !isa(α, Const)
-            if N == 1
-                _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval, cache_α)))
-            else
-                ntuple(Val(N)) do i
-                    Base.@_inline_meta
-                    _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval[i], cache_α)))
-                end
-            end
-        else
-            nothing
+        dαs = ntuple(Val(N)) do i
+            Base.@_inline_meta
+            dA = A_is_const ? nothing : N == 1 ? A.dval : A.dval[i]
+            dB = B_is_const ? nothing : N == 1 ? B.dval : B.dval[i]
+            dC = N == 1 ? C.dval : C.dval[i]
+            s = _sparse_mul_pullback!(dA, dB, dC, cache_A, cache_B, α.val)
+            isa(α, Const) ? nothing : _project(typeof(α.val), isnothing(cache_α) ? s : LinearAlgebra.dot(cache_α, dC))
         end
+        dα = isa(α, Const) ? nothing : N == 1 ? only(dαs) : dαs
 
         dβ = if !isa(β, Const)
             if N == 1
@@ -630,26 +634,6 @@ function EnzymeRules.reverse(
         end
 
         for i in 1:N
-            if !A_is_const
-                # dA .+= α' * dC * B' on the stored entries of dA so its sparsity pattern
-                # is preserved.
-                dA = N == 1 ? A.dval : A.dval[i]
-                dC = N == 1 ? C.dval : C.dval[i]
-                _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
-            end
-
-            if !B_is_const
-                #dB .+= α*A'*dC
-                # Get the type of all arguments since we may need to
-                # project down to a smaller type during accumulation
-                if N == 1
-                    Targs = promote_type(eltype(Aval), eltype(dCs), typeof(α.val))
-                    _muladdproject!(Targs, dBs, Aval', dCs, conj(α.val))
-                else
-                    Targs = promote_type(eltype(Aval), eltype(dCs[i]), typeof(α.val))
-                    _muladdproject!(Targs, dBs[i], Aval', dCs[i], conj(α.val))
-                end
-            end
             #dC = dC*conj(β.val)
             if N == 1
                 dCs .*= _project(eltype(dCs), conj(β.val))
