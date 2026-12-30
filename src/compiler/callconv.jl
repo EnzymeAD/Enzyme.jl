@@ -403,17 +403,24 @@ function native_invoke_available(mod::LLVM.Module)::Bool
     return !generating_output() && module_targets_host(mod)
 end
 
+"""
+    native_typeinf_world() -> UInt
+
+The world to run `NativeInterpreter` in, with `Enzyme._call_in_world`: Julia's frozen
+compiler world (`jl_typeinf_world`) rather than the current session world, where custom
+`AbstractInterpreter` methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage
+`typeinf_ext` specializations. Calling into it also leaves no backedge from Enzyme's
+compiler to Julia's inference, which the methods a package adds to `Base` invalidate.
+"""
+function native_typeinf_world()::UInt
+    tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
+    return tw == 0 ? ccall(:jl_get_tls_world_age, UInt, ()) : tw
+end
+
 function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
     @static if VERSION >= v"1.12-"
         CC = Core.Compiler
-        # Run `NativeInterpreter` in Julia's frozen compiler world (`jl_typeinf_world`)
-        # rather than the current session world, where custom `AbstractInterpreter`
-        # methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage `typeinf_ext`
-        # specializations.
-        tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
-        if tw == 0
-            tw = ccall(:jl_get_tls_world_age, UInt, ())
-        end
+        tw = native_typeinf_world()
         interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
         ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
         ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)

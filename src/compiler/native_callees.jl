@@ -111,7 +111,7 @@ end
         if RT isa Union
             # `union_alloca_type` finds bytes to return unboxed for a pointer-free member.
             for T in Base.uniontypes(RT)
-                T isa DataType && Base.isbitstype(T) && sizeof(T) > 0 && return true
+                T isa DataType && Base.isbitstype(T) && Core.sizeof(T)::Int > 0 && return true
             end
         end
         # Few parameters: more efficient to pass directly.
@@ -161,7 +161,9 @@ end
         (kind === :inactive || all_guaranteed_const(params, world)) || return nothing
         # Infer natively first, and compile only what is called natively: most calls with
         # const arguments go to small methods that are inlined.
-        inferred = CC.typeinf_ext(CC.NativeInterpreter(world), mi, CC.SOURCE_MODE_NOT_REQUIRED)
+        tw = native_typeinf_world()
+        native = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        inferred = Enzyme._call_in_world(tw, CC.typeinf_ext, native, mi, CC.SOURCE_MODE_NOT_REQUIRED)
         inferred isa Core.CodeInstance || return nothing
         CC.get_ci_mi(inferred) === mi || return nothing
         RT = inferred.rettype
@@ -621,9 +623,11 @@ elseif VERSION < v"1.12-"
         world = interp.world
         # Ask the cheap question before inferring natively.
         (kind === :inactive || all_guaranteed_const(params, world)) || return nothing
-        native = CC.NativeInterpreter(world)
-        CC.typeinf_type(native, method, specTypes, mi.sparam_vals)
-        inferred = CC.get(CC.code_cache(native), mi, nothing)
+        tw = native_typeinf_world()
+        native = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        Enzyme._call_in_world(tw, CC.typeinf_type, native, method, specTypes, mi.sparam_vals)
+        cache = Enzyme._call_in_world(tw, CC.code_cache, native)
+        inferred = Enzyme._call_in_world(tw, CC.get, cache, mi, nothing)
         inferred isa Core.CodeInstance || return nothing
         (kind === :inactive || guaranteed_const_nongen(inferred.rettype, world)) || return nothing
         call_convention(mi, inferred) === :call || return nothing
