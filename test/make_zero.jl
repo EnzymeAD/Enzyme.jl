@@ -1047,10 +1047,6 @@ end
 _allocs_of(f, x) = (f(x); @allocated f(x))
 _allocs_of2(f, x, s) = (f(x, s); @allocated f(x, s))
 _allocs_of_kw(f, x, dedup) = (f(x; deduplicate = dedup); @allocated f(x; deduplicate = dedup))
-function _allocs_of_rt_bool(f, x, flag::Base.RefValue{Bool})
-    f(x; deduplicate = flag[])
-    return @allocated f(x; deduplicate = flag[])
-end
 
 @testset "generated make_zero!/remake_zero! zero allocations and edge cases" begin
     @testset "alias-free acyclic 1-arg zero allocations" begin
@@ -1280,9 +1276,25 @@ end
         nested_mut = MutableWrapper(([1.0], [2.0]))
         @test _allocs_of2(Enzyme.make_zero!, nested_mut, nothing) == 0
         @test _allocs_of2(Enzyme.remake_zero!, nested_mut, nothing) == 0
+
+        # ... while a value that can contain a reference cycle still gets one
+        n1 = SelfCyclicNode(1.0, nothing)
+        n2 = SelfCyclicNode(2.0, n1)
+        n1.next = n2
+        @test_noerr Enzyme.make_zero!(n1, nothing)
+        @test n1.x == 0.0 && n2.x == 0.0 && n1.next === n2 && n2.next === n1
+        n1.x = 3.0
+        n2.x = 4.0
+        @test_noerr Enzyme.remake_zero!(n1, nothing)
+        @test n1.x == 0.0 && n2.x == 0.0
+
+        any_cyc = Any[[1.0, 2.0]]
+        push!(any_cyc, any_cyc)
+        @test_noerr Enzyme.make_zero!(any_cyc, nothing)
+        @test any_cyc[1] == [0.0, 0.0] && any_cyc[2] === any_cyc
     end
 
-    @testset "deduplicate = false (cycle-only tracking)" begin
+    @testset "deduplicate = Val(false) (cycle-only tracking)" begin
         w = Base.get_world_counter()
         v_tmp = [1.0, 2.0]
 
@@ -1325,70 +1337,69 @@ end
         end
         @test !Enzyme.Compiler._can_cycle_mutable(InactiveRuleCyclic, w, Base.IdSet{Any}())
 
-        # Zero allocations for statically acyclic containers under Bool, Val(false), and runtime Bool
+        # Only `Val{true}` / `Val{false}` are accepted (not bare `Bool`)
         t_pair = ([1.0, 2.0], [3.0, 4.0])
+        @test_throws TypeError Enzyme.make_zero!(t_pair; deduplicate = false)
+        @test_throws TypeError Enzyme.remake_zero!(t_pair; deduplicate = false)
+        @test_throws TypeError Enzyme.make_zero!([1.0]; deduplicate = false)
+
+        # Zero allocations for statically acyclic containers under `deduplicate = Val(false)`
         for f in (Enzyme.make_zero!, Enzyme.remake_zero!)
-            @test _allocs_of_kw(f, t_pair, false) == 0
             @test _allocs_of_kw(f, t_pair, Val(false)) == 0
-            @test _allocs_of_rt_bool(f, t_pair, Ref(false)) == 0
         end
         t_pair[1] .= 5.0
         t_pair[2] .= 6.0
-        Enzyme.make_zero!(t_pair; deduplicate = false)
+        Enzyme.make_zero!(t_pair; deduplicate = Val(false))
         @test t_pair[1] == [0.0, 0.0] && t_pair[2] == [0.0, 0.0]
 
         deep = Wrapper((Wrapper([1.0, 2.0]), Wrapper([3.0, 4.0])))
         for f in (Enzyme.make_zero!, Enzyme.remake_zero!)
-            @test _allocs_of_kw(f, deep, false) == 0
             @test _allocs_of_kw(f, deep, Val(false)) == 0
-            @test _allocs_of_rt_bool(f, deep, Ref(false)) == 0
         end
-        # Even with `deduplicate = true`, immutable wrappers are not heap-boxed into `seen`
+        # Even with `deduplicate = Val(true)`, immutable wrappers are not heap-boxed into `seen`
         @test _allocs_of(Enzyme.remake_zero!, deep) == _allocs_of(Enzyme.remake_zero!, t_pair)
 
         mixed = Wrapper((1.5, Wrapper([2.0]), Wrapper([3.0])))
-        @test_throws ArgumentError Enzyme.make_zero!(mixed; deduplicate = false)
-        @test _allocs_of_kw(Enzyme.remake_zero!, mixed, false) == 0
+        @test_throws ArgumentError Enzyme.make_zero!(mixed; deduplicate = Val(false))
         @test _allocs_of_kw(Enzyme.remake_zero!, mixed, Val(false)) == 0
         mixed.x[2].x .= 4.0
         mixed.x[3].x .= 5.0
-        Enzyme.remake_zero!(mixed; deduplicate = false)
+        Enzyme.remake_zero!(mixed; deduplicate = Val(false))
         @test mixed.x[1] == 1.5 && mixed.x[2].x == [0.0] && mixed.x[3].x == [0.0]
 
         mw_nested = MutableWrapper(Wrapper((2.5, [1.0], [2.0])))
         for f in (Enzyme.make_zero!, Enzyme.remake_zero!)
-            @test _allocs_of_kw(f, mw_nested, false) == 0
             @test _allocs_of_kw(f, mw_nested, Val(false)) == 0
         end
         mw_nested.x = Wrapper((2.5, [3.0], [4.0]))
-        Enzyme.make_zero!(mw_nested; deduplicate = false)
+        Enzyme.make_zero!(mw_nested; deduplicate = Val(false))
         @test mw_nested.x.x[1] == 0.0 && mw_nested.x.x[2] == [0.0] && mw_nested.x.x[3] == [0.0]
 
         vv = [[1.0, 2.0], [3.0, 4.0]]
-        @test _allocs_of_kw(Enzyme.make_zero!, vv, false) == 0
+        @test _allocs_of_kw(Enzyme.make_zero!, vv, Val(false)) == 0
         @test _allocs_of_kw(Enzyme.remake_zero!, vv, Val(false)) == 0
         vv[1] .= 5.0
         vv[2] .= 6.0
-        Enzyme.make_zero!(vv; deduplicate = false)
+        Enzyme.make_zero!(vv; deduplicate = Val(false))
         @test vv == [[0.0, 0.0], [0.0, 0.0]]
 
         dv = Dict(1 => [1.0, 2.0], 2 => [3.0, 4.0])
-        @test _allocs_of_kw(Enzyme.make_zero!, dv, false) == 0
+        @test _allocs_of_kw(Enzyme.make_zero!, dv, Val(false)) == 0
         @test _allocs_of_kw(Enzyme.remake_zero!, dv, Val(false)) == 0
         dv[1] .= 7.0
         dv[2] .= 8.0
-        Enzyme.remake_zero!(dv; deduplicate = false)
+        Enzyme.remake_zero!(dv; deduplicate = Val(false))
         @test dv[1] == [0.0, 0.0] && dv[2] == [0.0, 0.0]
 
         rv_pair = Ref(([1.0], [2.0]))
-        @test _allocs_of_kw(Enzyme.make_zero!, rv_pair, false) == 0
+        @test _allocs_of_kw(Enzyme.make_zero!, rv_pair, Val(false)) == 0
         @test _allocs_of_kw(Enzyme.remake_zero!, rv_pair, Val(false)) == 0
 
         v_shared = [1.0, 2.0]
         sv_pair = (view(v_shared, 1:1), v_shared)
-        @test _allocs_of_kw(Enzyme.make_zero!, sv_pair, false) == 0
+        @test _allocs_of_kw(Enzyme.make_zero!, sv_pair, Val(false)) == 0
         v_shared .= 9.0
-        Enzyme.make_zero!(sv_pair; deduplicate = false)
+        Enzyme.make_zero!(sv_pair; deduplicate = Val(false))
         @test v_shared == [0.0, 0.0]
 
         # Direct 1-arg leaf overloads accept `; deduplicate`
@@ -1400,64 +1411,63 @@ end
                 MVector(1.0, 2.0),
                 (MVector(1.0, 2.0), MVector(3.0, 4.0)),
             )
-            @test _allocs_of_kw(Enzyme.make_zero!, leaf, false) == 0
             @test _allocs_of_kw(Enzyme.make_zero!, leaf, Val(false)) == 0
-            @test _allocs_of_kw(Enzyme.remake_zero!, leaf, false) == 0
             @test _allocs_of_kw(Enzyme.remake_zero!, leaf, Val(false)) == 0
         end
         @static if VERSION >= v"1.11-"
             for mem in (Memory{Float64}([1.0, 2.0]), Memory{ComplexF64}([1.0 + 2.0im]))
-                @test _allocs_of_kw(Enzyme.make_zero!, mem, false) == 0
+                @test _allocs_of_kw(Enzyme.make_zero!, mem, Val(false)) == 0
                 @test _allocs_of_kw(Enzyme.remake_zero!, mem, Val(false)) == 0
             end
         end
 
-        # Aliased mutable values are re-zeroed when `deduplicate = false`
+        # Aliased mutable values are re-zeroed when `deduplicate = Val(false)`
         v_alias = [1.0, 2.0]
         alias_wrap = Wrapper((Wrapper(v_alias), Wrapper(v_alias)))
-        @test _allocs_of_kw(Enzyme.remake_zero!, alias_wrap, false) == 0
+        @test _allocs_of_kw(Enzyme.remake_zero!, alias_wrap, Val(false)) == 0
         v_alias .= 4.0
-        Enzyme.remake_zero!(alias_wrap; deduplicate = false)
+        Enzyme.remake_zero!(alias_wrap; deduplicate = Val(false))
         @test v_alias == [0.0, 0.0]
 
         c = CustomIdSetVector([1.0, 2.0], 0)
-        Enzyme.make_zero!((c, c); deduplicate = true)
-        @test c.calls == 1 && c.data == [0.0, 0.0]
-        c.data .= 2.0
         Enzyme.make_zero!((c, c); deduplicate = Val(true))
-        @test c.calls == 2 && c.data == [0.0, 0.0]
+        @test c.calls == 1 && c.data == [0.0, 0.0]
         c.data .= 3.0
-        Enzyme.make_zero!((c, c); deduplicate = false)
-        @test c.calls == 4 && c.data == [0.0, 0.0]
-        c.data .= 4.0
         Enzyme.make_zero!((c, c); deduplicate = Val(false))
-        @test c.calls == 6 && c.data == [0.0, 0.0]
+        @test c.calls == 3 && c.data == [0.0, 0.0]
         c.data .= 5.0
-        Enzyme.make_zero!([c, c]; deduplicate = false)
-        @test c.calls == 8 && c.data == [0.0, 0.0]
+        Enzyme.make_zero!([c, c]; deduplicate = Val(false))
+        @test c.calls == 5 && c.data == [0.0, 0.0]
         c.data .= 6.0
-        Enzyme.make_zero!(Dict(1 => c, 2 => c); deduplicate = false)
-        @test c.calls == 10 && c.data == [0.0, 0.0]
+        Enzyme.make_zero!(Dict(1 => c, 2 => c); deduplicate = Val(false))
+        @test c.calls == 7 && c.data == [0.0, 0.0]
         c.data .= 7.0
-        Enzyme.make_zero!(MutableWrapper((c, c)); deduplicate = false)
-        @test c.calls == 12 && c.data == [0.0, 0.0]
+        Enzyme.make_zero!(MutableWrapper((c, c)); deduplicate = Val(false))
+        @test c.calls == 9 && c.data == [0.0, 0.0]
         c.data .= 8.0
-        Enzyme.make_zero!(Wrapper((Wrapper(c), Wrapper(c))); deduplicate = false)
-        @test c.calls == 14 && c.data == [0.0, 0.0]
+        Enzyme.make_zero!(Wrapper((Wrapper(c), Wrapper(c))); deduplicate = Val(false))
+        @test c.calls == 11 && c.data == [0.0, 0.0]
+        # The keyword reaches the generic method, which calls the custom 1-arg method
+        c.data .= 9.0
+        Enzyme.make_zero!(c; deduplicate = Val(false))
+        @test c.calls == 12 && c.data == [0.0, 0.0]
+        c.data .= 10.0
+        Enzyme.make_zero!(c; deduplicate = Val(true))
+        @test c.calls == 13 && c.data == [0.0, 0.0]
 
         rc = CustomIdSetRemakeStruct(1.5, [1.0, 2.0], Ref(0))
         Enzyme.remake_zero!((rc, rc))
         @test rc.calls[] == 1 && rc.data == [0.0, 0.0] && rc.scalar == 1.5
         rc.data .= 2.0
-        Enzyme.remake_zero!((rc, rc); deduplicate = false)
-        @test rc.calls[] == 3 && rc.data == [0.0, 0.0]
+        Enzyme.remake_zero!((rc, rc); deduplicate = Val(true))
+        @test rc.calls[] == 2 && rc.data == [0.0, 0.0]
         rc.data .= 3.0
         Enzyme.remake_zero!((rc, rc); deduplicate = Val(false))
-        @test rc.calls[] == 5 && rc.data == [0.0, 0.0]
+        @test rc.calls[] == 4 && rc.data == [0.0, 0.0]
 
         cv = CustomVector([1.0, 2.0])
         @test_logs (:info, "make_zero!(::CustomVector)") (:info, "make_zero!(::CustomVector)") Enzyme.make_zero!(
-            (cv, cv); deduplicate = false
+            (cv, cv); deduplicate = Val(false)
         )
         @test cv.data == [0.0, 0.0]
         cv.data .= 3.0
@@ -1466,11 +1476,11 @@ end
         )
         @test cv.data == [0.0, 0.0]
 
-        # Cyclic graphs still terminate cleanly when `deduplicate = false`
+        # Cyclic graphs still terminate cleanly when `deduplicate = Val(false)`
         n1 = SelfCyclicNode(1.0, nothing)
         n2 = SelfCyclicNode(2.0, n1)
         n1.next = n2
-        @test_noerr Enzyme.make_zero!(n1; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(n1; deduplicate = Val(false))
         @test n1.x == 0.0 && n2.x == 0.0 && n1.next === n2 && n2.next === n1
         n1.x = 3.0
         n2.x = 4.0
@@ -1480,12 +1490,12 @@ end
         ca = MutCycleA(3.0, nothing)
         cb = MutCycleB([4.0, 5.0], ca)
         ca.b = cb
-        @test_noerr Enzyme.make_zero!(ca; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(ca; deduplicate = Val(false))
         @test ca.x == 0.0 && cb.y == [0.0, 0.0] && ca.b === cb && cb.a === ca
 
         ac = ArrCyclicNode(6.0, ArrCyclicNode[])
         push!(ac.children, ac)
-        @test_noerr Enzyme.make_zero!(ac; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(ac; deduplicate = Val(false))
         @test ac.x == 0.0 && ac.children[1] === ac
 
         icn = ImmutCycleNode(7.0, nothing)
@@ -1493,41 +1503,42 @@ end
         @test_noerr Enzyme.make_zero!(icn)
         @test icn.x == 0.0 && icn.next.x === icn
         icn.x = 8.0
-        @test_noerr Enzyme.make_zero!(Wrapper(icn); deduplicate = false)
+        @test_noerr Enzyme.make_zero!(Wrapper(icn); deduplicate = Val(false))
         @test icn.x == 0.0 && icn.next.x === icn
 
         any_cyc = Any[[1.0, 2.0]]
         push!(any_cyc, any_cyc)
-        @test_noerr Enzyme.make_zero!(any_cyc; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(any_cyc; deduplicate = Val(false))
         @test any_cyc[1] == [0.0, 0.0] && any_cyc[2] === any_cyc
 
         dict_cyc = Dict{Int, Any}(1 => [3.0])
         dict_cyc[2] = dict_cyc
-        @test_noerr Enzyme.make_zero!(dict_cyc; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(dict_cyc; deduplicate = Val(false))
         @test dict_cyc[1] == [0.0] && dict_cyc[2] === dict_cyc
 
         box_cyc = Core.Box()
         box_cyc.contents = box_cyc
-        @test_noerr Enzyme.make_zero!(box_cyc; deduplicate = false)
+        @test_noerr Enzyme.make_zero!(box_cyc; deduplicate = Val(false))
         @test box_cyc.contents === box_cyc
     end
 
-    @testset "world-age invalidation for deduplicate = false" begin
+    @testset "world-age invalidation for deduplicate = Val(false)" begin
         # Activity backedge in `_can_cycle_mutable`
         lic = LateInactiveCycleNode(3.0, nothing)
         lic.next = lic
-        Enzyme.make_zero!(lic; deduplicate = false)
+        Enzyme.make_zero!(lic; deduplicate = Val(false))
         @test lic.x == 0.0
 
         @eval Enzyme.EnzymeRules.inactive_type(::Type{LateInactiveCycleNode}) = true
         lic.x = 5.0
-        Base.invokelatest(Enzyme.make_zero!, lic; deduplicate = false)
+        Base.invokelatest(Enzyme.make_zero!, lic; deduplicate = Val(false))
         @test lic.x == 5.0
-        @test Base.invokelatest(_allocs_of_kw, Enzyme.make_zero!, lic, false) == 0
+        @test Base.invokelatest(_allocs_of_kw, Enzyme.make_zero!, lic, Val(false)) == 0
 
-        # Method-set backedge in `_make_zero_no_seen!` / `_remake_zero_no_seen!`
+        # Method-set backedge of the generic 1-arg methods
         lc = LateCustomOverrideVec([1.0], 0)
-        Enzyme.make_zero!((lc, lc); deduplicate = false)
+        Enzyme.make_zero!(lc; deduplicate = Val(false))
+        Enzyme.make_zero!((lc, lc); deduplicate = Val(false))
         @test lc.data == [0.0] && lc.calls == 0
 
         @eval function Enzyme.EnzymeCore.make_zero!(
@@ -1542,14 +1553,17 @@ end
         end
 
         lc.data .= 2.0
-        Base.invokelatest(Enzyme.make_zero!, (lc, lc); deduplicate = false)
+        Base.invokelatest(Enzyme.make_zero!, (lc, lc); deduplicate = Val(false))
         @test lc.data == [0.0] && lc.calls == 2
         lc.data .= 3.0
-        Base.invokelatest(Enzyme.make_zero!, (lc, lc); deduplicate = true)
+        Base.invokelatest(Enzyme.make_zero!, (lc, lc); deduplicate = Val(true))
         @test lc.data == [0.0] && lc.calls == 3
+        lc.data .= 4.0
+        Base.invokelatest(Enzyme.make_zero!, lc; deduplicate = Val(false))
+        @test lc.data == [0.0] && lc.calls == 4
 
         lrc = LateCustomRemakeStruct(1.5, [1.0], Ref(0))
-        Enzyme.remake_zero!((lrc, lrc); deduplicate = false)
+        Enzyme.remake_zero!((lrc, lrc); deduplicate = Val(false))
         @test lrc.data == [0.0] && lrc.calls[] == 0
 
         @eval function Enzyme.EnzymeCore.remake_zero!(
@@ -1564,10 +1578,10 @@ end
         end
 
         lrc.data .= 2.0
-        Base.invokelatest(Enzyme.remake_zero!, (lrc, lrc); deduplicate = false)
+        Base.invokelatest(Enzyme.remake_zero!, (lrc, lrc); deduplicate = Val(false))
         @test lrc.data == [0.0] && lrc.calls[] == 2
         lrc.data .= 3.0
-        Base.invokelatest(Enzyme.remake_zero!, (lrc, lrc); deduplicate = true)
+        Base.invokelatest(Enzyme.remake_zero!, (lrc, lrc); deduplicate = Val(true))
         @test lrc.data == [0.0] && lrc.calls[] == 3
     end
 

@@ -79,7 +79,7 @@ end
 end
 @inline function Enzyme.EnzymeCore.make_zero!(
         prev::FT;
-        deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
+        deduplicate::Union{Val{true}, Val{false}} = Val(true),
     ) where {S, T <: Union{AbstractFloat, Complex{<:AbstractFloat}}, FT <: MArray{S, T}}
     Enzyme.EnzymeCore.make_zero!(prev, nothing)
     return nothing

@@ -631,11 +631,11 @@ function make_zero end
 
 """
     make_zero!(val::T, seen::IdSet{Any}=IdSet())::Nothing
-    make_zero!(val::T; deduplicate::Union{Bool, Val{true}, Val{false}}=Val(true))::Nothing
+    make_zero!(val::T; deduplicate::Union{Val{true}, Val{false}}=Val(true))::Nothing
 
 Recursively set a variable's differentiable fields to zero.
 
-When `deduplicate = false` (or `Val(false)`), only potential reference cycles are tracked
+When `deduplicate = Val(false)`, only potential reference cycles are tracked
 (skipping `IdSet` allocation for statically acyclic types), which permits aliased mutable
 values such as shared arrays to be zeroed more than once.
 
@@ -646,11 +646,11 @@ function make_zero! end
 
 """
     remake_zero!(val::T, seen::IdSet{Any}=IdSet())::Nothing
-    remake_zero!(val::T; deduplicate::Union{Bool, Val{true}, Val{false}}=Val(true))::Nothing
+    remake_zero!(val::T; deduplicate::Union{Val{true}, Val{false}}=Val(true))::Nothing
 
 Recursively set a variable's differentiable fields to zero.
 
-When `deduplicate = false` (or `Val(false)`), only potential reference cycles are tracked
+When `deduplicate = Val(false)`, only potential reference cycles are tracked
 (skipping `IdSet` allocation for statically acyclic types), which permits aliased mutable
 values such as shared arrays to be zeroed more than once.
 
