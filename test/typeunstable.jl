@@ -816,3 +816,47 @@ end
     @test dm1.x ≈ 1.5
     @test dm2.x ≈ 4.5
 end
+
+struct InactiveMixedTupleItem{T}
+    scale::Float64
+    vals::Vector{T}
+end
+
+@testset "Runtime tuple construction with inactive MixedState/ActiveState under runtime activity" begin
+    items = Any[InactiveMixedTupleItem(2.0, [1.0]), InactiveMixedTupleItem(3.0, [2.0f0])]
+    function f_enum_mixed(x, arr)
+        s = 0.0
+        for (i, it) in enumerate(arr)
+            s += x[i] * it.scale * Float64(it.vals[1])
+        end
+        return s
+    end
+    x = [4.0, 5.0]
+    dx = zero(x)
+    Enzyme.autodiff(
+        Enzyme.set_runtime_activity(Reverse),
+        Const(f_enum_mixed),
+        Active,
+        Duplicated(x, dx),
+        Const(items),
+    )
+    @test dx ≈ [2.0, 6.0]
+
+    scalars = Any[2.0, 3.0f0]
+    function f_enum_active(x, arr)
+        s = 0.0
+        for (i, c) in enumerate(arr)
+            s += x[i] * Float64(c)
+        end
+        return s
+    end
+    dx2 = zero(x)
+    Enzyme.autodiff(
+        Enzyme.set_runtime_activity(Reverse),
+        Const(f_enum_active),
+        Active,
+        Duplicated(x, dx2),
+        Const(scalars),
+    )
+    @test dx2 ≈ [2.0, 3.0]
+end
