@@ -58,19 +58,33 @@ using Test
 end
 
 @testset "Native triangular BLAS derivatives (no fallback)" begin
-    function no_blas_fallback(f)
+    # Runs `f()` and returns its result and what it wrote to `stderr`. The fallback warning
+    # is emitted while `autodiff` is compiled. Calling `f` dynamically makes that happen
+    # here, and not earlier, when the enclosing testset is inferred.
+    function capture_stderr(f)
         pipe = Pipe()
         ret = redirect_stderr(pipe) do
-            res = f()
+            res = Base.invokelatest(f)
             flush(stderr)
             return res
         end
         close(pipe.in)
         err = read(pipe.out, String)
         close(pipe.out)
+        return ret, err
+    end
+    function no_blas_fallback(f)
+        ret, err = capture_stderr(f)
         @test !occursin("Using fallback BLAS replacements", err)
         return ret
     end
+
+    # `rot!` has no native rule, so its warning must be visible to the check above.
+    run_rot!(x, y) = (BLAS.rot!(length(x), x, 1, y, 1, 0.6, 0.8); nothing)
+    _, err = capture_stderr() do
+        autodiff(Forward, run_rot!, Duplicated([1.0, 2.0], [1.0, 0.0]), Duplicated([3.0, 4.0], [0.0, 1.0]))
+    end
+    @test occursin("Using fallback BLAS replacements", err)
 
     tri_mask(A, uplo, diag) =
         uplo == 'L' ? (diag == 'U' ? tril(A, -1) : tril(A)) : (diag == 'U' ? triu(A, 1) : triu(A))
