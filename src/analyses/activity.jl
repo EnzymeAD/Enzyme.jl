@@ -177,6 +177,20 @@ Base.@nospecializeinfer @inline function unwrapped_number_type(@nospecialize(T::
     return T.parameters[1]
 end
 
+"""
+    has_free_eltype(T) -> Bool
+
+Say if `T` is an `Array` type whose element type is, or contains, a type variable of `T`, as
+in `Vector{T} where T<:Integer`. `eltype` answers `Any` for these, except for a variable with
+a lower bound, such as `Vector{T} where Int32<:T<:Union{Int32, Int64}`: before Julia 1.14 it
+throws an `UndefVarError` for that one.
+"""
+Base.@nospecializeinfer function has_free_eltype(@nospecialize(T::Type))::Bool
+    (T isa UnionAll && T <: Array) || return false
+    body = Base.unwrap_unionall(T)
+    return body isa DataType && Base.has_free_typevars(body.parameters[1])
+end
+
 # The activity of `T`.
 #
 # World age: this runs in the world of the compilation, which `active_reg` enters with
@@ -259,7 +273,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         end
 
         if active_reg_inner(
-                (@record_dep deps eltype(T))::Type,
+                has_free_eltype(T) ? Any : (@record_dep deps eltype(T))::Type,
                 seen,
                 deps,
                 justActive,

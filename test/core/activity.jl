@@ -37,6 +37,13 @@ end
     @test Enzyme.Compiler.active_reg(String, Base.get_world_counter()) == Enzyme.Compiler.AnyState
     @test Enzyme.Compiler.active_reg(Tuple{Any, Int64}, Base.get_world_counter()) == Enzyme.Compiler.DupState
     @test Enzyme.Compiler.active_reg(Tuple{S, Int64} where {S}, Base.get_world_counter()) == Enzyme.Compiler.DupState
+    # `eltype` of the first throws before Julia 1.14.
+    for T in (Vector{T} where {Int32 <: T <: Union{Int32, Int64}}, Vector{<:Integer}, Vector{Vector{T}} where {T}, Vector)
+        @test Enzyme.Compiler.active_reg(T, Base.get_world_counter()) == Enzyme.Compiler.DupState
+        @test Enzyme.Compiler.active_reg(Union{Nothing, T}, Base.get_world_counter()) == Enzyme.Compiler.DupState
+    end
+    @test Enzyme.Compiler.active_reg(Array{Int}, Base.get_world_counter()) == Enzyme.Compiler.AnyState
+    @test Enzyme.Compiler.active_reg(Array{Float64}, Base.get_world_counter()) == Enzyme.Compiler.DupState
     @test Enzyme.Compiler.active_reg(Union{Float64, Nothing}, Base.get_world_counter()) == Enzyme.Compiler.DupState
     @test Enzyme.Compiler.active_reg(Union{Float64, Nothing}, Base.get_world_counter(), UnionSret = true) == Enzyme.Compiler.ActiveState
     @test Enzyme.Compiler.active_reg(Union{ComplexF64, ComplexF32}, Base.get_world_counter()) == Enzyme.Compiler.DupState
