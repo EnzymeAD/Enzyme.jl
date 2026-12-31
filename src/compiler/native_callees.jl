@@ -599,13 +599,31 @@ elseif VERSION < v"1.12-"
     # arguments and result. `check_ir!` marks such a call inactive (see `native_edge`).
 
     """
+        invoke_boxes(T) -> Bool
+
+    Say if passing a value of type `T` to `jl_invoke`, or returning one from it, allocates a
+    box the specialized call of the same method does not need: `T` is stored inline, and is
+    neither a singleton nor a type all values of which Julia keeps boxed.
+    """
+    function invoke_boxes(@nospecialize(T))::Bool
+        T isa Union && return invoke_boxes(T.a) || invoke_boxes(T.b)
+        T isa DataType || return false
+        (T === Bool || T === Int8 || T === UInt8) && return false
+        return !GPUCompiler.deserves_argbox(T) && !Base.issingletontype(T)
+    end
+
+    """
         native_entry(interp::EnzymeInterpreter, mi::MethodInstance)
 
     Return the CodeInstance Julia's native interpreter infers for `mi` when Enzyme never
     differentiates `mi` and can call its native code instead, and `nothing` otherwise: as
     on Julia 1.12, `mi` must have an `EnzymeRules.inactive` rule, or take and return only
     guaranteed-const types, and no other rule or special handling, and a small method
-    Julia would inline gets `nothing`.
+    Julia would inline gets `nothing`. So does a callee whose arguments or result
+    `jl_invoke` would box (see [`invoke_boxes`](@ref)): the specialized call Enzyme emits
+    otherwise does not allocate, and in a loop, say `length(::StepRange)` for a bounds
+    check, the boxes are garbage on each iteration. A callee that never returns, such as
+    one that throws, is called at most once, so its boxes do not matter.
     The second element is unused (`C_NULL`): the call goes through `jl_invoke`, which
     compiles the callee when it first runs.
     """
@@ -630,6 +648,9 @@ elseif VERSION < v"1.12-"
         inferred = Enzyme._call_in_world(tw, CC.get, cache, mi, nothing)
         inferred isa Core.CodeInstance || return nothing
         (kind === :inactive || guaranteed_const_nongen(inferred.rettype, world)) || return nothing
+        if inferred.rettype !== Union{} && (invoke_boxes(inferred.rettype) || any(invoke_boxes, params))
+            return nothing
+        end
         call_convention(mi, inferred) === :call || return nothing
         return (inferred, C_NULL)
     end
