@@ -618,3 +618,93 @@ end
     autodiff(Reverse, safepoint_math_kernel, Active, Duplicated(xm, dxm))
     @test dxm ≈ [sech(t)^2 * ((1 - 2 * tanh(t)^2) / sqrt(1 - tanh(t)^2)) for t in xm]
 end
+
+@static if VERSION >= v"1.11-"
+    struct WrappedIndex4341 <: Integer
+        f::Function
+        i::Int
+    end
+
+    # Keep the conversion expensive enough that Julia's default cost model would
+    # discard the tree for `Core.memoryref` under `may_discard_trees` (#4341).
+    @inline function Base.Int(index::WrappedIndex4341)
+        f = index.f
+        a = f(index.i)
+        b = f(a)
+        c = f(b)
+        d = f(c)
+        e = f(d)
+        return f(e)::Int
+    end
+
+    function read_wrapped_index_4341(x, i)
+        return Core.memoryrefget(Core.memoryref(x.ref, i), :not_atomic, true)
+    end
+
+    const ABSTRACT_IDX_4341 = Ref{Integer}(2)
+
+    function read_abstract_idx_4341(x::Vector{Float64})
+        i = ABSTRACT_IDX_4341[]
+        return @inbounds Core.memoryrefget(Core.memoryref(x.ref, i), :not_atomic, true)
+    end
+
+    function read_vec_of_vecs_4341(x::Vector{Float64}, idx_vecs::Vector{Vector{Int}})
+        i = ABSTRACT_IDX_4341[]
+        v = @inbounds idx_vecs[i]
+        return x[v[1]]
+    end
+
+    struct ThrowingIndex4341 <: Integer end
+    Base.Int(::ThrowingIndex4341) = error("boom")
+
+    function read_throwing_4341(x::Vector{Float64}, flag::Bool)
+        if flag
+            return Core.memoryrefget(
+                Core.memoryref(x.ref, ThrowingIndex4341()), :not_atomic, true
+            )
+        end
+        return x[2]
+    end
+
+    struct RecIndex4341{N} <: Integer
+        val::Int
+    end
+    Base.Int(r::RecIndex4341{0}) = r.val
+    Base.Int(r::RecIndex4341{N}) where {N} = Int(RecIndex4341{N - 1}(r.val))
+
+    function read_rec_4341(x::Vector{Float64}, r::RecIndex4341)
+        return Core.memoryrefget(Core.memoryref(x.ref, r), :not_atomic, true)
+    end
+
+    @testset "Always-inline Core.memoryref retained under may_discard_trees (#4341)" begin
+        x = [2.0, 3.0]
+        i = WrappedIndex4341(identity, 2)
+        @test read_wrapped_index_4341(x, i) == 3.0
+        @test first(Enzyme.gradient(Reverse, read_wrapped_index_4341, x, Const(i))) == [0.0, 1.0]
+        @test first(
+            Enzyme.gradient(set_runtime_activity(Reverse), read_wrapped_index_4341, x, Const(i))
+        ) == [0.0, 1.0]
+        @test autodiff(Forward, read_wrapped_index_4341, Duplicated, Duplicated(x, [0.0, 1.0]), Const(i))[1] == 1.0
+
+        @test first(Enzyme.gradient(Reverse, read_abstract_idx_4341, x)) == [0.0, 1.0]
+        @test first(Enzyme.gradient(set_runtime_activity(Reverse), read_abstract_idx_4341, x)) == [0.0, 1.0]
+        @test autodiff(Forward, read_abstract_idx_4341, Duplicated, Duplicated(x, [0.0, 1.0]))[1] == 1.0
+
+        @test first(Enzyme.gradient(Reverse, read_vec_of_vecs_4341, x, Const([[1], [2]]))) == [0.0, 1.0]
+        @test first(Enzyme.gradient(Reverse, read_throwing_4341, x, Const(false))) == [0.0, 1.0]
+        @test first(Enzyme.gradient(Reverse, read_rec_4341, x, Const(RecIndex4341{5}(2)))) == [0.0, 1.0]
+
+        # Verify `Core.memoryref` was actually retained and inlined to `Core.memoryrefnew`
+        # rather than skipped when its default inlining cost exceeded the threshold.
+        interp = Enzyme.Compiler.primal_interp_world(Reverse, Base.get_world_counter())
+        for (fn, tt) in (
+                (read_wrapped_index_4341, Tuple{Vector{Float64}, WrappedIndex4341}),
+                (read_abstract_idx_4341, Tuple{Vector{Float64}}),
+            )
+            ci, _ = only(Base.code_typed(fn, tt; interp, optimize = true))
+            ir_str = sprint(show, ci)
+            @test occursin("memoryrefnew", ir_str)
+            @test !occursin("memoryref(", ir_str)
+        end
+    end
+end
