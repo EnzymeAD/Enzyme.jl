@@ -397,4 +397,232 @@ end
             Const(0.0),
         )
     end
+
+    @testset "Fused _sparse_adjoint_mul_and_dot! and zero allocations" begin
+        function measure_adj_allocs(dB, A, dC, α, B)
+            Enzyme._sparse_adjoint_mul_and_dot!(dB, A, dC, α, B)
+            return @allocated Enzyme._sparse_adjoint_mul_and_dot!(dB, A, dC, α, B)
+        end
+
+        A = sprand(ComplexF64, 40, 35, 0.25)
+        dC = randn(ComplexF64, 40, 3)
+        B = randn(ComplexF64, 35, 3)
+        dB = zeros(ComplexF64, 35, 3)
+        α = 1.2 - 0.7im
+
+        @test measure_adj_allocs(dB, A, dC, α, B) == 0
+        fill!(dB, 0)
+        dα = Enzyme._sparse_adjoint_mul_and_dot!(dB, A, dC, α, B)
+        @test dB ≈ conj(α) * (A' * dC)
+        @test dα ≈ conj(dot(dC, A * B))
+
+        # Mixed complex->real projection allocates 0 bytes
+        dB_real = zeros(Float64, 35, 3)
+        @test measure_adj_allocs(dB_real, A, dC, α, B) == 0
+        fill!(dB_real, 0)
+        dα_real = Enzyme._sparse_adjoint_mul_and_dot!(dB_real, A, dC, α, B)
+        @test dB_real ≈ real.(conj(α) .* (A' * dC))
+        @test dα_real ≈ conj(dot(dC, A * B))
+
+        # SparseMatrixCSCView, B === nothing, and dB === nothing paths
+        V = view(A, :, 5:25)
+        Bsub = randn(ComplexF64, size(V, 2), 3)
+        dBsub = zeros(ComplexF64, size(V, 2), 3)
+        @test measure_adj_allocs(dBsub, V, dC, α, Bsub) == 0
+        @test measure_adj_allocs(dBsub, V, dC, α, nothing) == 0
+        @test measure_adj_allocs(nothing, V, dC, α, Bsub) == 0
+        fill!(dBsub, 0)
+        @test Enzyme._sparse_adjoint_mul_and_dot!(dBsub, V, dC, α, Bsub) ≈ conj(dot(dC, V * Bsub))
+        @test dBsub ≈ conj(α) * (V' * dC)
+        @test Enzyme._sparse_adjoint_mul_and_dot!(nothing, V, dC, α, Bsub) ≈ conj(dot(dC, V * Bsub))
+
+        # Strong-zero α = false does not pollute dB with NaN
+        dB_nan = zeros(Float64, 2)
+        A2 = sparse([1.0 2.0; 0.0 3.0])
+        @test Enzyme._sparse_adjoint_mul_and_dot!(dB_nan, A2, [NaN, 1.0], false, nothing) === nothing
+        @test all(iszero, dB_nan)
+
+        # Dimension mismatch guard
+        @test_throws DimensionMismatch Enzyme._sparse_adjoint_mul_and_dot!(
+            zeros(3), A2, [1.0, 2.0], 1.0, nothing
+        )
+        @test_throws DimensionMismatch Enzyme._sparse_adjoint_mul_and_dot!(
+            nothing, A2, [1.0, 2.0], 1.0, zeros(3)
+        )
+    end
+
+    @testset "Fused dα with overwritten inputs and runtime-activity caching" begin
+        A0 = sparse(ComplexF64[1.0 + 0.5im 2.0 - 0.3im; 0.0 3.0 + 1.0im])
+        B0 = ComplexF64[0.7 - 0.2im, -1.1 + 0.4im]
+        C0 = ComplexF64[0.2 + 0.1im, -0.3 + 0.5im]
+        α0 = 1.5 - 0.4im
+        β0 = 0.6 + 0.2im
+
+        function mul_overwrite!(C, A, B, α, β)
+            mul!(C, A, B, α, β)
+            A.nzval .= 0
+            B .= 0
+            return nothing
+        end
+
+        for mode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+            # Active B + active α (fused path, no cache_α)
+            for A_const in (false, true)
+                C = copy(C0); dC = ComplexF64[1.0 + 0.3im, -0.5 + 0.8im]
+                A = copy(A0); dA = Enzyme.make_zero(A)
+                B = copy(B0); dB = zero(B)
+                dC_init = copy(dC)
+                res = Enzyme.autodiff(
+                    mode, Const(mul_overwrite!), Const,
+                    Duplicated(C, dC),
+                    A_const ? Const(A) : Duplicated(A, dA),
+                    Duplicated(B, dB),
+                    Active(α0), Active(β0),
+                )[1]
+                @test res[4] ≈ conj(dot(dC_init, A0 * B0))
+                @test res[5] ≈ conj(dot(dC_init, C0))
+                @test dB ≈ conj(α0) * (A0' * dC_init)
+                if !A_const
+                    expected_dA = conj(α0) * (dC_init * B0')
+                    @test dA[1, 1] ≈ expected_dA[1, 1]
+                    @test dA[1, 2] ≈ expected_dA[1, 2]
+                    @test dA[2, 2] ≈ expected_dA[2, 2]
+                end
+                @test dC ≈ conj(β0) .* dC_init
+            end
+
+            # Const B + active α (cache_α path, overwritten A and B)
+            C = copy(C0); dC = ComplexF64[1.0 + 0.3im, -0.5 + 0.8im]
+            A = copy(A0); B = copy(B0)
+            dC_init = copy(dC)
+            res = Enzyme.autodiff(
+                mode, Const(mul_overwrite!), Const,
+                Duplicated(C, dC), Const(A), Const(B), Active(α0), Active(β0),
+            )[1]
+            @test res[4] ≈ conj(dot(dC_init, A0 * B0))
+            @test res[5] ≈ conj(dot(dC_init, C0))
+            @test dC ≈ conj(β0) .* dC_init
+        end
+
+        # Runtime-activity tape skips unused caches
+        cfg_rta = Enzyme.EnzymeCore.EnzymeRules.RevConfig{
+            false, false, 1, (false, true, true, true, false, false), true, false,
+        }()
+        # Runtime-const C: nothing cached
+        C_rc = copy(C0); A_rc = copy(A0); B_rc = copy(B0)
+        ret_rc = Enzyme.EnzymeCore.EnzymeRules.augmented_primal(
+            cfg_rta, Const(LinearAlgebra.mul!), Const{typeof(C_rc)},
+            Duplicated(C_rc, C_rc), Duplicated(A_rc, Enzyme.make_zero(A_rc)),
+            Duplicated(B_rc, zero(B_rc)), Active(α0), Active(β0),
+        )
+        @test ret_rc.tape.C === nothing && ret_rc.tape.A === nothing &&
+            ret_rc.tape.B === nothing && ret_rc.tape.α === nothing
+
+        # Active B + active α: cache_α is skipped (fused with dB)
+        C_f = copy(C0); A_f = copy(A0); B_f = copy(B0)
+        ret_f = Enzyme.EnzymeCore.EnzymeRules.augmented_primal(
+            cfg_rta, Const(LinearAlgebra.mul!), Const{typeof(C_f)},
+            Duplicated(C_f, zero(C_f)), Duplicated(A_f, A_f),
+            Duplicated(B_f, zero(B_f)), Active(α0), Const(true),
+        )
+        @test ret_f.tape.A !== nothing && ret_f.tape.B !== nothing && ret_f.tape.α === nothing
+
+        # Runtime-const A + Const α: cache_B is skipped
+        C_a = copy(C0); A_a = copy(A0); B_a = copy(B0)
+        ret_a = Enzyme.EnzymeCore.EnzymeRules.augmented_primal(
+            cfg_rta, Const(LinearAlgebra.mul!), Const{typeof(C_a)},
+            Duplicated(C_a, zero(C_a)), Duplicated(A_a, A_a),
+            Duplicated(B_a, zero(B_a)), Const(α0), Const(true),
+        )
+        @test ret_a.tape.A !== nothing && ret_a.tape.B === nothing && ret_a.tape.α === nothing
+
+        # Runtime-const B + Const α: cache_A is skipped
+        C_b = copy(C0); A_b = copy(A0); B_b = copy(B0)
+        ret_b = Enzyme.EnzymeCore.EnzymeRules.augmented_primal(
+            cfg_rta, Const(LinearAlgebra.mul!), Const{typeof(C_b)},
+            Duplicated(C_b, zero(C_b)), Duplicated(A_b, Enzyme.make_zero(A_b)),
+            Duplicated(B_b, B_b), Const(α0), Const(true),
+        )
+        @test ret_b.tape.A === nothing && ret_b.tape.B !== nothing && ret_b.tape.α === nothing
+
+        # Batched runtime activity with mixed active and runtime-const lanes
+        C_bm = copy(C0); dC1 = ComplexF64[1.0 + 0.3im, -0.5 + 0.8im]
+        A_bm = copy(A0); dA1 = Enzyme.make_zero(A_bm)
+        B_bm = copy(B0); dB1 = zero(B_bm)
+        dC1_init = copy(dC1)
+        res_bm = Enzyme.autodiff(
+            Enzyme.set_runtime_activity(Enzyme.Reverse),
+            Const(call_mul!), Const,
+            BatchDuplicated(C_bm, (dC1, C_bm)),
+            BatchDuplicated(A_bm, (dA1, A_bm)),
+            BatchDuplicated(B_bm, (dB1, B_bm)),
+            Active(α0), Active(β0),
+        )[1]
+        @test res_bm[4][1] ≈ conj(dot(dC1_init, A0 * B0))
+        @test res_bm[4][2] == zero(α0)
+        @test res_bm[5][1] ≈ conj(dot(dC1_init, C0))
+        @test res_bm[5][2] == zero(β0)
+        expected_dA1 = conj(α0) * (dC1_init * B0')
+        @test dA1[1, 1] ≈ expected_dA1[1, 1]
+        @test dA1[1, 2] ≈ expected_dA1[1, 2]
+        @test dA1[2, 2] ≈ expected_dA1[2, 2]
+        @test dB1 ≈ conj(α0) * (A0' * dC1_init)
+        @test dC1 ≈ conj(β0) .* dC1_init
+        @test B_bm == B0
+        @test A_bm.nzval == A0.nzval
+
+        # Both C lanes active, only lane 1 of B active (lane 2 exercises dB === nothing on fused path)
+        C_bm2 = copy(C0)
+        dC2_1 = ComplexF64[1.0 + 0.3im, -0.5 + 0.8im]
+        dC2_2 = ComplexF64[-0.4 + 0.9im, 0.7 - 0.2im]
+        dC2_1_init = copy(dC2_1)
+        dC2_2_init = copy(dC2_2)
+        B_bm2 = copy(B0)
+        dB2_1 = zero(B_bm2)
+        res_bm2 = Enzyme.autodiff(
+            Enzyme.set_runtime_activity(Enzyme.Reverse),
+            Const(call_mul!), Const,
+            BatchDuplicated(C_bm2, (dC2_1, dC2_2)),
+            Const(copy(A0)),
+            BatchDuplicated(B_bm2, (dB2_1, B_bm2)),
+            Active(α0), Active(1.0),
+        )[1]
+        @test res_bm2[4][1] ≈ conj(dot(dC2_1_init, A0 * B0))
+        @test res_bm2[4][2] ≈ conj(dot(dC2_2_init, A0 * B0))
+        @test res_bm2[5][1] ≈ real(conj(dot(dC2_1_init, C0)))
+        @test res_bm2[5][2] ≈ real(conj(dot(dC2_2_init, C0)))
+        @test dB2_1 ≈ conj(α0) * (A0' * dC2_1_init)
+        @test B_bm2 == B0
+        @test dC2_1 == dC2_1_init && dC2_2 == dC2_2_init
+
+        # SubArray + SparseMatrixCSCView under runtime activity
+        A_full = sparse(
+            ComplexF64[
+                1.0 + 0.5im 2.0 - 0.3im 0.4 + 0.1im;
+                0.0 3.0 + 1.0im -0.2 + 0.6im
+            ]
+        )
+        A_view = view(A_full, :, 1:2)
+        C_buf = ComplexF64[0.0, C0[1], C0[2]]
+        dC_buf = ComplexF64[0.0, 1.0 + 0.3im, -0.5 + 0.8im]
+        B_buf = ComplexF64[0.0, B0[1], B0[2]]
+        dB_buf = zero(B_buf)
+        C_view = view(C_buf, 2:3)
+        dC_view = view(dC_buf, 2:3)
+        B_view = view(B_buf, 2:3)
+        dB_view = view(dB_buf, 2:3)
+        dC_view_init = copy(dC_view)
+        res_v = Enzyme.autodiff(
+            Enzyme.set_runtime_activity(Enzyme.Reverse),
+            Const(call_mul!), Const,
+            Duplicated(C_view, dC_view),
+            Const(A_view),
+            Duplicated(B_view, dB_view),
+            Active(α0), Active(β0),
+        )[1]
+        @test res_v[4] ≈ conj(dot(dC_view_init, A_view * B0))
+        @test res_v[5] ≈ conj(dot(dC_view_init, C0))
+        @test dB_view ≈ conj(α0) * (A_view' * dC_view_init)
+        @test dC_view ≈ conj(β0) .* dC_view_init
+    end
 end
