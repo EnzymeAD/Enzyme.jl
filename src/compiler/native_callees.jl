@@ -612,6 +612,92 @@ elseif VERSION < v"1.12-"
         return !GPUCompiler.deserves_argbox(T) && !Base.issingletontype(T)
     end
 
+    # What `may_allocate` answered for a native CodeInstance. Every edge of a callee, and
+    # `check_ir!` later, must get the same answer for it. Emptied by `clear_caches!`.
+    const MayAllocateCache = IdDict{Core.CodeInstance, Bool}()
+    const MayAllocateLock = ReentrantLock()
+
+    """
+        may_allocate(ci::CodeInstance, mi::MethodInstance, world::UInt, tw::UInt) -> Bool
+
+    Say if the native code `ci` of `mi` may allocate on a path that returns, as its
+    optimized source shows: it creates an array, string or mutable object, calls something
+    dynamically, or calls a function for which this holds. Allocations before a `throw` do not
+    count. `tw` is the world to run Julia's inference in (see [`native_typeinf_world`](@ref)).
+
+    This decides about the cost of a call and not about its correctness, so it need not see
+    every allocation.
+    """
+    function may_allocate(ci::Core.CodeInstance, mi::Core.MethodInstance, world::UInt, tw::UInt)::Bool
+        known = @lock MayAllocateLock get(MayAllocateCache, ci, nothing)
+        known === nothing || return known
+        # A recursive call adds nothing to what the rest of the body does.
+        @lock MayAllocateLock MayAllocateCache[ci] = false
+        CC = Core.Compiler
+        # The CodeInstance of a method Julia does not inline does not keep its source.
+        native = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+        src = Enzyme._call_in_world(tw, CC.typeinf_code, native, mi.def::Method, mi.specTypes, mi.sparam_vals, true)[1]
+        res = src isa Core.CodeInfo ? source_may_allocate(src, world, tw) : true
+        @lock MayAllocateLock MayAllocateCache[ci] = res
+        return res
+    end
+
+    function source_may_allocate(src::Core.CodeInfo, world::UInt, tw::UInt)::Bool
+        CC = Core.Compiler
+        code = src.code
+        types = src.ssavaluetypes
+        types isa Vector{Any} || return true
+        blocks = Enzyme._call_in_world(tw, CC.compute_basic_blocks, code).blocks
+        # The blocks a return is reachable from.
+        returns = falses(length(blocks))
+        work = Int[]
+        for (b, block) in enumerate(blocks)
+            term = code[last(block.stmts)]
+            if term isa Core.ReturnNode && isdefined(term, :val)
+                returns[b] = true
+                push!(work, b)
+            end
+        end
+        while !isempty(work)
+            for p in blocks[pop!(work)].preds
+                (p == 0 || returns[p]) && continue
+                returns[p] = true
+                push!(work, p)
+            end
+        end
+        for (b, block) in enumerate(blocks)
+            returns[b] || continue
+            for i in first(block.stmts):last(block.stmts)
+                stmt = code[i]
+                stmt isa Expr && stmt.head === :(=) && (stmt = stmt.args[2])
+                stmt isa Expr || continue
+                T = CC.widenconst(types[i])
+                if stmt.head === :new || stmt.head === :splatnew || stmt.head === :foreigncall
+                    (T === String || (T isa DataType && ismutabletype(T))) && return true
+                elseif stmt.head === :invoke
+                    T === Union{} && continue
+                    callee = stmt.args[1]::Core.MethodInstance
+                    native = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
+                    cache = Enzyme._call_in_world(tw, CC.code_cache, native)
+                    ci = Enzyme._call_in_world(tw, CC.get, cache, callee, nothing)
+                    (ci isa Core.CodeInstance && callee.def isa Method) || return true
+                    may_allocate(ci, callee, world, tw) && return true
+                elseif stmt.head === :call
+                    T === Union{} && continue
+                    f = stmt.args[1]
+                    if f isa GlobalRef
+                        isdefined(f.mod, f.name) || return true
+                        f = getglobal(f.mod, f.name)
+                    elseif f isa QuoteNode
+                        f = f.value
+                    end
+                    f isa Core.Builtin && f !== Core._apply_iterate || return true
+                end
+            end
+        end
+        return false
+    end
+
     """
         native_entry(interp::EnzymeInterpreter, mi::MethodInstance)
 
@@ -619,11 +705,12 @@ elseif VERSION < v"1.12-"
     differentiates `mi` and can call its native code instead, and `nothing` otherwise: as
     on Julia 1.12, `mi` must have an `EnzymeRules.inactive` rule, or take and return only
     guaranteed-const types, and no other rule or special handling, and a small method
-    Julia would inline gets `nothing`. So does a callee whose arguments or result
-    `jl_invoke` would box (see [`invoke_boxes`](@ref)): the specialized call Enzyme emits
-    otherwise does not allocate, and in a loop, say `length(::StepRange)` for a bounds
-    check, the boxes are garbage on each iteration. A callee that never returns, such as
-    one that throws, is called at most once, so its boxes do not matter.
+    Julia would inline gets `nothing`. So does a callee that does not allocate (see
+    [`may_allocate`](@ref)), but whose arguments or result `jl_invoke` would box (see
+    [`invoke_boxes`](@ref)): the specialized call Enzyme emits otherwise allocates nothing,
+    and in a loop, say `length(::StepRange)` for a bounds check, the boxes are garbage on
+    each iteration. A callee that never returns, such as one that throws, is called at most
+    once, so its boxes do not matter.
     The second element is unused (`C_NULL`): the call goes through `jl_invoke`, which
     compiles the callee when it first runs.
     """
@@ -648,10 +735,10 @@ elseif VERSION < v"1.12-"
         inferred = Enzyme._call_in_world(tw, CC.get, cache, mi, nothing)
         inferred isa Core.CodeInstance || return nothing
         (kind === :inactive || guaranteed_const_nongen(inferred.rettype, world)) || return nothing
-        if inferred.rettype !== Union{} && (invoke_boxes(inferred.rettype) || any(invoke_boxes, params))
-            return nothing
-        end
         call_convention(mi, inferred) === :call || return nothing
+        if inferred.rettype !== Union{} && (invoke_boxes(inferred.rettype) || any(invoke_boxes, params))
+            may_allocate(inferred, mi, world, tw) || return nothing
+        end
         return (inferred, C_NULL)
     end
 

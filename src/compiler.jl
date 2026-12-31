@@ -9121,6 +9121,9 @@ function clear_caches!()
         empty!(GLOBAL_FWD_NATIVE_CACHE.dict)
         empty!(GLOBAL_REV_NATIVE_CACHE.dict)
     end
+    @static if VERSION < v"1.12-"
+        @lock MayAllocateLock empty!(MayAllocateCache)
+    end
     return nothing
 end
 

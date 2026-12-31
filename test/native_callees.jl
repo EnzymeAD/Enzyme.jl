@@ -102,6 +102,9 @@ nc_length_loop_grad!(dx, x, r) = (autodiff(Reverse, nc_length_loop, Active, Dupl
 end
 nc_branch2(x, idx) = nc_sorted(idx) ? sum(x) : 2 * sum(x)
 
+# Allocates only on the path that throws.
+@noinline nc_throws(n::Int) = n < 0 ? throw(ArgumentError(string("negative: ", n))) : n + 1
+
 # Inferred with a vector type `eltype` throws for before Julia 1.14, which inference asks
 # the activity of (see `has_free_eltype`).
 @noinline nc_bounded(idx::Vector) = length(idx) > 3
@@ -134,7 +137,8 @@ end
         nt = NamedTuple{(:iters,), Tuple{Int}}
         mi_kw = kwcall_methodinstance(nc_kw, nt, Int)
         mi_kw_ruled = kwcall_methodinstance(nc_kw_ruled, nt, Int)
-        # Before Julia 1.12 the call would box the arguments and the result (see `invoke_boxes`).
+        # Before Julia 1.12 the call would box the arguments and the result, and `nc_kw`
+        # does not allocate (see `may_allocate`). Nor does `nc_structure2`, but `nc_structure`.
         @test (Enzyme.Compiler.native_entry(interp, mi_kw) !== nothing) == (VERSION >= v"1.12-")
         @test Enzyme.Compiler.native_entry(interp, mi_kw_ruled) === nothing
         @test autodiff(Forward, nc_kw_user, Duplicated(2.0, 1.0))[1] ≈ nc_kw(2; iters = 3)
@@ -146,6 +150,11 @@ end
         dx = zero(x)
         autodiff(Reverse, nc_loss2, Active, Duplicated(x, dx))
         @test dx ≈ 2 .* x
+
+        mi1 = Enzyme.my_methodinstance(nothing, typeof(nc_structure), Tuple{Int})
+        @test Enzyme.Compiler.native_entry(interp, mi1) !== nothing
+        mi_throws = Enzyme.my_methodinstance(nothing, typeof(nc_throws), Tuple{Int})
+        @test (Enzyme.Compiler.native_entry(interp, mi_throws) !== nothing) == (VERSION >= v"1.12-")
 
         mi_length = Enzyme.my_methodinstance(nothing, typeof(length), Tuple{StepRange{Int, Int}})
         @static if VERSION < v"1.12-"
