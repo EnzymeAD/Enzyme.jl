@@ -1527,7 +1527,7 @@ function julia_error(
                                 res = emit_allocobj!(prevbb, Base.RefValue{TT})
                                 T_int8 = LLVM.Int8Type()
                                 T_size_t = convert(LLVM.LLVMType, UInt)
-                                LLVM.memset!(prevbb, bitcast!(prevbb, res, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, sizeof(TT)), 0)
+                                LLVM.memset!(prevbb, bitcast!(prevbb, res, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, Core.sizeof(TT)), 0)
                                 push!(created, res)
                                 return res
                             end
@@ -1543,7 +1543,7 @@ function julia_error(
                                     sres = emit_allocobj!(prevbb, Base.RefValue{TT})
                                     T_int8 = LLVM.Int8Type()
                                     T_size_t = convert(LLVM.LLVMType, UInt)
-                                    LLVM.memset!(prevbb, bitcast!(prevbb, sres, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, sizeof(TT)), 0)
+                                    LLVM.memset!(prevbb, bitcast!(prevbb, sres, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, Core.sizeof(TT)), 0)
                                     push!(created, sres)
                                     sres
                                 end
@@ -1722,7 +1722,7 @@ function julia_error(
                 end
             end
 
-            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
+            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), @view cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
                 lhs = make_replacement(cur.operands[1], prevbb)
                 if illegal
                     return ncur

@@ -1,4 +1,4 @@
-function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance)::Type
+function _return_type_impl(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance)::Type
     return @static if VERSION < v"1.11.0"
         code = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
         if code isa Core.Compiler.CodeInstance
@@ -11,6 +11,10 @@ function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodI
     else
         something(Core.Compiler.typeinf_type(interp, mi), Any)
     end
+end
+
+function return_type(interp::Core.Compiler.AbstractInterpreter, mi::Core.MethodInstance)::Type
+    return Enzyme._invoke_current_world(_return_type_impl, interp, mi)::Type
 end
 
 function primal_interp_world(
@@ -64,8 +68,12 @@ function primal_return_type_world(
         @nospecialize(mode::Mode),
         world::UInt,
         @nospecialize(TT::Type),
-    )
-    return Core.Compiler._return_type(primal_interp_world(mode, world), TT)
+    )::Type
+    return Enzyme._invoke_current_world(
+        Core.Compiler._return_type,
+        primal_interp_world(mode, world),
+        TT,
+    )::Type
 end
 
 function primal_return_type_world(

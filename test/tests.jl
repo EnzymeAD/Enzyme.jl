@@ -167,6 +167,51 @@ sqrtsumsq2(x) = (sum(abs2, x) * sum(abs2, x))
     x = ones(100)
     dx = zeros(100)
     Enzyme.autodiff(Reverse, sqrtsumsq2, Duplicated(x, dx))
+
+    # Linear SubArray views over Array should also avoid recursive pairwise mapreduce_impl
+    sumsq_strided(x) = sum(abs2, view(x, 1:2:length(x)))
+    fn = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(io, sumsq_strided, Active, Tuple{Duplicated{Vector{Float64}}}; dump_module = true)
+    end
+    @test occursin("diffe", fn)
+    @test !occursin("mapreduce_impl", fn)
+    @test !occursin("aug", fn)
+
+    sumsq_strided_grad!(dx, x) = (Enzyme.autodiff(Reverse, sumsq_strided, Active, Duplicated(x, dx)); nothing)
+    for n in (0, 1, 2, 1024)
+        x = Float64.(1:n)
+        dx = zeros(n)
+        sumsq_strided_grad!(dx, x)
+        expected = Float64[isodd(i) ? 2.0 * x[i] : 0.0 for i in 1:n]
+        @test dx ≈ expected
+        if n == 1024
+            fill!(dx, 0.0)
+            @test (@allocated sumsq_strided_grad!(dx, x)) == 0
+            @test dx ≈ expected
+        end
+    end
+
+    sumsq_rev_strided(x) = sum(abs2, view(x, length(x):-2:1))
+    x = Float64.(1:512)
+    dx = zeros(512)
+    Enzyme.autodiff(Reverse, sumsq_rev_strided, Active, Duplicated(x, dx))
+    @test dx ≈ [iseven(i) ? 2.0 * x[i] : 0.0 for i in 1:512]
+
+    sumsq_cols(M) = sum(abs2, view(M, :, 2:3))
+    M = reshape(Float64.(1:600), 100, 6)
+    dM = zeros(size(M))
+    Enzyme.autodiff(Reverse, sumsq_cols, Active, Duplicated(M, dM))
+    expected_M = zeros(size(M))
+    expected_M[:, 2:3] .= 2.0 .* M[:, 2:3]
+    @test dM ≈ expected_M
+
+    sum_log_view(x) = sum(log, view(x, 1:2:length(x)))
+    sum_log_view_grad!(dx, x) = (Enzyme.autodiff(Reverse, sum_log_view, Active, Duplicated(x, dx)); nothing)
+    x = collect(1.0:512.0)
+    dx = zeros(512)
+    sum_log_view_grad!(dx, x)
+    @test dx ≈ [isodd(i) ? 1.0 / x[i] : 0.0 for i in 1:512]
+    @test (@allocated sum_log_view_grad!(dx, x)) == 0
 end
 
 # @testset "Split Tape" begin

@@ -564,3 +564,26 @@ end
         @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
     end
 end
+
+# Errors in differentiated device code are reported by throw site (#4154).
+checked_sqrt(x) = x > 0 ? sqrt(x) : throw(DomainError(x))
+function checked_sqrt_kernel(out, x)
+    i = threadIdx().x
+    @inbounds out[i] = autodiff_deferred(
+        Forward, Const(checked_sqrt), Duplicated, Duplicated(x[i], one(eltype(x))),
+    )[1]
+    return nothing
+end
+
+@testset "throw in differentiated device code" begin
+    x = CuArray(Float32[1, 4, 9, 16])
+    out = similar(x)
+    @cuda threads = 4 checked_sqrt_kernel(out, x)
+    @test Array(out) ≈ Float32[1 / 2, 1 / 4, 1 / 6, 1 / 8]
+
+    x = CuArray(Float32[1, 4, 9, -1])
+    @test_throws "KernelException" begin
+        @cuda threads = 4 checked_sqrt_kernel(out, x)
+        CUDA.synchronize()
+    end
+end

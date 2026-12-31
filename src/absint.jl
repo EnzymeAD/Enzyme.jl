@@ -100,6 +100,33 @@ end
 inserted_values(enzyme_ctx::EnzymeContext) = enzyme_ctx.inserted_values
 inserted_values(::Nothing) = nothing
 
+# The Julia object stored in the `jl_value_t*` slot that `ptr` points to (e.g. a load's
+# pointer operand or a `cfuncdata` type slot), if statically known.
+function absint_slot(@nospecialize(ptr::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, inst::Union{LLVM.Instruction, Nothing} = nothing)::Tuple{Bool, Any}
+    ce, offset = get_base_and_offset(ptr; offsetAllowed = true, inttoptr = true, inst = inst)
+    if isa(ce, GlobalVariable)
+        if ce.name == "jl_small_typeof" || ce.name == "ijl_small_typeof"
+            if offset >= 0 && offset % sizeof(Ptr{Cvoid}) == 0
+                found = small_typeof(UInt(offset))
+                found === nothing || return (true, something(found))
+            end
+            return (false, nothing)
+        end
+        offset == 0 || return (false, nothing)
+        found = julia_value_of_slot(ce, enzyme_ctx)
+        found === nothing || return (true, something(found))
+        found = julia_global(ce.name)
+        found === nothing || return (true, something(found))
+    elseif isa(ce, LLVM.ConstantInt) && offset == 0
+        addr = convert(UInt, ce)
+        addr == 0 && return (false, nothing)
+        valptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, addr))
+        valptr == C_NULL && return (false, nothing)
+        return (true, Base.unsafe_pointer_to_objref(valptr))
+    end
+    return (false, nothing)
+end
+
 # The object `arg` stands for. `enzyme_ctx` is the compilation `arg` belongs to, which knows the
 # values it named (`nothing` outside of one); `phis` are the phis being resolved further up, see
 # `absint_phi`.
@@ -111,10 +138,10 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
             found === nothing || return (true, something(found))
         end
         if isa(ce, LLVM.LoadInst)
+            legal, val = absint_slot(ce.operands[1], enzyme_ctx, ce)
+            legal && return (true, val)
             gv = ce.operands[1]
             if isa(gv, LLVM.GlobalVariable)
-                found = julia_value_of_slot(gv, enzyme_ctx)
-                found === nothing || return (true, something(found))
                 ce = slot_initializer_address(gv, ce)
             end
         end
@@ -213,6 +240,23 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
                 index += 1
                 found = Any[]
                 legal, Ty = absint(arg.operands[index], enzyme_ctx, partial, false, false, phis)
+                Ty = unbind(Ty)
+                @static if isdefined(Core, :TypeEgal)
+                    if legal && Ty === Core.TypeEgal
+                        if length(arg.arguments) == index + 1
+                            slegal, foundv = absint(arg.arguments[index + 1], enzyme_ctx, false, false, false, phis)
+                            if slegal
+                                foundv = unbind(foundv)
+                                if foundv isa Type && !Base.has_free_typevars(foundv)
+                                    return (true, Core.TypeEgal{foundv})
+                                end
+                            elseif partial
+                                return (true, Type)
+                            end
+                        end
+                        return (false, nothing)
+                    end
+                end
                 unionalls = TypeVar[]
                 for sarg in @view arg.arguments[(index + 1):end]
                     slegal, foundv = absint(sarg, enzyme_ctx, partial, false, false, phis)
@@ -279,32 +323,6 @@ function absint(@nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext,
         end
     end
 
-    if isa(arg, LLVM.LoadInst) &&
-            ((arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived)))
-        ptr = arg.operands[1]
-        ce, _ = get_base_and_offset(ptr; offsetAllowed = false, inttoptr = true)
-        if isa(ce, GlobalVariable)
-            found = julia_value_of_slot(ce, enzyme_ctx)
-            found === nothing || return (true, something(found))
-            found = julia_global(ce.name)
-            found === nothing || return (true, something(found))
-        end
-        if isa(ce, LLVM.ConstantInt)
-            ptr = unsafe_load(reinterpret(Ptr{Ptr{Cvoid}}, convert(UInt, ce)))
-            if ptr == C_NULL
-                # bt = GPUCompiler.backtrace(arg)
-                # btstr = sprint() do io
-                #     Base.show_backtrace(io, bt)
-                # end
-                # @error "Found null pointer at\n $btstr" arg
-                return (false, nothing)
-            end
-            typ = Base.unsafe_pointer_to_objref(ptr)
-            return (true, typ)
-        end
-    end
-
-
     if isa(arg, LLVM.PHIInst)
         return absint_phi(arg, enzyme_ctx, partial, istracked, typetag, phis)
     end
@@ -368,15 +386,19 @@ function actual_size(@nospecialize(typ2))::Int
         end
     else
         if typ2 <: GenericMemory
-            return sum(map(sizeof, fieldtypes(typ2)))
+            sz = 0
+            for ft in fieldtypes(typ2)
+                sz += Core.sizeof(ft)
+            end
+            return sz
         end
     end
     if typ2 <: String || typ2 <: Symbol || typ2 <: Core.SimpleVector || typ2 <: Core.Module
-        return sizeof(Int)
+        return Core.sizeof(Int)
     elseif Base.isconcretetype(typ2)
-        return sizeof(typ2)
+        return Core.sizeof(typ2)
     else
-        return sizeof(Int)
+        return Core.sizeof(Int)
     end
 end
 
@@ -389,7 +411,7 @@ end
     fc = fieldcount(typ2)
     for i in 1:fc
         if i == fc
-            return (i, sizeof(typ2))
+            return (i, Core.sizeof(typ2))
         else
             fo = fieldoffset(typ2, i + 1)
             if fo != 0
@@ -406,9 +428,9 @@ function should_recurse(@nospecialize(typ2), @nospecialize(arg_t::LLVM.LLVMType)
     else
         LLVM.storage_size(dl, arg_t)
     end
-    if byref != GPUCompiler.BITS_VALUE
+    if byref !== GPUCompiler.BITS_VALUE
         if sz != sizeof(Int)
-            throw(AssertionError("non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $arg_t"))
+            throw(AssertionError(lazy"non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $(string(arg_t))"))
         end
         return false
     else
@@ -474,7 +496,7 @@ function get_base_and_offset(@nospecialize(larg::LLVM.Value); offsetAllowed::Boo
             continue
         end
         if isa(larg, LLVM.GetElementPtrInst) &&
-                all(Base.Fix2(isa, LLVM.ConstantInt), larg.operands[2:end])
+                all(Base.Fix2(isa, LLVM.ConstantInt), @view larg.operands[2:end])
             dl = larg.parent.parent.parent.datalayout
             val = LLVM.constant_offset(Int, larg, dl)
             if val !== nothing && (offsetAllowed || val == 0)
@@ -539,32 +561,32 @@ indices) off a pointer of known type `Ptr{T}`, whose variable index always moves
 by whole elements of `T`, return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inner`
 is the constant byte offset into the element. Otherwise `(false, nothing, nothing, 0)`.
 """
-function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
-    indices = arg.operands[2:end]
+function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.PHIInst})
+    indices = @view arg.operands[2:end]
     (
         length(indices) >= 1 && indices[1].value_type isa LLVM.IntegerType &&
-            all(Base.Fix2(isa, LLVM.ConstantInt), indices[2:end])
+            all(Base.Fix2(isa, LLVM.ConstantInt), @view indices[2:end])
     ) || return (false, nothing, nothing, 0)
     # The pointer being indexed may itself be a constant-offset gep off of the
     # typed base (e.g. after licm hoists the `-sizeof(T)` memoryref adjustment
     # out of the loop), so look through any such constant offsets here.
     base, base_offset = get_base_and_offset(arg.operands[1])
     legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
-    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
+    (legal && byref === GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
     etyp = eltype(typ)
     Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
     sz = if !Base.allocatedinline(etyp)
         sizeof(Ptr{Cvoid})
     else
         try
-            sizeof(etyp)
+            Core.sizeof(etyp)
         catch
             0
         end
     end
     sz > 0 || return (false, nothing, nothing, 0)
     idx = indices[1]
-    rest = LLVM.Value[indices[2:end]...]
+    rest = LLVM.Value[op for op in @view indices[2:end]]
 
     source_type = arg.source_element_type
     base_ptr = arg.operands[1]
@@ -620,7 +642,7 @@ Only non-atomic memory is accepted. The elements of an `AtomicMemory` can carry 
 thus the size of `T` is not the distance between elements. A memory of an inline `Union`
 is not accepted either, since its selector bytes follow the elements.
 """
-function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis)
+function abs_typeof_memory_data(@nospecialize(mem::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.PHIInst})
     @static if VERSION < v"1.11-"
         return (false, nothing, nothing)
     else
@@ -640,7 +662,7 @@ const TypesNotToDisect = Set{Type}([BigFloat])
 
 function abs_typeof(
         @nospecialize(arg::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
-        partial::Bool = false, seenphis = Set{LLVM.PHIInst}()
+        partial::Bool = false, seenphis::Set{LLVM.PHIInst} = Set{LLVM.PHIInst}()
     )::Union{Tuple{Bool, Type, GPUCompiler.ArgumentCC}, Tuple{Bool, Nothing, Nothing}}
     if (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)) || (arg.value_type == LLVM.PointerType(LLVM.StructType(LLVMType[]), Derived))
         ce, _ = get_base_and_offset(arg; offsetAllowed = false, inttoptr = true)
@@ -780,8 +802,34 @@ function abs_typeof(
                 index += 1
             end
 
-            if nm == "jl_f_isdefined" || nm == "ijl_f_isdefined"
+            if nm == "jl_f_isdefined" || nm == "ijl_f_isdefined" ||
+                    nm == "jl_f_has_free_typevars" || nm == "ijl_f_has_free_typevars"
                 return (true, Bool, GPUCompiler.MUT_REF)
+            end
+
+            if nm == "jl_f_apply_type" || nm == "ijl_f_apply_type"
+                legal, val = absint(arg, enzyme_ctx, false)
+                if legal
+                    return (true, Core.Typeof(unbind(val)), GPUCompiler.BITS_REF)
+                end
+                if partial
+                    index += 1
+                    if index <= length(arg.arguments)
+                        legal_ty, Ty = absint(arg.arguments[index], enzyme_ctx, false)
+                        if legal_ty
+                            Ty = unbind(Ty)
+                            if Ty isa Core.TypeofVararg
+                                return (true, Core.TypeofVararg, GPUCompiler.BITS_REF)
+                            elseif Ty === Union
+                                return (true, Union{Type, TypeVar}, GPUCompiler.BITS_REF)
+                            else
+                                return (true, Type, GPUCompiler.BITS_REF)
+                            end
+                        end
+                    end
+                    return (true, Union{Type, Core.TypeofVararg, TypeVar}, GPUCompiler.BITS_REF)
+                end
+                return (false, nothing, nothing)
             end
 
             if nm == "jl_new_structv" || nm == "ijl_new_structv"
@@ -943,7 +991,7 @@ function abs_typeof(
 
         shouldLoad = true
 
-        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref == GPUCompiler.BITS_VALUE
+        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref === GPUCompiler.BITS_VALUE
             ET = eltype(typ)
             byref = GPUCompiler.MUT_REF
             typ = ET
@@ -968,7 +1016,7 @@ function abs_typeof(
             end
         end
 
-        if legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
+        if legal && (byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
             if shouldLoad
                 byref = GPUCompiler.BITS_VALUE
             end
@@ -998,7 +1046,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1020,7 +1068,7 @@ function abs_typeof(
                                 is_padded = false
                             end
                             if !Base.allocatedinline(typ)
-                                if byref != GPUCompiler.BITS_VALUE
+                                if byref !== GPUCompiler.BITS_VALUE
                                     legal = false
                                 end
                                 byref = GPUCompiler.MUT_REF
@@ -1055,7 +1103,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1078,7 +1126,7 @@ function abs_typeof(
                 # A reference to a non-inline field is pointer-sized. A wider load
                 # (e.g. a memcpy of a closure that inlines such a field alongside
                 # others) spans several fields and has no single Julia type.
-                if byref != GPUCompiler.BITS_VALUE && sz != sizeof(Int)
+                if byref !== GPUCompiler.BITS_VALUE && sz != sizeof(Int)
                     legal = false
                     break
                 end
@@ -1097,13 +1145,13 @@ function abs_typeof(
                     end
                     typ2 = typed_fieldtype(typ2, idx)
                     if Base.allocatedinline(typ2)
-                        if byref == GPUCompiler.BITS_VALUE
+                        if byref === GPUCompiler.BITS_VALUE
                             continue
                         end
                         legal = false
                         break
                     else
-                        if byref != GPUCompiler.BITS_VALUE
+                        if byref !== GPUCompiler.BITS_VALUE
                             legal = false
                             break
                         end
@@ -1127,7 +1175,7 @@ function abs_typeof(
         if !found
             return (false, nothing, nothing)
         end
-        if byref == GPUCompiler.BITS_VALUE
+        if byref === GPUCompiler.BITS_VALUE
             ltyp = typ
             for ind in offset
                 if !Base.isconcretetype(typ)
@@ -1171,7 +1219,7 @@ function abs_typeof(
         end
     end
 
-    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
+    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), @view arg.operands[2:end])
         legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
         if legal && inner == 0
             return (true, typ, byref)
@@ -1217,7 +1265,7 @@ function abs_typeof(
             push!(seenphis2, arg)
             for op in ops
                 tmp = abs_typeof(op, enzyme_ctx, partial, seenphis2)
-                if resvals == nothing
+                if resvals === nothing
                     resvals = tmp
                 else
                     if tmp[1] == false || resvals[1] == false
@@ -1234,7 +1282,7 @@ function abs_typeof(
                     end
                 end
             end
-            if resvals != nothing
+            if resvals !== nothing
                 return resvals
             end
         end
@@ -1270,7 +1318,7 @@ function abs_cstring(@nospecialize(arg::LLVM.Value))::Tuple{Bool, String}
         if ce.opcode == LLVM.Opcode.AddrSpaceCast || ce.opcode == LLVM.Opcode.BitCast || ce.opcode == LLVM.Opcode.IntToPtr
             ce = ce.operands[1]
         elseif ce.opcode == LLVM.Opcode.GetElementPtr
-            if all(is_zero, ce.operands[2:end])
+            if all(is_zero, @view ce.operands[2:end])
                 ce = ce.operands[1]
             else
                 break

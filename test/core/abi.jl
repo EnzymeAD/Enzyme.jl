@@ -477,6 +477,106 @@ end
     @test autodiff(Reverse, c2, Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Const(c2), Active(3.0))[1][1] ≈ 1.0
     @test autodiff(Reverse, Duplicated(c2, RWClos2([2.7])), Active(3.0))[1][1] ≈ 1.0
+
+    # Readonly callable / closure capturing an immutable struct with multiple pointer fields
+    # (stores each extracted field into a local stack alloca without mutating `func`).
+    struct TwoFieldClos
+        a::Vector{Float64}
+        b::Vector{Float64}
+    end
+    (c::TwoFieldClos)(x) = c.a[1] * x[1] + c.b[1] * x[1]^2
+
+    tf = TwoFieldClos([2.0], [3.0])
+    x = [4.0]
+    dx = zero(x)
+    autodiff(Reverse, tf, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0 + 6.0 * 4.0]
+
+    tf_clos = v -> tf(v)
+    fill!(dx, 0.0)
+    autodiff(Reverse, tf_clos, Active, Duplicated(x, dx))
+    @test dx ≈ [2.0 + 6.0 * 4.0]
+
+    @test autodiff(Forward, tf_clos, Duplicated, Duplicated(x, [1.0]))[1] ≈ 2.0 + 6.0 * 4.0
+
+    # Writing through one of the fields of a multi-field struct must still be rejected.
+    tf_mut = v -> (tf.a[1] *= v[1]; tf.a[1] + tf.b[1])
+    @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, tf_mut, Active, Duplicated(x, zero(x)))
+    @test tf.a == [2.0]
+
+    # Readonly closure calling a multi-use / recursive `sret`-returning callee (`ComplexF64`).
+    @noinline function _sret_col_dot(V::Matrix{ComplexF64}, q::Matrix{ComplexF64}, c::Int)
+        z = zero(ComplexF64)
+        for i in axes(q, 1)
+            z += conj(V[i, c]) * q[i, c]
+        end
+        return z
+    end
+    function _sret_col_sumsq(q::Matrix{ComplexF64}, V::Matrix{ComplexF64})
+        k = size(q, 2)
+        z = sum(c -> _sret_col_dot(V, q, c), 1:k)
+        return 1 - abs2(z) / k^2
+    end
+    V_ro = ComplexF64[1 0; 0 1]
+    Q_ro = ComplexF64[0.6 + 0.2im 0.1 - 0.3im; -0.2 + 0.4im 0.8 - 0.1im]
+    dQ_ro = zero(Q_ro)
+    dQ_const = zero(Q_ro)
+    let V = V_ro
+        f_sret_ro(q) = _sret_col_sumsq(q, V)
+        autodiff(set_runtime_activity(Reverse), f_sret_ro, Active, Duplicated(Q_ro, dQ_ro))
+        autodiff(set_runtime_activity(Reverse), Const(f_sret_ro), Active, Duplicated(Q_ro, dQ_const))
+        @test dQ_ro ≈ dQ_const
+
+        # Readonly closure that calls an `sret`-returning callee and mutates a separate argument.
+        @noinline function _mut_out!(out::Vector{Float64}, z::ComplexF64)
+            out[1] += real(z)
+            return nothing
+        end
+        function f_sret_mut_arg!(out, q)
+            z = _sret_col_dot(V, q, 1) + _sret_col_dot(V, q, 2)
+            _mut_out!(out, z)
+            return nothing
+        end
+        out = [0.0]
+        dout = [1.0]
+        dQ_arg = zero(Q_ro)
+        dQ_arg_const = zero(Q_ro)
+        autodiff(set_runtime_activity(Reverse), f_sret_mut_arg!, Const, Duplicated(out, dout), Duplicated(Q_ro, dQ_arg))
+        out .= 0.0
+        dout .= 1.0
+        autodiff(set_runtime_activity(Reverse), Const(f_sret_mut_arg!), Const, Duplicated(out, dout), Duplicated(Q_ro, dQ_arg_const))
+        @test dQ_arg ≈ dQ_arg_const
+    end
+
+    # A multi-use `sret`-returning callee that DOES mutate a captured array must still throw.
+    @noinline function _sret_mut_col_dot(V::Matrix{ComplexF64}, q::Matrix{ComplexF64}, c::Int)
+        V[1, c] += q[1, c]
+        return V[1, c] * q[1, c]
+    end
+    V_mut = copy(V_ro)
+    let V = V_mut
+        f_sret_mut(q) = real(_sret_mut_col_dot(V, q, 1) + _sret_mut_col_dot(V, q, 2))
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(
+            set_runtime_activity(Reverse), f_sret_mut, Active, Duplicated(Q_ro, zero(Q_ro))
+        )
+    end
+    @test V_mut == V_ro
+
+    # A callee returning a captured array via `sret` whose result is then mutated must still throw.
+    @noinline _sret_return_pair(a::Vector{Float64}, b::Vector{Float64}) = (a, b)
+    a_esc = [2.0]
+    let a = a_esc
+        f_esc(z) = begin
+            p1, _ = _sret_return_pair(a, z)
+            p2, _ = _sret_return_pair(a, z)
+            p1[1] += z[1]
+            return p2[1]
+        end
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(
+            Reverse, f_esc, Active, Duplicated([3.0], [0.0])
+        )
+    end
+    @test a_esc == [2.0]
 end
 
 
@@ -730,4 +830,79 @@ end
     # `Tuple{Vararg{Any, N}} where N`. Such a value comes back boxed.
     @test Enzyme.Compiler.get_return_info(Tuple{Vararg{Any, N}} where {N}) == (Any, nothing, nothing)
     @test Enzyme.Compiler.get_return_info(Tuple{Vector{T}, T} where {T}) == (Any, nothing, nothing)
+end
+
+@testset "ReverseSplitWithPrimal non-concrete inferred return unboxing" begin
+    # Non-concrete inferred return (`Any`) returning a boxed concrete `Vector{Float64}`:
+    # `create_abi_wrapper` must keep the boxed `jl_value_t*` without attempting `convert(LLVMType, Vector{Float64})`.
+    f_vec(x) = Base.inferencebarrier(Float64[x[1]^2, x[2]^2, x[3]^2])
+
+    x = [2.0, 3.0, 4.0]
+    dx = zeros(3)
+    fwd1, rev1 = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_vec)},
+        Duplicated{Vector{Float64}},
+        Duplicated{Vector{Float64}},
+    )
+    tape1, primal1, shadow1 = fwd1(Const(f_vec), Duplicated(x, dx))
+    @test primal1 == [4.0, 9.0, 16.0]
+    shadow1 .= [1.0, 2.0, 3.0]
+    rev1(Const(f_vec), Duplicated(x, dx), tape1)
+    @test dx ≈ [4.0, 12.0, 24.0]
+
+    dx1, dx2 = zeros(3), zeros(3)
+    fwd2, rev2 = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    tape2, primal2, shadow2 = fwd2(Const(f_vec), BatchDuplicated(x, (dx1, dx2)))
+    @test primal2 == [4.0, 9.0, 16.0]
+    shadow2[1] .= [1.0, 0.0, 0.0]
+    shadow2[2] .= [0.0, 1.0, 1.0]
+    rev2(Const(f_vec), BatchDuplicated(x, (dx1, dx2)), tape2)
+    @test dx1 ≈ [4.0, 0.0, 0.0]
+    @test dx2 ≈ [0.0, 6.0, 8.0]
+
+    # Non-concrete Union return returning a boxed concrete `Vector{Float64}`
+    @noinline function f_union_vec(z::Vector{Float64}, flag::Bool)
+        return flag ? Float64[z[1]^2, z[2]^2, z[3]^2] : Int[1, 2, 3]
+    end
+    dx_u1, dx_u2 = zeros(3), zeros(3)
+    fwd_u, rev_u = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_union_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+        Const{Bool},
+    )
+    tape_u, primal_u, shadow_u = fwd_u(Const(f_union_vec), BatchDuplicated(x, (dx_u1, dx_u2)), Const(true))
+    @test primal_u == [4.0, 9.0, 16.0]
+    shadow_u[1] .= [1.0, 0.0, 0.0]
+    shadow_u[2] .= [0.0, 1.0, 1.0]
+    rev_u(Const(f_union_vec), BatchDuplicated(x, (dx_u1, dx_u2)), Const(true), tape_u)
+    @test dx_u1 ≈ [4.0, 0.0, 0.0]
+    @test dx_u2 ≈ [0.0, 6.0, 8.0]
+
+    # Non-concrete inferred return (`Any`) returning an unboxed concrete aggregate
+    # with width > 1: each shadow lane `pv` must be unboxed independently without
+    # clobbering `eval`.
+    @noinline f_any_unboxed(z::Vector{Float64}) = Base.inferencebarrier((Float64[z[1]^2, z[2]^2], z[3]^2))
+    dx_s1, dx_s2 = zeros(3), zeros(3)
+    fwd_s, rev_s = autodiff_thunk(
+        ReverseSplitWithPrimal,
+        Const{typeof(f_any_unboxed)},
+        BatchDuplicated{Tuple{Vector{Float64}, Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    tape_s, primal_s, shadow_s = fwd_s(Const(f_any_unboxed), BatchDuplicated(x, (dx_s1, dx_s2)))
+    @test primal_s == ([4.0, 9.0], 16.0)
+    @test length(shadow_s) == 2
+    shadow_s[1][1] .= [1.0, 0.0]
+    shadow_s[2][1] .= [0.0, 2.0]
+    rev_s(Const(f_any_unboxed), BatchDuplicated(x, (dx_s1, dx_s2)), tape_s)
+    @test dx_s1 ≈ [4.0, 0.0, 0.0]
+    @test dx_s2 ≈ [0.0, 12.0, 0.0]
 end

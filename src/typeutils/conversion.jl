@@ -23,7 +23,10 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         if 10 <= addrspace <= 12
             return Any, true
         elseif LLVM.isopaque(Type)
-            return Core.LLVMPtr{Cvoid, Int(addrspace)}, false
+            # An opaque pointer in a tape may point to active cached values, so do
+            # not represent it as `Core.LLVMPtr{Cvoid}` (which activity analysis
+            # treats as guaranteed constant; Enzyme.jl#4330).
+            return Core.LLVMPtr{Any, Int(addrspace)}, false
         else
             e = Type.element_type
             if e isa LLVM.FunctionType
@@ -38,7 +41,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, T}
         if sub
-            return NamedTuple{ntuple(Core.Symbol, Val(len)), Tup}, false
+            return NamedTuple{Enzyme.ntuple_val(Core.Symbol, Val(Int(len))), Tup}, false
         else
             return Tup, false
         end
@@ -48,7 +51,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
         len = Type.length
         Tup = NTuple{len, Core.VecElement{T}}
         if sub
-            return NamedTuple{ntuple(Core.Symbol, Val(len)), Tup}, false
+            return NamedTuple{Enzyme.ntuple_val(Core.Symbol, Val(Int(len))), Tup}, false
         else
             return Tup, false
         end
@@ -99,7 +102,7 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
     error("Can't construct tape type for $(string(Type))")
 end
 
-function tape_type(@nospecialize(LLVMType::LLVM.LLVMType))
+function tape_type(@nospecialize(LLVMType::LLVM.LLVMType))::DataType
     TT, isAny = to_tape_type(LLVMType)
     if isAny
         return AnonymousStruct(Tuple{Any})

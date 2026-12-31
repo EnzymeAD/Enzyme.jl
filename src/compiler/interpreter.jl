@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive
+import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..method_tables
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -59,13 +59,94 @@ end
     $(Expr(:meta, :generated, rule_backedge_holder_generator))
 end
 
+# Concrete wrapper around an arbitrary `Core.Compiler.MethodTableView` so
+# `EnzymeInterpreter{T}` stays a single non-MT-parameterized type (avoiding
+# duplicate `Core.Compiler` / `Enzyme.Compiler` specializations per backend
+# method-table view) while giving `Core.Compiler.findall` and `findsup` concrete
+# return types. Without this, having >4 `MethodTableView` subtypes loaded (e.g.
+# `GPUCompiler.MethodTableStack`, `CompilerCaching.StackedMethodTable`) causes
+# `findall(sig, method_table(interp))` inside `Core.Compiler.find_union_split_method_matches`
+# to infer as `Any`, turning `1:length(thismatches)` into `(:)(::Int, ::Real)` ->
+# `promote` -> `Base.sametype_error` -> `Base.show(::IO, ::Type)` and invalidating
+# `Core.Compiler` + `EnzymeInterpreter` on any `Base.show(::IO, ::Type{T})` definition.
+struct EnzymeMethodTableView <: Core.Compiler.MethodTableView
+    table::Core.Compiler.MethodTableView
+end
+EnzymeMethodTableView(view::EnzymeMethodTableView) = view
+
+Core.Compiler.isoverlayed(view::EnzymeMethodTableView)::Bool =
+    Core.Compiler.isoverlayed(view.table)::Bool
+
+@static if VERSION >= v"1.14.0-DEV.3088"
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+            include_ambiguous::Bool = false,
+        )::Union{Nothing, Core.Compiler.MethodLookupResult}
+        return Core.Compiler.findall(sig, view.table; limit, include_ambiguous)::Union{Nothing, Core.Compiler.MethodLookupResult}
+    end
+elseif HAS_INTEGRATED_CACHE
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+        )::Union{Nothing, Core.Compiler.MethodLookupResult}
+        return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodLookupResult}
+    end
+else
+    function Core.Compiler.findall(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView;
+            limit::Int = -1,
+        )::Union{Nothing, Core.Compiler.MethodMatchResult}
+        return Core.Compiler.findall(sig, view.table; limit)::Union{Nothing, Core.Compiler.MethodMatchResult}
+    end
+end
+
+@static if HAS_INTEGRATED_CACHE
+    function Core.Compiler.findsup(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView,
+        )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
+        return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange}
+    end
+else
+    function Core.Compiler.findsup(
+            @nospecialize(sig::Type),
+            view::EnzymeMethodTableView,
+        )::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
+        return Core.Compiler.findsup(sig, view.table)::Tuple{Union{Core.MethodMatch, Nothing}, Core.Compiler.WorldRange, Bool}
+    end
+end
+
+method_tables(view::EnzymeMethodTableView) = method_tables(view.table)
+@inline Enzyme.has_method(@nospecialize(sig::Type), world::UInt, view::EnzymeMethodTableView) =
+    Enzyme.has_method(sig, world, view.table)
+@inline Enzyme.lookup_world(
+    @nospecialize(sig::Type),
+    world::UInt,
+    view::EnzymeMethodTableView,
+    min_world::Ref{UInt},
+    max_world::Ref{UInt},
+) = Enzyme.lookup_world(sig, world, view.table, min_world, max_world)
+
+@static if isdefined(GPUCompiler, :method_table_view_world)
+    GPUCompiler.method_table_view_world(view::EnzymeMethodTableView) =
+        GPUCompiler.method_table_view_world(view.table)
+end
+@static if isdefined(GPUCompiler, :overlay_tables)
+    GPUCompiler.overlay_tables(view::EnzymeMethodTableView) =
+        GPUCompiler.overlay_tables(view.table)
+end
+
 struct EnzymeInterpreter{T} <: AbstractInterpreter
     @static if HAS_INTEGRATED_CACHE
         token::Any
     else
         code_cache::CodeCache
     end
-    method_table::Core.Compiler.MethodTableView
+    method_table::EnzymeMethodTableView
 
     # Cache of inference results for this particular interpreter
     local_cache::@static if isdefined(Core.Compiler, :InferenceCache)
@@ -208,6 +289,7 @@ function EnzymeInterpreter(
     elseif mt isa Core.MethodTable
         mt = Core.Compiler.OverlayMethodTable(world, mt)
     end
+    mt = EnzymeMethodTableView(mt)
 
     return EnzymeInterpreter(
         cache_or_token,
@@ -271,7 +353,7 @@ function EnzymeInterpreter(
     )
     return EnzymeInterpreter(
         cache_or_token,
-        mt,
+        EnzymeMethodTableView(mt),
         local_cache,
         world,
         inf_params,
@@ -333,7 +415,7 @@ end
 function is_alwaysinline_func(@nospecialize(TT))::Bool
     isa(TT, DataType) || return false
     @static if VERSION ≥ v"1.11-"
-        if TT.parameters[1] == typeof(Core.memoryref)
+        if !isempty(TT.parameters) && TT.parameters[1] === typeof(Core.memoryref)
             return true
         end
     end
@@ -406,21 +488,6 @@ if VERSION >= v"1.12.0-DEV.1531"
         Core.Compiler.add_edges!(edges, info.info)
 end
 
-struct AlwaysInlineCallInfo <: CallInfo
-    info::CallInfo # wrapped call
-    tt::Any # ::Type
-    AlwaysInlineCallInfo(@nospecialize(info::CallInfo), @nospecialize(tt)) = new(info, tt)
-end
-Core.Compiler.nsplit_impl(info::AlwaysInlineCallInfo) = Core.Compiler.nsplit(info.info)
-Core.Compiler.getsplit_impl(info::AlwaysInlineCallInfo, idx::Int) =
-    Core.Compiler.getsplit(info.info, idx)
-Core.Compiler.getresult_impl(info::AlwaysInlineCallInfo, idx::Int) =
-    Core.Compiler.getresult(info.info, idx)
-if VERSION >= v"1.12.0-DEV.1531"
-    Core.Compiler.add_edges_impl(edges::Vector{Any}, info::AlwaysInlineCallInfo) =
-        Core.Compiler.add_edges!(edges, info.info)
-end
-
 
 import .EnzymeRules: FwdConfig, RevConfig, Annotation
 using Core.Compiler: ArgInfo, StmtInfo, AbsIntState
@@ -432,9 +499,13 @@ Say how Enzyme handles a call of the signature `specTypes`, or `nothing` when
 it handles it like any other call:
 
 - `:primitive`: Enzyme differentiates the call itself (`is_primitive_func`).
-- `:alwaysinline`: the inliner must always inline it (`is_alwaysinline_func`).
 - `:inactive`, `:frule`, `:rrule`: the signature has a rule of that kind, and
   `interp` has that kind of rule enabled.
+
+Always-inlined functions (`is_alwaysinline_func`) return `nothing` here so they
+are never wrapped in `NoInlineCallInfo`; their inlining is ensured at the
+callee's cost-model / optimization step so the tree is retained under
+`may_discard_trees`.
 
 Every place that decides whether a call needs Enzyme's handling asks this, so
 that a call reaches the pipeline the same way whichever path inference took to
@@ -443,7 +514,7 @@ for `invoke(f, ci, args...)`.
 """
 function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecialize(specTypes))::Union{Nothing, Symbol}
     is_primitive_func(specTypes) && return :primitive
-    is_alwaysinline_func(specTypes) && return :alwaysinline
+    is_alwaysinline_func(specTypes) && return nothing
     method_table = Core.Compiler.method_table(interp)
     if interp.inactive_rules && cached_is_inactive(specTypes, interp.world, method_table)
         return :inactive
@@ -509,9 +580,7 @@ end
     callinfo = ret.info
 
     kind = enzyme_call_kind(interp, simplify_kw(atype))
-    if kind === :alwaysinline
-        callinfo = AlwaysInlineCallInfo(callinfo, atype)
-    elseif kind !== nothing
+    if kind !== nothing
         callinfo = NoInlineCallInfo(callinfo, atype, kind)
     end
     @static if VERSION ≥ v"1.11-"
@@ -596,8 +665,78 @@ const HAS_INVOKE_CI_LOWERING = VERSION >= v"1.13-"
         else
             CC.get_ci_mi(ci).specTypes
         end
-        kind = enzyme_call_kind(interp, simplify_kw(abi))
-        return kind !== nothing && kind !== :alwaysinline
+        return enzyme_call_kind(interp, simplify_kw(abi)) !== nothing
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    function force_inlineable(
+            mi::MethodInstance,
+            declared_inline::Bool,
+            declared_noinline::Bool,
+            @nospecialize(rt),
+        )
+        declared_noinline && return false
+        isa(mi.def, Method) || return false
+        sig = Base.unwrap_unionall(mi.specTypes)
+        (isa(sig, DataType) && sig.name === Tuple.name) || return false
+        is_alwaysinline_func(simplify_kw(sig)) || return false
+        (declared_inline || rt !== Union{}) || return false
+        return true
+    end
+
+    @static if isdefined(Core.Compiler, :compute_inlining_cost)
+        # Julia 1.13+: mark `is_alwaysinline_func` callees cheap during cost
+        # calculation so their IR is retained under `may_discard_trees` and
+        # inlined normally (preserving call-site guards and const-prop).
+        function Core.Compiler.inline_cost_model(
+                @nospecialize(interp::EnzymeInterpreter),
+                result::Core.Compiler.InferenceResult,
+                inline_flag::UInt8,
+                ir::Core.Compiler.IRCode,
+            )
+            if force_inlineable(
+                    result.linfo,
+                    inline_flag === Core.Compiler.SRC_FLAG_DECLARED_INLINE,
+                    inline_flag === Core.Compiler.SRC_FLAG_DECLARED_NOINLINE,
+                    Core.Compiler.widenslotwrapper(result.result),
+                )
+                return Core.Compiler.MIN_INLINE_COST
+            end
+            return @invoke Core.Compiler.inline_cost_model(
+                interp::AbstractInterpreter,
+                result::Core.Compiler.InferenceResult,
+                inline_flag::UInt8,
+                ir::Core.Compiler.IRCode,
+            )
+        end
+    else
+        # Julia 1.11-1.12: mark `is_alwaysinline_func` callees inlineable at
+        # optimization finish so `maybe_compress_codeinfo` retains their IR
+        # under `may_discard_trees` and the inliner inlines them normally.
+        function Core.Compiler.finish(
+                @nospecialize(interp::EnzymeInterpreter),
+                opt::Core.Compiler.OptimizationState,
+                ir::Core.Compiler.IRCode,
+                caller::Core.Compiler.InferenceResult,
+            )
+            ret = @invoke Core.Compiler.finish(
+                interp::AbstractInterpreter,
+                opt::Core.Compiler.OptimizationState,
+                ir::Core.Compiler.IRCode,
+                caller::Core.Compiler.InferenceResult,
+            )
+            src = opt.src
+            if src isa Core.CodeInfo && force_inlineable(
+                    opt.linfo,
+                    Core.Compiler.is_declared_inline(src),
+                    Core.Compiler.is_declared_noinline(src),
+                    Core.Compiler.widenslotwrapper(caller.result),
+                )
+                Core.Compiler.set_inlineable!(src, true)
+            end
+            return ret
+        end
     end
 end
 
@@ -647,9 +786,6 @@ let # overload `inlining_policy`
                     @safe_debug "Blocking inlining due to rrule" info.tt
                 end
                 return nothing
-            elseif info isa AlwaysInlineCallInfo
-                @safe_debug "Forcing inlining for primitive func" info.tt
-                return src
             end
             return @invoke Core.Compiler.inlining_policy($(args_ex.args...))
         end
@@ -668,10 +804,6 @@ let # overload `inlining_policy`
                 end
 
                 return false
-            elseif info isa AlwaysInlineCallInfo
-                @safe_debug "Forcing inlining for primitive func" info.tt
-
-                return true
             end
             return @invoke Core.Compiler.src_inlining_policy($(args_ex.args...))
         end
@@ -1211,6 +1343,8 @@ end
     return v
 end
 
+const LinearArrayOrSubArray = Union{Array, SubArray{<:Any, <:Any, <:Array, <:Any, true}}
+
 @inline function override_bc_mapreduceimpl(
         f, op, A::Base.AbstractArrayOrBroadcasted,
         ifirst::Integer, ilast::Integer, blksize::Int
@@ -1347,28 +1481,6 @@ end
 # `TypeError: typeassert expected InferenceState, got Nothing`
 # (broadcasting `g.(h.(x), k.(x))` where `k` calls `h`, e.g. in Comrade).
 # Julia 1.12 silently mislabelled the cycle instead.
-mutable struct SequentialEltypes
-    const state::NamedTuple
-    const args::Tuple
-    const eltypes::Vector{Any}
-    const ret::Any
-    pending::Any
-end
-
-function (se::SequentialEltypes)(interp, sv)
-    while true
-        isready(se.pending) || return false
-        push!(se.eltypes, se.pending[])
-        i = length(se.eltypes) + 1
-        if i > length(se.args)
-            se.ret[] = Iterators.TupleOrBottom(se.eltypes...)
-            return true
-        end
-        se.pending = ty_broadcast_getindex_eltype(se.state, se.args[i])
-    end
-    return
-end
-
 if VERSION < v"1.12"
     ## Computation of inferred result type, for empty and concretely inferred cases only
     ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted}) = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
@@ -1394,11 +1506,33 @@ if VERSION < v"1.12"
         return Base.promote_typejoin_union(widenconst(preprom.rt))
     end
 else
+    mutable struct SequentialEltypes
+        const state::NamedTuple
+        const args::Tuple
+        const eltypes::Vector{Any}
+        const ret::Core.Compiler.Future{Type}
+        pending::Core.Compiler.Future{Type}
+    end
+
+    function (se::SequentialEltypes)(interp, sv)
+        while true
+            isready(se.pending) || return false
+            push!(se.eltypes, se.pending[])
+            i = length(se.eltypes) + 1
+            if i > length(se.args)
+                se.ret[] = Iterators.TupleOrBottom(se.eltypes...)
+                return true
+            end
+            se.pending = ty_broadcast_getindex_eltype(se.state, se.args[i])
+        end
+        return
+    end
+
     ## Computation of inferred result type, for empty and concretely inferred cases only
     ty_broadcast_getindex_eltype(state::NamedTuple, bc::Type{<:Base.Broadcast.Broadcasted})::Core.Compiler.Future{Type} = ty_combine_eltypes(state, bc.parameters[3], (bc.parameters[4].parameters...,))
     ty_broadcast_getindex_eltype(state::NamedTuple, A)::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(eltype(A))  # Tuple, Array, etc.
 
-    ty_eltypes(state::NamedTuple, ::Tuple{})::Core.Compiler.Future{Type} = Tuple{}
+    ty_eltypes(state::NamedTuple, ::Tuple{})::Core.Compiler.Future{Type} = Core.Compiler.Future{Type}(Tuple{})
     function ty_eltypes(state::NamedTuple, t::Tuple)::Core.Compiler.Future{Type}
         (; interp, sv) = state
         se = SequentialEltypes(
@@ -1412,36 +1546,62 @@ else
         return se.ret
     end
 
+    struct CombineEltypesContinuation
+        ret::Core.Compiler.Future{Type}
+        preprom::Core.Compiler.Future{CallMeta}
+    end
+    function (cec::CombineEltypesContinuation)(interp, sv)
+        isready(cec.preprom) || return false
+        retty = widenconst(cec.preprom[].rt)
+        cec.ret[] = Base.promote_typejoin_union(retty)
+        return true
+    end
+
+    struct CombineEltypes
+        f::Any
+        ret::Core.Compiler.Future{Type}
+        argT::Core.Compiler.Future{Type}
+        max_methods::Int
+    end
+    function (ce::CombineEltypes)(interp, sv)
+        isready(ce.argT) || return false
+        argT = ce.argT[]
+        if argT === Union{}
+            ce.ret[] = Union{}
+            return true
+        end
+        params = (Base.unwrap_unionall(argT)::DataType).parameters::Core.SimpleVector
+        preprom = call_abstract_call(
+            interp,
+            ArgInfo(nothing, Any[ce.f, params...]),
+            StmtInfo(true, false),
+            nothing,
+            sv,
+            ce.max_methods,
+        )::Core.Compiler.Future{CallMeta}
+        cont = CombineEltypesContinuation(ce.ret, preprom)
+        cont(interp, sv) || push!(sv.tasks, cont)
+        return true
+    end
+
     # Inferred eltype of result of broadcast(f, args...)
     function ty_combine_eltypes(state::NamedTuple, f, args::Tuple)::Core.Compiler.Future{Type}
         (; interp, sv, max_methods) = state
         argT = ty_eltypes(state, args)
         ret = Core.Compiler.Future{Type}()
-        function finish_abstract_call(interp, sv)
-            isready(argT) || return false
-            if argT[] == Union{}
-                ret[] = Union{}
-                return true
-            end
-            preprom = call_abstract_call(
-                interp,
-                ArgInfo(nothing, Any[f, argT[].parameters...]),
-                StmtInfo(true, false),
-                nothing,
-                sv,
-                max_methods,
-            )
-            function continuation(interp, sv)
-                isready(preprom) || return false
-                retty = widenconst(preprom[].rt)
-                ret[] = Base.promote_typejoin_union(retty)
-                return true
-            end
-            continuation(interp, sv) || push!(sv.tasks, continuation)
-            return true
-        end
-        finish_abstract_call(interp, sv) || push!(sv.tasks, finish_abstract_call)
+        finish = CombineEltypes(f, ret, argT, max_methods)
+        finish(interp, sv) || push!(sv.tasks, finish)
         return ret
+    end
+
+    struct BroadcastRewriterContinuation
+        ret::Core.Compiler.Future{CallMeta}
+        retFuture::Core.Compiler.Future{CallMeta}
+    end
+    function (brc::BroadcastRewriterContinuation)(interp, sv)
+        isready(brc.retFuture) || return false
+        brc.ret[] = brc.retFuture[]
+        return true
     end
 
     struct broadcast_rewriter
@@ -1459,27 +1619,22 @@ else
         (; ret, ElType, fargs, argtypes, si, vtypes, max_methods, f, arginfo) = bcr
         isready(ElType) || return false
         ElType = ElType[]
-        local retFuture
-        if ElType !== Union{} && Base.isconcretetype(ElType)
+        retFuture = if ElType !== Union{} && Base.isconcretetype(ElType)
             fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
             arginfo2 = ArgInfo(
                 fargs isa Nothing ? nothing : [:(fn2), fargs[2:end]...],
                 [Core.Const(fn2), argtypes[2:end]...],
             )
-            retFuture = invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
+            invoke_abstract_call_known(interp, fn2, arginfo2, si, vtypes, sv, max_methods)
         else
-            if interp.handler != nothing
+            if interp.handler !== nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
             end
-            retFuture = invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
-        end
+            invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
+        end::Core.Compiler.Future{CallMeta}
 
-        function continuation(interp, sv)
-            isready(retFuture) || return false
-            ret[] = retFuture[]
-            return true
-        end
-        continuation(interp, sv) || push!(sv.tasks, continuation)
+        cont = BroadcastRewriterContinuation(ret, retFuture)
+        cont(interp, sv) || push!(sv.tasks, cont)
         return true
     end
 end
@@ -1641,7 +1796,7 @@ function enzyme_abstract_call_known(
         end
 
         if f === Base.mapreduce_impl &&  length(argtypes) == 7
-            if widenconst(argtypes[4]) <: Array &&
+            if widenconst(argtypes[4]) <: LinearArrayOrSubArray &&
                     widenconst(argtypes[5]) <: Integer &&
                     widenconst(argtypes[6]) <: Integer &&
                     widenconst(argtypes[7]) <: Int
@@ -1657,7 +1812,7 @@ function enzyme_abstract_call_known(
 
         if f === Base._mapreduce &&  length(argtypes) == 5
             if widenconst(argtypes[4]) <: Base.IndexLinear &&
-                    widenconst(argtypes[5]) <: Array
+                    widenconst(argtypes[5]) <: LinearArrayOrSubArray
                 arginfo2 = ArgInfo(
                     fargs isa Nothing ? nothing :
                         [:(Enzyme.Compiler.Interpreter.override_bc_mapreduce), fargs[2:end]...],
@@ -1674,7 +1829,8 @@ function enzyme_abstract_call_known(
 
 
             if widenconst(argtypes[3]) <: Base._InitialValue &&
-                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} && ndims(bcty) >= 2 &&
+                    bcty <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle} &&
+                    (ndims(bcty)::Int >= 2) &&
                     bc_or_array_or_number_ty(bcty, false) && has_array(bcty, false)
 
                 arginfo2 = ArgInfo(
@@ -1735,7 +1891,7 @@ function enzyme_abstract_call_known(
             end
         end
     end
-    if interp.handler != nothing
+    if interp.handler !== nothing
         return interp.handler(interp, f, arginfo, si, sv, max_methods)
     end
 

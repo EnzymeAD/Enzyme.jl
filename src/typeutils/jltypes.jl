@@ -12,51 +12,330 @@ else
 end
 
 """
-    mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref)
+    all_fields_initialized(T) -> Bool
+
+Return `true` when every field of the concrete `DataType` `T` (including fields
+of any inline non-primitive field types) is guaranteed to be initialized on any
+constructed instance of `T`, so tracked pointer fields cannot be `#undef` (null).
+"""
+function all_fields_initialized(@nospecialize(T::Type))::Bool
+    T isa DataType && Base.isconcretetype(T) || return false
+    Base.issingletontype(T) && return true
+    @static if VERSION >= v"1.11"
+        T <: GenericMemory && return false
+    end
+    fieldcount(T) > 0 || return false
+    T.name.n_uninitialized == 0 || return false
+    for i in 1:fieldcount(T)
+        ft = fieldtype(T, i)
+        if Base.allocatedinline(ft) && !Base.isprimitivetype(ft)
+            all_fields_initialized(ft) || return false
+        end
+    end
+    return true
+end
+
+function load_is_nonnull_field(inst::LLVM.LoadInst, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    larg, _ = get_base_and_offset(inst.operands[1])
+    if isa(larg, LLVM.Argument)
+        fn = larg.parent
+        for (idx, param) in enumerate(fn.parameters)
+            param == larg || continue
+            for attr in collect(fn.parameter_attributes[idx])
+                if attr isa LLVM.StringAttribute && attr.kind == "enzymejl_rooted_typ"
+                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
+                    RT = Base.unsafe_pointer_to_objref(ptr)
+                    return RT isa DataType && !Base.issingletontype(RT) && all_fields_initialized(RT)
+                end
+            end
+            break
+        end
+    elseif !(
+            (isa(larg, LLVM.LoadInst) || isa(larg, LLVM.ExtractValueInst)) &&
+                larg.value_type isa LLVM.PointerType && larg.value_type.addrspace == Tracked
+        )
+        return false
+    end
+    legal, parent_typ, pbyref = abs_typeof(larg, enzyme_ctx)
+    legal || return false
+    (pbyref === GPUCompiler.MUT_REF || pbyref === GPUCompiler.BITS_REF) || return false
+    parent_typ isa DataType && !Base.issingletontype(parent_typ) || return false
+    (!Base.ismutabletype(parent_typ) || (VERSION >= v"1.11" && parent_typ <: Array)) || return false
+    return all_fields_initialized(parent_typ)
+end
+
+function extractvalue_is_nonnull_field(
+        inst::LLVM.ExtractValueInst,
+        enzyme_ctx::Union{EnzymeContext, Nothing},
+    )::Bool
+    agg = inst.operands[1]
+    if isa(agg, LLVM.ExtractValueInst)
+        extractvalue_is_nonnull_field(agg, enzyme_ctx) || return false
+    elseif isa(agg, LLVM.LoadInst)
+        load_is_nonnull_field(agg, enzyme_ctx) || return false
+    elseif !isa(agg, LLVM.Argument)
+        return false
+    end
+    legal, parent_typ, pbyref = abs_typeof(agg, enzyme_ctx)
+    legal || return false
+    pbyref === GPUCompiler.BITS_VALUE || return false
+    parent_typ isa DataType && !Base.issingletontype(parent_typ) || return false
+    !Base.ismutabletype(parent_typ) || return false
+    return all_fields_initialized(parent_typ)
+end
+
+function has_deref_assume_in_bb(inst::LLVM.ExtractValueInst, bb::LLVM.BasicBlock)::Bool
+    assume_intr = LLVM.Intrinsic("llvm.assume")
+    for u in inst.users
+        isa(u, LLVM.CallInst) || continue
+        u.parent == bb || continue
+        cf = u.called_function
+        cf !== nothing && cf.intrinsic == assume_intr || continue
+        for b in u.operand_bundles
+            if b.tag == "dereferenceable"
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function collect_load_blocks(root::LLVM.Value)::Set{LLVM.BasicBlock}
+    bbs = Set{LLVM.BasicBlock}()
+    visited = Set{LLVM.Value}()
+    wl = LLVM.Value[root]
+    while !isempty(wl)
+        v = pop!(wl)
+        v in visited && continue
+        push!(visited, v)
+        for u in v.users
+            if isa(u, LLVM.LoadInst)
+                push!(bbs, u.parent)
+            elseif isa(u, LLVM.AddrSpaceCastInst) || isa(u, LLVM.BitCastInst) || isa(u, LLVM.GetElementPtrInst)
+                push!(wl, u)
+            end
+        end
+    end
+    return bbs
+end
+
+function find_loop_preheaders(fn::LLVM.Function)
+    entry = fn.entry
+    preds = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
+    state = Dict{LLVM.BasicBlock, UInt8}()
+    backedges = Tuple{LLVM.BasicBlock, LLVM.BasicBlock}[]
+    stack = Tuple{LLVM.BasicBlock, Int, Vector{LLVM.BasicBlock}}[]
+    state[entry] = 0x01
+    preds[entry] = LLVM.BasicBlock[]
+    entry_succs = entry.terminator === nothing ? LLVM.BasicBlock[] : collect(LLVM.BasicBlock, entry.successors)
+    push!(stack, (entry, 1, entry_succs))
+    while !isempty(stack)
+        bb, idx, succs = stack[end]
+        if idx <= length(succs)
+            stack[end] = (bb, idx + 1, succs)
+            s = succs[idx]
+            push!(get!(Vector{LLVM.BasicBlock}, preds, s), bb)
+            st = get(state, s, 0x00)
+            if st == 0x00
+                state[s] = 0x01
+                s_succs = s.terminator === nothing ? LLVM.BasicBlock[] : collect(LLVM.BasicBlock, s.successors)
+                push!(stack, (s, 1, s_succs))
+            elseif st == 0x01
+                push!(backedges, (bb, s))
+            end
+        else
+            state[bb] = 0x02
+            pop!(stack)
+        end
+    end
+
+    loops = Dict{LLVM.BasicBlock, Set{LLVM.BasicBlock}}()
+    for (latch, header) in backedges
+        body = get!(Set{LLVM.BasicBlock}, loops, header)
+        push!(body, header)
+        if !(latch in body)
+            push!(body, latch)
+            wl = LLVM.BasicBlock[latch]
+            while !isempty(wl)
+                cur = pop!(wl)
+                for p in get(preds, cur, LLVM.BasicBlock[])
+                    if !(p in body)
+                        push!(body, p)
+                        push!(wl, p)
+                    end
+                end
+            end
+        end
+    end
+
+    result = Tuple{Set{LLVM.BasicBlock}, Vector{LLVM.BasicBlock}}[]
+    for (header, body) in loops
+        preheaders = LLVM.BasicBlock[]
+        seen_p = Set{LLVM.BasicBlock}()
+        for p in get(preds, header, LLVM.BasicBlock[])
+            (p in body || p in seen_p) && continue
+            term = p.terminator
+            (isa(term, LLVM.BrInst) || isa(term, LLVM.SwitchInst)) || continue
+            push!(seen_p, p)
+            push!(preheaders, p)
+        end
+        if !isempty(preheaders)
+            push!(result, (body, preheaders))
+        end
+    end
+    return result
+end
+
+"""
+    emit_deref_assume!(bb::LLVM.BasicBlock, inst::LLVM.ExtractValueInst, size::Int, align::Int)
+
+Emit an `llvm.assume` with `nonnull`, `dereferenceable`, and `align` operand
+bundles right before `bb.terminator` for a tracked heap-object pointer `inst`
+extracted in the entry block from a fully initialized immutable aggregate (e.g.,
+a by-value closure parameter after `lower_convention` inlines its wrapper).
+Unlike `LLVM.LoadInst`, `extractvalue` cannot carry `!dereferenceable` metadata,
+and LLVM's `willNotFreeBetween` only propagates `"dereferenceable"` assume
+bundles when there are no intervening fences/safepoints/backedges, so placing
+the assumption at loop preheaders lets LICM speculate loads (such as an array's
+`Memory` pointer) past bounds checks.
+"""
+function emit_deref_assume!(bb::LLVM.BasicBlock, inst::LLVM.ExtractValueInst, size::Int, align::Int)::Bool
+    has_deref_assume_in_bb(inst, bb) && return false
+    term = bb.terminator
+    term === nothing && return false
+    mod = bb.parent.parent
+    assume_fn = LLVM.Function(mod, LLVM.Intrinsic("llvm.assume"))
+    bundles = LLVM.OperandBundle[
+        LLVM.OperandBundle("nonnull", LLVM.Value[inst]),
+        LLVM.OperandBundle("dereferenceable", LLVM.Value[inst, LLVM.ConstantInt(Int64(size))]),
+    ]
+    if align > 1
+        push!(bundles, LLVM.OperandBundle("align", LLVM.Value[inst, LLVM.ConstantInt(Int64(align))]))
+    end
+    @dispose B = IRBuilder() begin
+        position!(B, LLVM.before(term))
+        call!(B, assume_fn.function_type, assume_fn, LLVM.Value[LLVM.ConstantInt(LLVM.Int1Type(), 1)], bundles)
+    end
+    return true
+end
+
+"""
+    mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref, enzyme_ctx = nothing)
 
 Julia only marks a loaded pointer to a heap object as `dereferenceable` when
-it comes from a mutable struct's field; a field of an immutable struct gets no
+it comes from a mutable struct's field; a field of an immutable struct (or a
+split-roots parameter on Julia 1.12+, or a load recreated by GVN PRE) gets no
 such metadata. Enzyme's `abs_typeof` knows the exact Julia type of the loaded
 value, so if `inst` loads a tracked pointer to an object of the concrete type
-`source_typ` (`byref == MUT_REF`), mark it `dereferenceable_or_null` for that
-type's size, as Julia's codegen does in the mutable case. Whether it is also
-non-null is left to Julia's own `nonnull`, which it emits exactly when the
-field cannot be `#undef`; with both, LLVM may speculate loads through the
-pointer, which lets LICM hoist e.g. an array's `Memory` pointer out of loops
-it is not guaranteed to be loaded in, where Enzyme otherwise has to cache it
-per iteration.
+`source_typ` (`byref == MUT_REF`), mark it `dereferenceable` (plus `nonnull`)
+when the source field is guaranteed initialized, or `dereferenceable_or_null`
+otherwise. With both `nonnull` and `dereferenceable`, LLVM may speculate loads
+through the pointer, letting LICM hoist e.g. an array's `Memory` pointer out of
+loops where Enzyme otherwise has to cache it per iteration.
 """
-function mark_load_dereferenceable!(inst::LLVM.LoadInst, @nospecialize(source_typ), byref)::Bool
-    byref == GPUCompiler.MUT_REF || return false
+function mark_load_dereferenceable!(
+        inst::LLVM.LoadInst,
+        @nospecialize(source_typ),
+        byref,
+        enzyme_ctx::Union{EnzymeContext, Nothing} = nothing,
+    )::Bool
+    byref === GPUCompiler.MUT_REF || return false
     ty = inst.value_type
     (isa(ty, LLVM.PointerType) && ty.addrspace == Tracked) || return false
     (source_typ isa DataType && isconcretetype(source_typ) && !Base.issingletontype(source_typ)) || return false
     source_typ.layout == C_NULL && return false
     size = datatype_layoutsize(source_typ)
     size > 0 || return false
-    inst.metadata["dereferenceable_or_null"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
-    return true
+    align = Base.datatype_alignment(source_typ)
+    md = inst.metadata
+    is_nonnull = haskey(md, "nonnull") || load_is_nonnull_field(inst, enzyme_ctx)
+    changed = false
+    if align > 1 && !haskey(md, "align")
+        md["align"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(align)))])
+        changed = true
+    end
+    if is_nonnull
+        if !haskey(md, "nonnull")
+            md["nonnull"] = MDNode(LLVM.Metadata[])
+            changed = true
+        end
+        if !haskey(md, "dereferenceable")
+            if haskey(md, "dereferenceable_or_null")
+                delete!(md, "dereferenceable_or_null")
+            end
+            md["dereferenceable"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
+            changed = true
+        end
+    elseif !haskey(md, "dereferenceable") && !haskey(md, "dereferenceable_or_null")
+        md["dereferenceable_or_null"] = MDNode(LLVM.Metadata[LLVM.Metadata(LLVM.ConstantInt(Int64(size)))])
+        changed = true
+    end
+    return changed
 end
 
 """
     mark_loads_dereferenceable!(fn::LLVM.Function, enzyme_ctx)::Bool
 
 Apply `mark_load_dereferenceable!` to every load of a tracked pointer in `fn`
-whose Julia type `abs_typeof` can determine. Runs as a pass right before the
-loop passes of the early pipeline, since earlier passes recreate such loads
-without their metadata.
+whose Julia type `abs_typeof` can determine, and emit preheader `llvm.assume`
+dereferenceability bundles (via `emit_deref_assume!`) for tracked heap pointers
+extracted by value in the entry block and loaded inside loops. Runs as a pass
+right before the loop passes of the early pipeline, since earlier passes
+recreate loads without their metadata or SROA-forward them to `extractvalue`.
 """
 function mark_loads_dereferenceable!(fn::LLVM.Function, enzyme_ctx::Union{EnzymeContext, Nothing})
+    isempty(fn.blocks) && return false
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    entry_bb = fn.entry
     changed = false
+    ev_candidates = Tuple{LLVM.ExtractValueInst, Int, Int, Set{LLVM.BasicBlock}}[]
     for bb in fn.blocks, inst in bb.instructions
-        isa(inst, LLVM.LoadInst) || continue
-        inst.value_type == T_prjlvalue || continue
-        (haskey(inst.metadata, "dereferenceable") || haskey(inst.metadata, "dereferenceable_or_null")) && continue
-        legal, source_typ, byref = abs_typeof(inst, enzyme_ctx)
-        legal || continue
-        changed |= mark_load_dereferenceable!(inst, source_typ, byref)
+        if isa(inst, LLVM.LoadInst)
+            inst.value_type == T_prjlvalue || continue
+            (haskey(inst.metadata, "dereferenceable") && haskey(inst.metadata, "nonnull") && haskey(inst.metadata, "align")) && continue
+            legal, source_typ, byref = abs_typeof(inst, enzyme_ctx)
+            legal || continue
+            changed |= mark_load_dereferenceable!(inst, source_typ, byref, enzyme_ctx)
+        elseif isa(inst, LLVM.ExtractValueInst) && bb == entry_bb
+            inst.value_type == T_prjlvalue || continue
+            isempty(inst.uses) && continue
+            legal, source_typ, byref = abs_typeof(inst, enzyme_ctx)
+            legal && byref === GPUCompiler.MUT_REF || continue
+            (source_typ isa DataType && isconcretetype(source_typ) && !Base.issingletontype(source_typ)) || continue
+            source_typ.layout == C_NULL && continue
+            size = datatype_layoutsize(source_typ)
+            size > 0 || continue
+            extractvalue_is_nonnull_field(inst, enzyme_ctx) || continue
+            load_bbs = collect_load_blocks(inst)
+            isempty(load_bbs) && continue
+            push!(ev_candidates, (inst, size, Base.datatype_alignment(source_typ), load_bbs))
+        end
+    end
+    if !isempty(ev_candidates)
+        loops = find_loop_preheaders(fn)
+        if !isempty(loops)
+            for (inst, size, align, load_bbs) in ev_candidates
+                target_bbs = Set{LLVM.BasicBlock}()
+                for (body, preheaders) in loops
+                    in_loop = false
+                    for lb in load_bbs
+                        if lb in body
+                            in_loop = true
+                            break
+                        end
+                    end
+                    if in_loop
+                        for p in preheaders
+                            push!(target_bbs, p)
+                        end
+                    end
+                end
+                for p in target_bbs
+                    changed |= emit_deref_assume!(p, inst, size, align)
+                end
+            end
+        end
     end
     return changed
 end
@@ -131,7 +410,7 @@ function non_rooted_types(@nospecialize(typ::DataType))
                 continue
             end
             if !(styp isa DataType)
-                throw(AssertionError("Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
+                throw(AssertionError(lazy"Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
             end
 
             if fieldcount(styp) == 0
@@ -181,7 +460,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
                 continue
             end
             if !(styp isa DataType)
-                throw(AssertionError("Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
+                throw(AssertionError(lazy"Non inner datatype: styp=$styp cur=$cur, typ=$typ lRT=$(string(lRT))"))
             end
             push!(next, (styp, false))
         end
@@ -193,7 +472,7 @@ function equivalent_rooted_type(@nospecialize(typ::DataType))
 
     @assert length(inners) == tracked.count
 
-    res = NamedTuple{ntuple(Symbol, Val(Int(tracked.count))), Tuple{inners...}}
+    res = NamedTuple{Enzyme.ntuple_val(Symbol, Val(Int(tracked.count))), Tuple{inners...}}
     res2 = AnyArray(Int(tracked.count))
 
     @assert convert(LLVMType, res2) == convert(LLVMType, res)
@@ -214,16 +493,48 @@ end
 
 struct RemovedParam end
 
-function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nospecialize(rooted_typ::Union{Nothing, Type}), source_i::Int, orig_i::Int, arg_jl_i::Int, codegen_i::Int, last_cc, parmsRemoved, @nospecialize(source_sig::Type))
+struct ClassifiedCodegen
+    typ::LLVM.LLVMType
+    i::Int
+end
+
+struct ClassifiedArg
+    cc::Union{GPUCompiler.ArgumentCC, DataType}
+    typ::Type
+    arg_i::Int
+    codegen::Union{Nothing, ClassifiedCodegen}
+    rooted_typ::Union{Nothing, Type}
+    rooted_arg_i::Union{Nothing, Int}
+    rooted_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType}
+    arg_jl_i::Int
+end
+
+function handle_param(
+        args::Vector{ClassifiedArg},
+        codegen_types::LLVM.FunctionTypeParameterSet,
+        @nospecialize(source_typ::Type),
+        @nospecialize(rooted_typ::Union{Nothing, Type}),
+        source_i::Int,
+        orig_i::Int,
+        arg_jl_i::Int,
+        codegen_i::Int,
+        last_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType},
+        parmsRemoved::Vector{UInt64},
+        @nospecialize(source_sig::Type),
+    )::Tuple{Int, Int, Union{GPUCompiler.ArgumentCC, DataType}}
     if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
         push!(
-            args, (
-                cc = GPUCompiler.GHOST, typ = source_typ, arg_i = source_i,
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
-            )
+            args,
+            ClassifiedArg(
+                GPUCompiler.GHOST,
+                source_typ,
+                source_i,
+                nothing,
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
+            ),
         )
         last_cc = GPUCompiler.GHOST
         return (orig_i, codegen_i, last_cc)
@@ -231,13 +542,17 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
 
     if in(orig_i - 1, parmsRemoved)
         push!(
-            args, (
-                cc = RemovedParam, typ = source_typ, arg_i = source_i,
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
-            )
+            args,
+            ClassifiedArg(
+                RemovedParam,
+                source_typ,
+                source_i,
+                nothing,
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
+            ),
         )
         orig_i += 1
         last_cc = RemovedParam
@@ -245,7 +560,7 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
     end
 
     if codegen_i > length(codegen_types)
-        throw(AssertionError("codegen_i=$codegen_i > length(codegen_types)=$(length(codegen_types)) orig_i=$orig_i, last_cc=$last_cc source_typ=$source_typ rooted_typ=$rooted_typ arg_jl_i=$arg_jl_i parmsRemoved=$parmsRemoved"))
+        throw(AssertionError(lazy"codegen_i=$codegen_i > length(codegen_types)=$(length(codegen_types)) orig_i=$orig_i, last_cc=$last_cc source_typ=$source_typ rooted_typ=$rooted_typ arg_jl_i=$arg_jl_i parmsRemoved=$parmsRemoved"))
     end
 
     codegen_typ = codegen_types[codegen_i]
@@ -258,15 +573,15 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
             @assert llvm_source_typ == codegen_typ
             push!(
                 args,
-                (
-                    cc = GPUCompiler.BITS_VALUE,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.BITS_VALUE,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             # - boxed values
@@ -274,19 +589,19 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
             last_cc = GPUCompiler.BITS_VALUE
         elseif llvm_source_typ isa LLVM.PointerType
             if llvm_source_typ != codegen_typ
-                throw(AssertionError("Mismatch codegen type llvm_source_typ=$(string(llvm_source_typ)) codegen_typ=$(string(codegen_typ)) source_i=$source_i source_sig=$source_sig, source_typ=$source_typ, codegen_i=$codegen_i, codegen_types=$(string(codegen_types))"))
+                throw(AssertionError(lazy"Mismatch codegen type llvm_source_typ=$(string(llvm_source_typ)) codegen_typ=$(string(codegen_typ)) source_i=$source_i source_sig=$source_sig, source_typ=$source_typ, codegen_i=$codegen_i, codegen_types=$(string(codegen_types))"))
             end
             push!(
                 args,
-                (
-                    cc = GPUCompiler.MUT_REF,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.MUT_REF,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             # - references to aggregates
@@ -295,15 +610,15 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
             @assert llvm_source_typ != codegen_typ
             push!(
                 args,
-                (
-                    cc = GPUCompiler.BITS_REF,
-                    typ = source_typ,
-                    arg_i = source_i,
-                    codegen = (typ = codegen_typ, i = codegen_i),
-                    rooted_typ = rooted_typ,
-                    rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                    rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                    arg_jl_i = arg_jl_i,
+                ClassifiedArg(
+                    GPUCompiler.BITS_REF,
+                    source_typ,
+                    source_i,
+                    ClassifiedCodegen(codegen_typ, codegen_i),
+                    rooted_typ,
+                    rooted_typ === nothing ? nothing : (source_i - 1),
+                    rooted_typ === nothing ? nothing : last_cc,
+                    arg_jl_i,
                 ),
             )
             last_cc = GPUCompiler.BITS_REF
@@ -311,15 +626,15 @@ function handle_param(args, codegen_types, @nospecialize(source_typ::Type), @nos
     else
         push!(
             args,
-            (
-                cc = GPUCompiler.BITS_VALUE,
-                typ = source_typ,
-                arg_i = source_i,
-                codegen = (typ = codegen_typ, i = codegen_i),
-                rooted_typ = rooted_typ,
-                rooted_arg_i = rooted_typ === nothing ? nothing : (source_i - 1),
-                rooted_cc = rooted_typ === nothing ? nothing : last_cc,
-                arg_jl_i = arg_jl_i,
+            ClassifiedArg(
+                GPUCompiler.BITS_VALUE,
+                source_typ,
+                source_i,
+                ClassifiedCodegen(codegen_typ, codegen_i),
+                rooted_typ,
+                rooted_typ === nothing ? nothing : (source_i - 1),
+                rooted_typ === nothing ? nothing : last_cc,
+                arg_jl_i,
             ),
         )
         last_cc = GPUCompiler.BITS_VALUE
@@ -339,12 +654,12 @@ function classify_arguments(
         has_returnroots::Bool,
         has_swiftself::Bool,
         parmsRemoved::Vector{UInt64},
-        mi::Core.MethodInstance,
+        mi::Union{Core.MethodInstance, Nothing},
         world::UInt,
     )
     codegen_types = codegen_ft.parameters
 
-    args = []
+    args = ClassifiedArg[]
     codegen_i = 1
     orig_i = 1
     if has_sret
@@ -366,9 +681,11 @@ function classify_arguments(
         orig_i += 1
     end
 
-    last_cc = nothing
+    last_cc::Union{Nothing, GPUCompiler.ArgumentCC, DataType} = nothing
     source_i = 0
-    for (arg_jl_i, source_typ) in enumerate(source_sig.parameters)
+    params = (Base.unwrap_unionall(source_sig)::DataType).parameters::Core.SimpleVector
+    for (arg_jl_i, raw_typ) in enumerate(params)
+        source_typ = raw_typ::Type
         source_i += 1
         rooted_typ = nothing
         orig_i, codegen_i, last_cc = handle_param(args, codegen_types, source_typ, rooted_typ, source_i, orig_i, arg_jl_i, codegen_i, last_cc, parmsRemoved, source_sig)
@@ -376,34 +693,38 @@ function classify_arguments(
         roots = inline_roots_type(source_typ)
         if roots != 0
             byref = true
-            if last_cc == RemovedParam
+            if last_cc === RemovedParam
                 # TODO(wmoses,vchuravy) if a parameter is removed, it is not possible to know if it was byref or not, we will assume it is byref for now.
                 # Note that getting this wrong can result in segfaults, invalid IR, or worse.
                 GPUCompiler.@safe_warn "TODO: Removed parameter with rooting cannot be known without calling convention. This is a bug which requires a fix in Julia (1.12+) itself"
-            elseif last_cc == GPUCompiler.BITS_VALUE
+            elseif last_cc === GPUCompiler.BITS_VALUE
                 byref = false
             end
             if byref
                 source_i += 1
                 rooted_typ = source_typ
-                source_typ = equivalent_rooted_type(source_typ)
+                source_typ = equivalent_rooted_type(source_typ)::DataType
                 orig_i, codegen_i, last_cc = handle_param(args, codegen_types, source_typ, rooted_typ, source_i, orig_i, arg_jl_i, codegen_i, last_cc, parmsRemoved, source_sig)
             end
         end
     end
 
     if codegen_i != length(codegen_types) + 1
-        msg = sprint() do io::IO
-            println(io, "expectLen != length(parameters(f))")
-            println(io, string(codegen_ft))
-            println(io, "expectLen=", string(codegen_i - 1))
-            println(io, "has_swiftself=", string(has_swiftself))
-            println(io, "has_sret=", string(has_sret))
-            println(io, "has_returnroots=", string(has_returnroots))
-            println(io, "source_sig=", string(source_sig))
-            println(io, "parmsRemoved=", string(parmsRemoved))
+        ft_str = string(codegen_ft)
+        expect_len = codegen_i - 1
+        msg = lazy"""expectLen != length(parameters(f))
+        $ft_str
+        expectLen=$expect_len
+        has_swiftself=$has_swiftself
+        has_sret=$has_sret
+        has_returnroots=$has_returnroots
+        source_sig=$source_sig
+        parmsRemoved=$parmsRemoved
+        """
+        if mi === nothing
+            throw(AssertionError(msg))
         end
-        throw(CallingConventionMismatchError{String}(msg, mi, world))
+        throw(CallingConventionMismatchError{LazyString}(msg, mi, world))
     end
 
     return args
@@ -549,11 +870,12 @@ function union_alloca_info(@nospecialize(UT::Type))::Tuple{Int, Int, Int, Bool}
     members, allunbox = uniontype_small_members(UT)
     for jlrettype in members
         if !(Base.issingletontype(jlrettype) && isa(jlrettype, DataType))
-            nb1 = sizeof(jlrettype)
-            n_roots = UNION_INLINE_ROOTS ? datatype_npointers(jlrettype) : 0
+            dt = jlrettype::DataType
+            nb1 = Core.sizeof(dt)::Int
+            n_roots = UNION_INLINE_ROOTS ? datatype_npointers(dt) : 0
             if nb1 != n_roots * sizeof(Ptr{Cvoid})
                 nbytes = max(nbytes, nb1)
-                align = max(align, Base.datatype_alignment(jlrettype))
+                align = max(align, Int(Base.datatype_alignment(dt)))
             end
             roots = max(roots, n_roots)
         end
@@ -682,6 +1004,8 @@ function get_return_info(
     return (rt, sret, returnRoots)
 end
 
+return_roots_count(@nospecialize(rt::Type))::Int = length(eltype(rt).parameters[1])::Int
+
 # Julia 1.14 (julia#62001): only `Core.TypeEgal{T}` is a ghost in specsig; `Type{T}` is boxed.
 import EnzymeCore: TypeEgal
 
@@ -691,7 +1015,7 @@ import EnzymeCore: TypeEgal
         return true
     end
     if Base.isconcretetype(ty) && !ismutabletype(ty)
-        if sizeof(ty) == 0
+        if Core.sizeof(ty) == 0
             return true
         end
         # TODO consider struct_to_llvm ?
@@ -759,7 +1083,7 @@ end
         return false
     else
         if obj isa Memory
-            return obj == typeof(obj).instance
+            return obj === typeof(obj).instance
         end
         return false
     end
