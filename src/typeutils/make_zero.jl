@@ -512,7 +512,7 @@ function make_zero_immutable_generator(
                 return prev
             end
         else
-            call = no_seen ? :(EnzymeCore.make_zero!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
+            call = no_seen ? :(_make_zero_no_seen!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
             fieldexprs = Any[]
             for i in 1:nf
                 FT = fieldtype(T, i)
@@ -579,7 +579,7 @@ end
     $(Expr(:meta, :generated, make_zero_immutable_generator))
 end
 
-macro register_make_zero_inplace(sym)
+macro register_make_zero_inplace(sym, no_seen_sym)
     return quote
         @inline function $sym(
                 prev::Base.RefValue{T},
@@ -668,26 +668,32 @@ macro register_make_zero_inplace(sym)
         end
 
         @inline function $sym(
-                prev::Base.RefValue{T},
+                prev::Base.RefValue{T};
+                deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat}
             $sym(prev, nothing)
             return nothing
         end
 
         @inline function $sym(
-                prev::Base.RefValue{Complex{T}},
+                prev::Base.RefValue{Complex{T}};
+                deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat}
             $sym(prev, nothing)
             return nothing
         end
 
-        @inline function $sym(prev::Array{T, N})::Nothing where {T <: AbstractFloat, N}
+        @inline function $sym(
+                prev::Array{T, N};
+                deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
+            )::Nothing where {T <: AbstractFloat, N}
             $sym(prev, nothing)
             return nothing
         end
 
         @inline function $sym(
-                prev::Array{Complex{T}, N},
+                prev::Array{Complex{T}, N};
+                deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat, N}
             $sym(prev, nothing)
             return nothing
@@ -696,14 +702,16 @@ macro register_make_zero_inplace(sym)
         @static if VERSION < v"1.11-"
         else
             @inline function $sym(
-                    prev::GenericMemory{kind, T}
+                    prev::GenericMemory{kind, T};
+                    deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
                 )::Nothing where {T <: AbstractFloat, kind}
                 $sym(prev, nothing)
                 return nothing
             end
 
             @inline function $sym(
-                    prev::GenericMemory{kind, Complex{T}}
+                    prev::GenericMemory{kind, Complex{T}};
+                    deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
                 )::Nothing where {T <: AbstractFloat, kind}
                 $sym(prev, nothing)
                 return nothing
@@ -729,7 +737,7 @@ macro register_make_zero_inplace(sym)
                     elseif !ismutabletype(SBT)
                         @inbounds prev[I] = make_zero_immutable!(pv, seen)
                     else
-                        isnothing(seen) ? $sym(pv) : $sym(pv, seen)
+                        isnothing(seen) ? $no_seen_sym(pv) : $sym(pv, seen)
                     end
                 end
             end
@@ -757,7 +765,7 @@ macro register_make_zero_inplace(sym)
                         elseif !ismutabletype(SBT)
                             @inbounds prev[I] = make_zero_immutable!(pv, seen)
                         else
-                            isnothing(seen) ? $sym(pv) : $sym(pv, seen)
+                            isnothing(seen) ? $no_seen_sym(pv) : $sym(pv, seen)
                         end
                     end
                 end
@@ -785,7 +793,7 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev[] = make_zero_immutable!(pv, seen)
             else
-                isnothing(seen) ? $sym(pv) : $sym(pv, seen)
+                isnothing(seen) ? $no_seen_sym(pv) : $sym(pv, seen)
             end
             return nothing
         end
@@ -804,7 +812,7 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev.contents = make_zero_immutable!(pv, seen)
             else
-                isnothing(seen) ? $sym(pv) : $sym(pv, seen)
+                isnothing(seen) ? $no_seen_sym(pv) : $sym(pv, seen)
             end
             return nothing
         end
@@ -823,7 +831,7 @@ macro register_make_zero_inplace(sym)
                 elseif !ismutabletype(SBT)
                     prev[k] = make_zero_immutable!(v, seen)
                 else
-                    isnothing(seen) ? $sym(v) : $sym(v, seen)
+                    isnothing(seen) ? $no_seen_sym(v) : $sym(v, seen)
                 end
             end
             return nothing
@@ -831,8 +839,8 @@ macro register_make_zero_inplace(sym)
     end
 end
 
-@register_make_zero_inplace(Enzyme.make_zero!)
-@register_make_zero_inplace(Enzyme.remake_zero!)
+@register_make_zero_inplace(Enzyme.make_zero!, _make_zero_no_seen!)
+@register_make_zero_inplace(Enzyme.remake_zero!, _remake_zero_no_seen!)
 
 # Conservatively determine at compile time (in `world`) whether a value of type
 # `T` could contain a reference cycle or two references to the same active
@@ -884,6 +892,55 @@ function _can_alias_mutable(
     return false
 end
 
+# Conservatively determine at compile time (in `world`) whether a value of type
+# `T` could contain a reference cycle through active objects. Unlike
+# `_can_alias_mutable`, sibling fields of the same concrete acyclic mutable type
+# (e.g. `Tuple{Vector{Float64}, Vector{Float64}}`) do not trigger `IdSet`
+# allocation, permitting aliased arrays to be zeroed more than once while still
+# guaranteeing termination on cyclic graphs and abstract/untyped containers.
+function _can_cycle_mutable(
+        @nospecialize(T),
+        world::UInt,
+        deps::Base.IdSet{Any},
+        visiting::Base.IdSet{Any} = Base.IdSet{Any}(),
+        acyclic::Base.IdSet{Any} = Base.IdSet{Any}(),
+    )::Bool
+    T === Union{} && return false
+    if T isa Union
+        return _can_cycle_mutable(T.a, world, deps, visiting, acyclic) ||
+            _can_cycle_mutable(T.b, world, deps, visiting, acyclic)
+    end
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    res.state == AnyState && return false
+    Base.isconcretetype(T) || return true
+    Base.isbitstype(T) && return false
+    T === Core.SimpleVector && return true
+    T in visiting && return true
+    T in acyclic && return false
+    push!(visiting, T)
+    if T <: Array
+        _can_cycle_mutable(T.parameters[1], world, deps, visiting, acyclic) && return true
+    elseif T <: Dict
+        _can_cycle_mutable(T.parameters[2], world, deps, visiting, acyclic) && return true
+    else
+        @static if VERSION >= v"1.11-"
+            if T <: GenericMemory
+                _can_cycle_mutable(T.parameters[2], world, deps, visiting, acyclic) && return true
+                delete!(visiting, T)
+                push!(acyclic, T)
+                return false
+            end
+        end
+        for i in 1:fieldcount(T)
+            _can_cycle_mutable(fieldtype(T, i), world, deps, visiting, acyclic) && return true
+        end
+    end
+    delete!(visiting, T)
+    push!(acyclic, T)
+    return false
+end
+
 @noinline function _throw_immutable_make_zero(@nospecialize(xi))
     throw(
         ArgumentError(
@@ -929,24 +986,99 @@ function _finish_make_zero_codeinfo(
     return ci
 end
 
+# Dispatch helper for `seen === nothing` recursive calls: calls `fn(prev, nothing)` so
+# `seen = nothing` propagates through nested generic structs without re-allocating an
+# `IdSet` (and hits all 2-arg overrides such as `Array`, `MArray`, `AbstractGPUArray`),
+# unless `T` has a custom 1-arg `fn(::T)` override whose `(::T, ::Nothing)` call would
+# fall back to the generic 2-arg generator (e.g. `seen::IdSet{Any} = IdSet()`), in which
+# case it calls 1-arg `fn(prev)`.
+function _no_seen_dispatch_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(T),
+        remake::Bool,
+    )
+    fn = remake ? EnzymeCore.remake_zero! : EnzymeCore.make_zero!
+    fn_expr = remake ? :(EnzymeCore.remake_zero!) : :(EnzymeCore.make_zero!)
+    sig1 = Tuple{typeof(fn), T}
+    sig2 = Tuple{typeof(fn), T, Nothing}
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    m1 = Base._methods_by_ftype(sig1, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    m2 = Base._methods_by_ftype(sig2, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    use_1arg = Base.isconcretetype(T) &&
+        m2 isa Vector && length(m2) == 1 && (m2[1]::Core.MethodMatch).method.sig == Tuple{typeof(fn), Any, Any} &&
+        m1 isa Vector && length(m1) == 1 && (m1[1]::Core.MethodMatch).method.sig != Tuple{typeof(fn), Any}
+    body = if use_1arg
+        quote
+            Base.@_inline_meta
+            return $fn_expr(prev)
+        end
+    else
+        quote
+            Base.@_inline_meta
+            return $fn_expr(prev, nothing)
+        end
+    end
+    stub = Core.GeneratedFunctionStub(identity, Core.svec(Symbol("#self#"), :prev), Core.svec())
+    ci = Enzyme.lower_generated_body(@__MODULE__, stub, world, source, body)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    edges = Any[]
+    add_method_set_edge!(edges, sig1, world, min_world, max_world)
+    add_method_set_edge!(edges, sig2, world, min_world, max_world)
+    if isdefined(ci, :edges) && ci.edges !== nothing
+        for edge in ci.edges
+            push!(edges, edge)
+        end
+    end
+    ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
+    return ci
+end
+
+function make_zero_no_seen_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
+    @nospecialize
+    return _no_seen_dispatch_generator(world, source, T, false)
+end
+
+function remake_zero_no_seen_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
+    @nospecialize
+    return _no_seen_dispatch_generator(world, source, T, true)
+end
+
+@eval function _make_zero_no_seen!(prev::T)::Nothing where {T}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_no_seen_generator))
+end
+
+@eval function _remake_zero_no_seen!(prev::T)::Nothing where {T}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, remake_zero_no_seen_generator))
+end
+
 # Generator helper shared by the 1-arg `make_zero!` and `remake_zero!` fallbacks.
 function _make_zero_1arg_generator(
         world::UInt,
         source::Union{Method, LineNumberNode},
         @nospecialize(T),
+        deduplicate::Bool,
         remake::Bool,
     )
     deps = Base.IdSet{Any}()
     res = activity_result(T, world, 0x00)
     union!(deps, res.deps)
     fn = remake ? :(EnzymeCore.remake_zero!) : :(EnzymeCore.make_zero!)
+    needs_seen = deduplicate ? _can_alias_mutable(T, world, deps) : _can_cycle_mutable(T, world, deps)
     body = if res.state == AnyState ||
             (remake && res.state == ActiveState && Base.isconcretetype(T) && !ismutabletype(T))
         quote
             Base.@_inline_meta
             return nothing
         end
-    elseif _can_alias_mutable(T, world, deps)
+    elseif needs_seen
         quote
             Base.@_inline_meta
             return $fn(prev, Base.IdSet())
@@ -958,7 +1090,7 @@ function _make_zero_1arg_generator(
         end
     end
     return _finish_make_zero_codeinfo(
-        Core.svec(Symbol("#self#"), :prev),
+        Core.svec(Symbol("#self#"), :prev, :_dedup, :_remake),
         world,
         source,
         body,
@@ -1001,8 +1133,8 @@ function _make_zero_2arg_generator(
             end
         else
             is_parent_mut = ismutabletype(T)
-            dup_call = no_seen ? :(EnzymeCore.make_zero!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
-            remake_call = no_seen ? :(EnzymeCore.remake_zero!(xi)) : :(EnzymeCore.remake_zero!(xi, seen))
+            dup_call = no_seen ? :(_make_zero_no_seen!(xi)) : :(EnzymeCore.make_zero!(xi, seen))
+            remake_call = no_seen ? :(_remake_zero_no_seen!(xi)) : :(EnzymeCore.remake_zero!(xi, seen))
             exprs = Any[]
             for i in 1:nf
                 FT = fieldtype(T, i)
@@ -1082,7 +1214,10 @@ function _make_zero_2arg_generator(
                 end
                 push!(exprs, field_expr)
             end
-            if no_seen
+            # Only mutable values can close a reference cycle or be aliased by object
+            # identity; checking/inserting immutable wrappers into `seen::IdSet{Any}`
+            # heap-boxes them and recursively hashes their fields twice per call.
+            if no_seen || !is_parent_mut
                 quote
                     Base.@_inline_meta
                     $(exprs...)
@@ -1109,14 +1244,19 @@ function _make_zero_2arg_generator(
     )
 end
 
-function make_zero_1arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
+function make_zero_inplace_1arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        T,
+        D,
+        R,
+        self,
+        prev,
+        _dedup,
+        _remake,
+    )
     @nospecialize
-    return _make_zero_1arg_generator(world, source, T, false)
-end
-
-function remake_zero_1arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, self, prev)
-    @nospecialize
-    return _make_zero_1arg_generator(world, source, T, true)
+    return _make_zero_1arg_generator(world, source, T, D::Bool, R::Bool)
 end
 
 function make_zero_2arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, S, self, prev, seen)
@@ -1129,16 +1269,36 @@ function remake_zero_2arg_generator(world::UInt, source::Union{Method, LineNumbe
     return _make_zero_2arg_generator(world, source, T, S, true)
 end
 
-@eval function EnzymeCore.make_zero!(prev::T)::Nothing where {T}
+@eval function _make_zero_inplace!(prev::T, ::Val{D}, ::Val{R})::Nothing where {T, D, R}
     $(Expr(:meta))
     $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, make_zero_1arg_generator))
+    $(Expr(:meta, :generated, make_zero_inplace_1arg_generator))
 end
 
-@eval function EnzymeCore.remake_zero!(prev::T)::Nothing where {T}
-    $(Expr(:meta))
-    $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, remake_zero_1arg_generator))
+@inline function EnzymeCore.make_zero!(
+        prev::T;
+        deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
+    )::Nothing where {T}
+    if deduplicate isa Val
+        return _make_zero_inplace!(prev, deduplicate, Val(false))
+    elseif deduplicate
+        return _make_zero_inplace!(prev, Val(true), Val(false))
+    else
+        return _make_zero_inplace!(prev, Val(false), Val(false))
+    end
+end
+
+@inline function EnzymeCore.remake_zero!(
+        prev::T;
+        deduplicate::Union{Bool, Val{true}, Val{false}} = Val(true),
+    )::Nothing where {T}
+    if deduplicate isa Val
+        return _make_zero_inplace!(prev, deduplicate, Val(true))
+    elseif deduplicate
+        return _make_zero_inplace!(prev, Val(true), Val(true))
+    else
+        return _make_zero_inplace!(prev, Val(false), Val(true))
+    end
 end
 
 @eval function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
