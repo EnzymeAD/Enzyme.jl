@@ -262,6 +262,29 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
+    if split_readonly_byref_structs!(mod, enzyme_ctx)
+        run!(GCInvariantVerifierPass(strong = false), mod)
+        @dispose pb = PassBuilder() begin
+            if tti !== nothing
+                LLVM.target_transform_info!(pb, tti)
+            end
+            add!(pb, AAManager()) do aam
+                add!(aam, ScopedNoAliasAA())
+                add!(aam, TypeBasedAA())
+                add!(aam, BasicAA())
+            end
+            add!(pb, ModulePassManager()) do mpm
+                add!(mpm, FunctionPassManager()) do fpm
+                    add!(fpm, SROAPass())
+                    add!(fpm, InstCombinePass())
+                    add!(fpm, GVNPass())
+                end
+            end
+            run!(pb, mod, tm)
+        end
+        run!(GCInvariantVerifierPass(strong = false), mod)
+    end
+
     removeDeadArgs!(mod, tm, #=post_gc_fixup=# false)
 
     run!(GCInvariantVerifierPass(strong = false), mod)
