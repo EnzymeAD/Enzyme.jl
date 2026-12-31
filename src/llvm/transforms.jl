@@ -1026,6 +1026,249 @@ function memcpy_sret_split!(mod::LLVM.Module)
     return
 end
 
+function agg_path_offset(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), path::Vector{Int})::Int
+    off = 0
+    cur::LLVM.LLVMType = ty
+    for idx in path
+        if isa(cur, LLVM.StructType)
+            off += Int(LLVM.offsetof(dl, cur, idx + 1))
+            cur = cur.elements[idx + 1]
+        elseif isa(cur, LLVM.ArrayType)
+            el = cur.element_type
+            off += idx * Int(LLVM.abi_size(dl, el))
+            cur = el
+        else
+            return -1
+        end
+    end
+    return off
+end
+
+@inline function offset_alignment(base_align::Int, offset::Int)::Int
+    base_align <= 0 && return 0
+    offset == 0 && return base_align
+    return gcd(base_align, offset)
+end
+
+function gep_agg_path!(B::LLVM.IRBuilder, @nospecialize(ty::LLVM.LLVMType), ptr::LLVM.Value, path::Vector{Int})::LLVM.Value
+    pty = ptr.value_type
+    if !LLVM.isopaque(pty) && pty.element_type != ty
+        ptr = pointercast!(B, ptr, LLVM.PointerType(ty, pty.addrspace))
+    end
+    isempty(path) && return ptr
+    idx_vals = LLVM.Value[LLVM.ConstantInt(LLVM.Int32Type(), 0)]
+    cur::LLVM.LLVMType = ty
+    for idx in path
+        if isa(cur, LLVM.StructType)
+            push!(idx_vals, LLVM.ConstantInt(LLVM.Int32Type(), idx))
+            cur = cur.elements[idx + 1]
+        else
+            push!(idx_vals, LLVM.ConstantInt(LLVM.Int64Type(), idx))
+            cur = cur.element_type
+        end
+    end
+    return inbounds_gep!(B, ty, ptr, idx_vals)
+end
+
+function indices_disjoint(a::Vector{Int}, b::Vector{Int})::Bool
+    for k in 1:min(length(a), length(b))
+        a[k] != b[k] && return true
+    end
+    return false
+end
+
+function indices_prefix(prefix::Vector{Int}, full::Vector{Int})::Bool
+    length(prefix) <= length(full) || return false
+    for k in 1:length(prefix)
+        prefix[k] == full[k] || return false
+    end
+    return true
+end
+
+function replace_extract_with_value!(ev::LLVM.ExtractValueInst, val::LLVM.Value, suffix_start::Int, ext_idx::Vector{Int})
+    if suffix_start > length(ext_idx)
+        replace_uses!(ev, val)
+    else
+        B = IRBuilder()
+        position!(B, LLVM.before(ev))
+        v = val
+        for k in suffix_start:length(ext_idx)
+            v = extract_value!(B, v, ext_idx[k])
+        end
+        replace_uses!(ev, v)
+    end
+    erase!(ev)
+    return nothing
+end
+
+function forward_inserted_value_extracts!(val::LLVM.Value, max_depth::Int = 16)
+    for u in collect(val.uses)
+        iv = u.user
+        (isa(iv, LLVM.InsertValueInst) && iv.operands[2] == val) || continue
+        ins_idx = Int[Int(x) for x in iv.indices]
+        visited = LLVM.InsertValueInst[]
+        worklist = Tuple{LLVM.InsertValueInst, Int}[(iv, 0)]
+        while !isempty(worklist)
+            cur, depth = pop!(worklist)
+            push!(visited, cur)
+            cur_idx = Int[Int(x) for x in cur.indices]
+            for cu in collect(cur.uses)
+                usr = cu.user
+                if isa(usr, LLVM.ExtractValueInst) && usr.operands[1] == cur
+                    ext_idx = Int[Int(x) for x in usr.indices]
+                    if indices_prefix(ins_idx, ext_idx)
+                        replace_extract_with_value!(usr, val, length(ins_idx) + 1, ext_idx)
+                    elseif cur != iv && indices_prefix(cur_idx, ext_idx)
+                        replace_extract_with_value!(usr, cur.operands[2], length(cur_idx) + 1, ext_idx)
+                    elseif indices_disjoint(cur_idx, ext_idx)
+                        replace_extract_with_value!(usr, cur.operands[1], 1, ext_idx)
+                    end
+                elseif depth < max_depth && isa(usr, LLVM.InsertValueInst) && usr.operands[1] == cur
+                    other_idx = Int[Int(x) for x in usr.indices]
+                    indices_disjoint(ins_idx, other_idx) && push!(worklist, (usr, depth + 1))
+                end
+            end
+        end
+        for cur in reverse(visited)
+            isempty(cur.uses) && erase!(cur)
+        end
+    end
+    return nothing
+end
+
+function analyze_invariant_agg_load_uses(
+        dl::LLVM.DataLayout,
+        val::LLVM.Value,
+        counts::Ref{Tuple{Int, Int, Bool}},
+    )
+    vty = val.value_type
+    is_large_agg = (isa(vty, LLVM.ArrayType) || isa(vty, LLVM.StructType)) && LLVM.storage_size(dl, vty) > 64
+    has_other_use = false
+    for u in val.uses
+        usr = u.user
+        if isa(usr, LLVM.ExtractValueInst) && usr.operands[1] == val
+            analyze_invariant_agg_load_uses(dl, usr, counts)
+        elseif is_large_agg && isa(usr, LLVM.StoreInst) && usr.operands[1] == val && !usr.volatile && !LLVM.isatomic(usr)
+            n_memcpys, n_loads, covered = counts[]
+            counts[] = (n_memcpys + 1, n_loads, covered)
+        else
+            has_other_use = true
+        end
+    end
+    if has_other_use
+        n_memcpys, n_loads, covered = counts[]
+        if isa(val, LLVM.ExtractValueInst) && !is_large_agg
+            counts[] = (n_memcpys, n_loads + 1, covered)
+        else
+            counts[] = (n_memcpys, n_loads, false)
+        end
+    end
+    return nothing
+end
+
+function fold_invariant_agg_load_uses!(
+        dl::LLVM.DataLayout,
+        @nospecialize(agg_ty::LLVM.LLVMType),
+        base_ptr::LLVM.Value,
+        ld_align::Int,
+        val::LLVM.Value,
+        path::Vector{Int},
+    )
+    vty = val.value_type
+    is_large_agg = (isa(vty, LLVM.ArrayType) || isa(vty, LLVM.StructType)) && LLVM.storage_size(dl, vty) > 64
+    for u in collect(val.uses)
+        usr = u.user
+        if isa(usr, LLVM.ExtractValueInst) && usr.operands[1] == val
+            subpath = copy(path)
+            for x in usr.indices
+                push!(subpath, Int(x))
+            end
+            fold_invariant_agg_load_uses!(dl, agg_ty, base_ptr, ld_align, usr, subpath)
+            if isempty(usr.uses)
+                erase!(usr)
+            else
+                uty = usr.value_type
+                if !(isa(uty, LLVM.ArrayType) || isa(uty, LLVM.StructType)) || LLVM.storage_size(dl, uty) <= 64
+                    off = agg_path_offset(dl, agg_ty, subpath)
+                    if off >= 0
+                        B = IRBuilder()
+                        position!(B, LLVM.before(usr))
+                        ptr = gep_agg_path!(B, agg_ty, base_ptr, subpath)
+                        sub_ld = load!(B, uty, ptr)
+                        sub_align = offset_alignment(ld_align, off)
+                        sub_align > 0 && LLVM.alignment!(sub_ld, sub_align)
+                        sub_ld.metadata[LLVM.MD_invariant_load] = LLVM.MDNode(LLVM.Metadata[])
+                        replace_uses!(usr, sub_ld)
+                        erase!(usr)
+                    end
+                end
+            end
+        elseif is_large_agg && isa(usr, LLVM.StoreInst) && usr.operands[1] == val && !usr.volatile && !LLVM.isatomic(usr)
+            sz = LLVM.storage_size(dl, vty)
+            off = agg_path_offset(dl, agg_ty, path)
+            if sz > 0 && off >= 0
+                B = IRBuilder()
+                position!(B, LLVM.before(usr))
+                src_ptr = isempty(path) ? base_ptr : gep_agg_path!(B, agg_ty, base_ptr, path)
+                dst_ptr = usr.operands[2]
+                src_align = offset_alignment(ld_align, off)
+                dst_align = Int(LLVM.alignment(usr))
+                LLVM.memcpy!(
+                    B,
+                    dst_ptr,
+                    dst_align,
+                    src_ptr,
+                    src_align,
+                    LLVM.ConstantInt(LLVM.Int64Type(), sz),
+                )
+                erase!(usr)
+            end
+        end
+    end
+    return nothing
+end
+
+# Replace large `!invariant.load` aggregate loads (such as boxed immutable `NTuple`
+# batch shadow arguments loaded in `create_abi_wrapper`) with targeted GEP + scalar loads
+# for extracted fields and `llvm.memcpy` for aggregate stores. Without this, `InstCombine`
+# shatters a large aggregate load/store of GC pointers into thousands of individual loads
+# live across `julia.gc_alloc_obj`, causing `LateLowerGCFrame` and backend scheduling to
+# blow up quadratically.
+function fold_invariant_agg_loads!(mod::LLVM.Module)
+    dl = mod.datalayout
+    for f in mod.functions
+        isempty(f.blocks) && continue
+        candidates = LLVM.LoadInst[]
+        for bb in f.blocks
+            for inst in bb.instructions
+                isa(inst, LLVM.LoadInst) || continue
+                (!inst.volatile && !LLVM.isatomic(inst)) || continue
+                haskey(inst.metadata, LLVM.MD_invariant_load) || continue
+                ty = inst.value_type
+                (isa(ty, LLVM.ArrayType) || isa(ty, LLVM.StructType)) || continue
+                LLVM.storage_size(dl, ty) > 64 || continue
+                base, _ = get_base_and_offset(inst.operands[1])
+                if isa(base, LLVM.Argument) || (isa(base.value_type, LLVM.PointerType) && base.value_type.addrspace == Tracked)
+                    push!(candidates, inst)
+                end
+            end
+        end
+        isempty(candidates) && continue
+        for ld in candidates
+            forward_inserted_value_extracts!(ld)
+            counts = Ref((0, 0, true))
+            analyze_invariant_agg_load_uses(dl, ld, counts)
+            n_memcpys, n_loads, covered = counts[]
+            (covered && n_memcpys > 0 && n_loads <= 512) || continue
+            fold_invariant_agg_load_uses!(dl, ld.value_type, ld.operands[1], Int(LLVM.alignment(ld)), ld, Int[])
+            if isempty(ld.uses)
+                erase!(ld)
+            end
+        end
+    end
+    return nothing
+end
+
 # Root object of a derived pointer for the purpose of deciding whether an addrspace(11) phi
 # needs an addrspace(10) parent. Unlike `get_base_and_offset` this also looks through GEPs with
 # non-constant indices: LLVM 20 (Julia 1.13) strength-reduces loop indices into pointer

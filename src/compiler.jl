@@ -3893,7 +3893,7 @@ function enzyme!(
             TypeTree()
         else
             typeTree = typetree_in_world(job.world, actualRetType, ctx, dl, seen)
-            if !isa(actualRetType, Union) && GPUCompiler.deserves_retbox(actualRetType)
+            if !isa(actualRetType, Union) && deserves_retbox(actualRetType)
                 typeTree = copy(typeTree)
                 merge!(typeTree, TypeTree(API.DT_Pointer, ctx))
                 only!(typeTree, -1)
@@ -4055,7 +4055,7 @@ function enzyme!(
 
             literal_rt = eltype(rt)
 
-            if !isghostty(literal_rt) && runtimeActivity && GPUCompiler.deserves_argbox(actualRetType) && !GPUCompiler.deserves_argbox(literal_rt)
+            if !isghostty(literal_rt) && runtimeActivity && deserves_argbox(actualRetType) && !deserves_argbox(literal_rt)
             else
                 returnUsed &= returnPrimal
             end
@@ -4208,7 +4208,7 @@ function create_abi_wrapper(
             continue
         end
 
-        isboxed = GPUCompiler.deserves_argbox(source_typ)
+        isboxed = deserves_argbox(source_typ)
         llvmT = isboxed ? T_prjlvalue : convert(LLVMType, source_typ)
         push!(T_wrapperargs, llvmT)
         arg_roots = isboxed ? inline_roots_type(source_typ) : 0
@@ -4232,9 +4232,10 @@ function create_abi_wrapper(
                 end
             end
         elseif T <: Duplicated || T <: DuplicatedNoNeed || T <: BatchDuplicated || T <: BatchDuplicatedNoNeed
-            push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, llvmT)))
-            if inline_roots_type(source_typ) != 0
-                @assert isboxed == GPUCompiler.deserves_argbox(T)
+            if (T <: BatchDuplicated || T <: BatchDuplicatedNoNeed) && deserves_argbox(NTuple{width, source_typ})
+                push!(T_wrapperargs, T_prjlvalue)
+            else
+                push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, llvmT)))
             end
             if arg_rooting && arg_roots != 0
                 push!(T_wrapperargs, convert(LLVMType, AnyArray(width * arg_roots)))
@@ -4243,9 +4244,10 @@ function create_abi_wrapper(
                 push!(ActiveRetTypes, Nothing)
             end
         elseif T <: MixedDuplicated || T <: BatchMixedDuplicated
-            push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, T_prjlvalue)))
-            if inline_roots_type(source_typ) != 0
-                @assert isboxed == GPUCompiler.deserves_argbox(T)
+            if T <: BatchMixedDuplicated && deserves_argbox(NTuple{width, Base.RefValue{source_typ}})
+                push!(T_wrapperargs, T_prjlvalue)
+            else
+                push!(T_wrapperargs, LLVM.LLVMType(API.EnzymeGetShadowType(width, T_prjlvalue)))
             end
             if arg_rooting && arg_roots != 0
                 push!(T_wrapperargs, convert(LLVMType, AnyArray(width * arg_roots)))
@@ -4453,7 +4455,8 @@ function create_abi_wrapper(
         end
     end
 
-    T_ret = returnRoots ? T_void : jltype
+    ret_boxed = !isghostty(combinedReturn) && deserves_retbox(combinedReturn)
+    T_ret = returnRoots ? T_void : (ret_boxed ? T_prjlvalue : jltype)
     FT = LLVM.FunctionType(T_ret, T_wrapperargs)
     llvm_f = LLVM.Function(mod, safe_name(enzymefn.name * "wrap"), FT)
     API.EnzymeCloneFunctionDISubprogramInto(llvm_f, enzymefn)
@@ -4495,7 +4498,7 @@ function create_abi_wrapper(
             continue
         end
 
-        isboxed = GPUCompiler.deserves_argbox(T′)
+        isboxed = deserves_argbox(T′)
 
         llty = params[i].value_type
 
@@ -4527,7 +4530,7 @@ function create_abi_wrapper(
                 i += 1
             end
         elseif T <: Active
-            isboxed = GPUCompiler.deserves_argbox(T′)
+            isboxed = deserves_argbox(T′)
             if isboxed
                 @assert arg_roots == 0
                 if is_split
@@ -4572,7 +4575,7 @@ function create_abi_wrapper(
             # Julia expects   arg, root, darg, droot
             # We already pushed arg
             # now params[i] refers to root
-            isboxed = (T <: BatchDuplicated || T <: BatchDuplicatedNoNeed) && GPUCompiler.deserves_argbox(NTuple{width, T′})
+            isboxed_batch = (T <: BatchDuplicated || T <: BatchDuplicatedNoNeed) && deserves_argbox(NTuple{width, T′})
             darg = nothing
             root = nothing
             droot = nothing
@@ -4586,8 +4589,16 @@ function create_abi_wrapper(
                 i += 1
             end
 
-            if isboxed
-                darg = load!(builder, convert(LLVMType, NTuple{width, T′}), darg)
+            if isboxed_batch
+                if Base.isconcretetype(T′)
+                    shadow_ty = LLVM.LLVMType(API.EnzymeGetShadowType(width, llty))
+                    ld = load!(builder, shadow_ty, struct_ptr!(builder, darg, shadow_ty))
+                    LLVM.alignment!(ld, Base.datatype_alignment(NTuple{width, T′}))
+                    ld.metadata[LLVM.MD_invariant_load] = LLVM.MDNode(LLVM.Metadata[])
+                    darg = ld
+                else
+                    darg = batched_shadow!(builder, darg, T_prjlvalue, width)
+                end
             end
             push!(realparms, darg)
             if arg_rooting && arg_roots != 0
@@ -4614,18 +4625,16 @@ function create_abi_wrapper(
 
             if T <: BatchMixedDuplicated
                 @assert Base.isconcretetype(T′)
-                if GPUCompiler.deserves_argbox(NTuple{width, Base.RefValue{T′}})
-                    njlvalue = LLVM.ArrayType(Int(width), T_prjlvalue)
-                    parmsi = bitcast!(
-                        builder,
-                        darg,
-                        LLVM.PointerType(njlvalue, darg.value_type.addrspace),
-                    )
-                    darg = load!(builder, njlvalue, darg)
+                if deserves_argbox(NTuple{width, Base.RefValue{T′}})
+                    njlvalue = LLVM.ArrayType(T_prjlvalue, Int(width))
+                    ld = load!(builder, njlvalue, struct_ptr!(builder, darg, njlvalue))
+                    LLVM.alignment!(ld, Base.datatype_alignment(NTuple{width, Base.RefValue{T′}}))
+                    ld.metadata[LLVM.MD_invariant_load] = LLVM.MDNode(LLVM.Metadata[])
+                    darg = ld
                 end
             end
 
-            isboxed = GPUCompiler.deserves_argbox(T′)
+            isboxed = deserves_argbox(T′)
 
             resty = isboxed ? llty : LLVM.PointerType(llty, Derived)
 
@@ -4733,7 +4742,7 @@ function create_abi_wrapper(
                 end
                 if i == 2 && actualRetType != literal_rt
                     if Base.isconcretetype(literal_rt) && !Base.isconcretetype(actualRetType)
-                        if !GPUCompiler.deserves_argbox(literal_rt)
+                        if !deserves_argbox(literal_rt)
                             eval = addrspacecast!(builder, eval, LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Derived))
                             lvalty = convert(LLVM.LLVMType, literal_rt)
                             eval = bitcast!(builder, eval, LLVM.PointerType(lvalty, Derived))
@@ -4786,7 +4795,7 @@ function create_abi_wrapper(
                         eval = ival
                     elseif actualRetType != literal_rt
                         if Base.isconcretetype(literal_rt) && !Base.isconcretetype(actualRetType)
-                            if !GPUCompiler.deserves_argbox(literal_rt)
+                            if !deserves_argbox(literal_rt)
                                 lvalty = convert(LLVM.LLVMType, literal_rt)
                                 ival = UndefValue(
                                     LLVM.LLVMType(API.EnzymeGetShadowType(width, lvalty)),
@@ -4810,21 +4819,16 @@ function create_abi_wrapper(
                     end
                 end
                 eval = fixup_abi(i, eval)
-                ptr = inbounds_gep!(
+                store_sret_field!(
                     builder,
                     jltype,
                     sret,
-                    [
-                        LLVM.ConstantInt(LLVM.IntType(64), 0),
-                        LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                    ],
-                    "revprimal_1_wrap_sret_gep_$returnNum"
+                    returnNum,
+                    sret_types[i],
+                    eval,
+                    "revprimal_1_wrap_sret";
+                    split_roots = returnRoots,
                 )
-                ptr = pointercast!(
-                    builder, ptr, LLVM.PointerType(eval.value_type),
-                    "revprimal_1_wrap_sret_cast_$returnNum"
-                )
-                extract_struct_into!(builder, ptr, eval, "revprimal_1_wrap_sret_extract_$returnNum")
                 returnNum += 1
                 if i == 3 && shadow_init
                     shadows = LLVM.Value[]
@@ -4856,18 +4860,16 @@ function create_abi_wrapper(
                 @assert Core.Compiler.isconstType(ty)
                 eval = makeInstanceOf(builder, ty)
                 eval = fixup_abi(i, eval)
-                ptr = inbounds_gep!(
+                store_sret_field!(
                     builder,
                     jltype,
                     sret,
-                    [
-                        LLVM.ConstantInt(LLVM.IntType(64), 0),
-                        LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                    ],
-                    "revprimal_2_wrap_sret_gep_$returnNum"
+                    returnNum,
+                    sret_types[i],
+                    eval,
+                    "revprimal_2_wrap_sret";
+                    split_roots = returnRoots,
                 )
-                ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type), "revprimal_1_wrap_sret_cast_$returnNum")
-                extract_struct_into!(builder, ptr, eval, "revprimal_2_wrap_sret_extract_$returnNum")
                 returnNum += 1
             end
         end
@@ -4877,7 +4879,7 @@ function create_abi_wrapper(
         count_llvm_Sret = 0
         if !isghostty(actualRetType)
             if !Core.Compiler.isconstType(actualRetType)
-                if returnPrimal || (!isghostty(literal_rt) && runtime_activity && GPUCompiler.deserves_argbox(actualRetType) && !GPUCompiler.deserves_argbox(literal_rt))
+                if returnPrimal || (!isghostty(literal_rt) && runtime_activity && deserves_argbox(actualRetType) && !deserves_argbox(literal_rt))
                     count_llvm_Sret += 1
                 end
                 if !(rettype <: Const)
@@ -4900,14 +4902,14 @@ function create_abi_wrapper(
                 val
             else
                 @assert count_llvm_Sret > 1
-                if !returnPrimal && (runtime_activity && GPUCompiler.deserves_argbox(actualRetType) && !GPUCompiler.deserves_argbox(literal_rt))
+                if !returnPrimal && (runtime_activity && deserves_argbox(actualRetType) && !deserves_argbox(literal_rt))
                     extract_value!(builder, val, 1)
                 else
                     extract_value!(builder, val, 1 - returnNum)
                 end
             end
 
-            if count_llvm_Sret != 0 && GPUCompiler.deserves_argbox(actualRetType) && !GPUCompiler.deserves_argbox(literal_rt)
+            if count_llvm_Sret != 0 && deserves_argbox(actualRetType) && !deserves_argbox(literal_rt)
                 twidth = if width == 1
                     1
                 else
@@ -4923,7 +4925,7 @@ function create_abi_wrapper(
                 compare = nothing
 
                 # only compare for derivative (aka returnNum == 0), when runtime activity is on and required checking
-                if returnNum == 0 && runtime_activity && GPUCompiler.deserves_argbox(actualRetType) && !GPUCompiler.deserves_argbox(literal_rt)
+                if returnNum == 0 && runtime_activity && deserves_argbox(actualRetType) && !deserves_argbox(literal_rt)
                     compare = extract_value!(builder, val, 0)
                 end
 
@@ -4957,18 +4959,16 @@ function create_abi_wrapper(
             end
 
             eval = fixup_abi(returnNum + 1, eval)
-            ptr = inbounds_gep!(
+            store_sret_field!(
                 builder,
                 jltype,
                 sret,
-                [
-                    LLVM.ConstantInt(LLVM.IntType(64), 0),
-                    LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                ],
-                "fwd_wrap_sret_gep_$returnNum"
+                returnNum,
+                sret_types[returnNum + 1],
+                eval,
+                "fwd_wrap_sret";
+                split_roots = returnRoots,
             )
-            ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type), "fwd_wrap_sret_cast_$returnNum")
-            extract_struct_into!(builder, ptr, eval, "fwd_wrap_sret_extract_$returnNum")
         end
         @assert count_Sret == numLLVMReturns
     else
@@ -4978,63 +4978,122 @@ function create_abi_wrapper(
             if returnPrimal
                 if !isghostty(literal_rt)
                     eval = fixup_abi(
-                        returnNum + 1,
+                        length(sret_types),
                         if !isghostty(actualRetType)
                             extract_value!(builder, val, returnNum)
                         else
-                            makeInstanceOf(builder, sret_types[returnNum + 1])
+                            makeInstanceOf(builder, sret_types[end])
                         end,
                     )
-                    ptr = inbounds_gep!(
+                    store_sret_field!(
                         builder,
                         jltype,
                         sret,
-                        [
-                            LLVM.ConstantInt(LLVM.IntType(64), 0),
-                            LLVM.ConstantInt(
-                                LLVM.IntType(32),
-                                length(jltype.elements) - 1,
-                            ),
-                        ],
-                        "revcombined_wrap_sret_gep_$returnNum"
-                    )
-                    extract_struct_into!(
-                        builder,
-                        ptr,
+                        numLLVMReturns - 1,
+                        sret_types[end],
                         eval,
-                        "revcombined_wrap_sret_extract_$returnNum"
+                        "revcombined_wrap_sret";
+                        split_roots = returnRoots,
                     )
                     returnNum += 1
                 end
             end
         end
-        for (i, T) in enumerate((TT.parameters::Core.SimpleVector)[2:end])
+        has_active = false
+        for T in (TT.parameters::Core.SimpleVector)[2:end]
             if T <: Active
-                T′ = eltype(T)
-                isboxed = GPUCompiler.deserves_argbox(T′)
-                if !isboxed
-                    eval = extract_value!(builder, val, returnNum)
-                    tname = T′ isa DataType ? String(nameof(T′)) : ""
-                    ptr = inbounds_gep!(
-                        builder,
-                        jltype,
-                        sret,
-                        [
-                            LLVM.ConstantInt(LLVM.IntType(64), 0),
-                            LLVM.ConstantInt(LLVM.IntType(32), 0),
-                            LLVM.ConstantInt(LLVM.IntType(32), activeNum),
-                        ],
-                        "revcombined_wrap_sret_gep_active_$(i)_$(tname)"
-                    )
-                    extract_struct_into!(
-                        builder,
-                        ptr,
-                        eval,
-                        "revcombined_wrap_sret_extract_active_$(i)_$(tname)"
-                    )
-                    returnNum += 1
+                has_active = true
+                break
+            end
+        end
+        if has_active
+            nt_llty = isa(jltype, LLVM.ArrayType) ? jltype.element_type : (jltype::LLVM.StructType).elements[1]
+            if is_tracked_ptr(nt_llty)
+                nt_dt = sret_types[1]::DataType
+                nt_struct_ty = struct_to_llvm(nt_dt)
+                # Box any non-inline active fields before allocating `nt_obj` so `nt_obj` is
+                # never live across a safepoint with uninitialized GC pointers.
+                nt_fields = Tuple{Int, Any, LLVM.LLVMType, String}[]
+                for (i, T) in enumerate((TT.parameters::Core.SimpleVector)[2:end])
+                    if T <: Active
+                        T′ = eltype(T)
+                        isboxed = deserves_argbox(T′)
+                        if !isboxed
+                            eval = extract_value!(builder, val, returnNum)
+                            tname = T′ isa DataType ? String(nameof(T′)) : ""
+                            fname = "revcombined_wrap_sret_active_$(i)_$(tname)"
+                            field_jl_ty = width == 1 ? T′ : NTuple{width, T′}
+                            slot_ty = isa(nt_struct_ty, LLVM.ArrayType) ? nt_struct_ty.element_type : (nt_struct_ty::LLVM.StructType).elements[activeNum + 1]
+                            prepared = if is_tracked_ptr(slot_ty) && !is_jl_ptr(eval.value_type)
+                                box_value!(builder, field_jl_ty::DataType, eval, "$(fname)_box")
+                            elseif has_boxed_field_mismatch(slot_ty, eval.value_type)
+                                prepare_boxed_fields!(builder, field_jl_ty::DataType, slot_ty, eval, fname)
+                            else
+                                eval
+                            end
+                            push!(nt_fields, (activeNum, prepared, slot_ty, fname))
+                            returnNum += 1
+                        end
+                        activeNum += 1
+                    end
                 end
-                activeNum += 1
+                nt_obj = emit_allocobj!(builder, nt_dt, "revcombined_wrap_sret_active_nt_box")
+                nt_obj_ptr = struct_ptr!(builder, nt_obj, nt_struct_ty)
+                for (fidx, fval, slot_ty, fname) in nt_fields
+                    fptr = inbounds_gep!(
+                        builder,
+                        nt_struct_ty,
+                        nt_obj_ptr,
+                        [LLVM.ConstantInt(LLVM.IntType(64), 0), LLVM.ConstantInt(LLVM.IntType(32), fidx)],
+                        "$(fname)_gep_$(fidx)",
+                    )
+                    if fval isa Vector{Any}
+                        store_prepared_fields!(builder, slot_ty, fptr, fval, fname)
+                    else
+                        v = fval::LLVM.Value
+                        fptr = pointercast!(builder, fptr, LLVM.PointerType(v.value_type, fptr.value_type.addrspace))
+                        store!(builder, v, fptr)
+                    end
+                end
+                nt_slot = inbounds_gep!(
+                    builder,
+                    jltype,
+                    sret,
+                    [LLVM.ConstantInt(LLVM.IntType(64), 0), LLVM.ConstantInt(LLVM.IntType(32), 0)],
+                    "revcombined_wrap_sret_gep_active_nt",
+                )
+                nt_slot = pointercast!(builder, nt_slot, LLVM.PointerType(T_prjlvalue, nt_slot.value_type.addrspace))
+                store!(builder, nt_obj, nt_slot)
+            else
+                nt_ptr = inbounds_gep!(
+                    builder,
+                    jltype,
+                    sret,
+                    [LLVM.ConstantInt(LLVM.IntType(64), 0), LLVM.ConstantInt(LLVM.IntType(32), 0)],
+                    "revcombined_wrap_sret_gep_active_nt",
+                )
+                for (i, T) in enumerate((TT.parameters::Core.SimpleVector)[2:end])
+                    if T <: Active
+                        T′ = eltype(T)
+                        isboxed = deserves_argbox(T′)
+                        if !isboxed
+                            eval = extract_value!(builder, val, returnNum)
+                            tname = T′ isa DataType ? String(nameof(T′)) : ""
+                            store_sret_field!(
+                                builder,
+                                nt_llty,
+                                nt_ptr,
+                                activeNum,
+                                width == 1 ? T′ : NTuple{width, T′},
+                                eval,
+                                "revcombined_wrap_sret_active_$(i)_$(tname)";
+                                split_roots = returnRoots,
+                            )
+                            returnNum += 1
+                        end
+                        activeNum += 1
+                    end
+                end
             end
         end
         @assert (returnNum - activeNum) + (activeNum != 0 ? 1 : 0) == numLLVMReturns
@@ -5043,7 +5102,13 @@ function create_abi_wrapper(
     if returnRoots
         move_sret_tofrom_roots!(builder, jltype, sret, root_ty, pointercast!(builder, rootRet, LLVM.PointerType(T_prjlvalue)), SRetPointerToRootPointer)
     end
-    if T_ret != T_void
+    if ret_boxed
+        sret_val = load!(builder, jltype, sret)
+        ret_obj = emit_allocobj!(builder, combinedReturn::DataType, "abi_wrapper_retbox")
+        st = store!(builder, sret_val, struct_ptr!(builder, ret_obj, jltype))
+        LLVM.alignment!(st, Base.datatype_alignment(combinedReturn::DataType))
+        ret!(builder, ret_obj)
+    elseif T_ret != T_void
         ret!(builder, load!(builder, T_ret, sret))
     else
         ret!(builder)
@@ -5463,7 +5528,7 @@ function extract_nonjlvalues_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMTyp
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     while length(todo) != 0
@@ -5510,6 +5575,211 @@ function extract_nonjlvalues_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMTyp
     return nothing
 end
 
+is_tracked_ptr(@nospecialize(ty::LLVM.LLVMType))::Bool =
+    isa(ty, LLVM.PointerType) && ty.addrspace == Tracked
+
+is_jl_ptr(@nospecialize(ty::LLVM.LLVMType))::Bool =
+    isa(ty, LLVM.PointerType) && 10 <= ty.addrspace <= 12
+
+function has_boxed_field_mismatch(
+        @nospecialize(target_ty::LLVM.LLVMType),
+        @nospecialize(val_ty::LLVM.LLVMType),
+    )::Bool
+    if target_ty == val_ty
+        return false
+    end
+    if is_tracked_ptr(target_ty) && !is_jl_ptr(val_ty)
+        return true
+    end
+    if isa(target_ty, LLVM.ArrayType) && isa(val_ty, LLVM.ArrayType) && target_ty.length == val_ty.length
+        return has_boxed_field_mismatch(target_ty.element_type, val_ty.element_type)
+    end
+    if isa(target_ty, LLVM.StructType) && isa(val_ty, LLVM.StructType) && length(target_ty.elements) == length(val_ty.elements)
+        for (te, ve) in zip(target_ty.elements, val_ty.elements)
+            has_boxed_field_mismatch(te, ve) && return true
+        end
+        return false
+    end
+    if isa(target_ty, LLVM.ArrayType) && isa(val_ty, LLVM.StructType) && target_ty.length == length(val_ty.elements)
+        te = target_ty.element_type
+        for ve in val_ty.elements
+            has_boxed_field_mismatch(te, ve) && return true
+        end
+        return false
+    end
+    if isa(target_ty, LLVM.StructType) && isa(val_ty, LLVM.ArrayType) && length(target_ty.elements) == val_ty.length
+        ve = val_ty.element_type
+        for te in target_ty.elements
+            has_boxed_field_mismatch(te, ve) && return true
+        end
+        return false
+    end
+    return false
+end
+
+function llvm_field_arity(@nospecialize(ft::Type))::Int
+    isghostty(ft) && return 0
+    if isa(ft, Union) && Base.isbitsunion(ft)
+        return all(isghostty, Base.uniontypes(ft)) ? 1 : 2
+    end
+    return 1
+end
+
+function prepare_boxed_fields!(
+        builder::LLVM.IRBuilder,
+        @nospecialize(jl_ty::DataType),
+        @nospecialize(target_ty::LLVM.LLVMType),
+        val::LLVM.Value,
+        name::String,
+    )::Vector{Any}
+    fields = Any[]
+    idx = 0
+    for k in 1:fieldcount(jl_ty)
+        ft = fieldtype(jl_ty, k)
+        arity = llvm_field_arity(ft)
+        arity == 0 && continue
+        if arity == 1
+            subval = extract_value!(builder, val, idx, "$(name)_ext_$(idx)")
+            te = isa(target_ty, LLVM.ArrayType) ? target_ty.element_type : (target_ty::LLVM.StructType).elements[idx + 1]
+            if is_tracked_ptr(te) && !is_jl_ptr(subval.value_type)
+                push!(fields, box_value!(builder, ft::DataType, subval, "$(name)_f$(idx)"))
+            elseif has_boxed_field_mismatch(te, subval.value_type)
+                push!(fields, prepare_boxed_fields!(builder, ft::DataType, te, subval, "$(name)_f$(idx)"))
+            else
+                push!(fields, subval)
+            end
+            idx += 1
+        else
+            for j in 0:(arity - 1)
+                push!(fields, extract_value!(builder, val, idx + j, "$(name)_ext_$(idx + j)"))
+            end
+            idx += arity
+        end
+    end
+    return fields
+end
+
+function store_prepared_fields!(
+        builder::LLVM.IRBuilder,
+        @nospecialize(target_ty::LLVM.LLVMType),
+        dst_ptr::LLVM.Value,
+        fields::Vector{Any},
+        name::String,
+    )
+    for (j, fval) in enumerate(fields)
+        fptr = inbounds_gep!(
+            builder,
+            target_ty,
+            dst_ptr,
+            [LLVM.ConstantInt(LLVM.IntType(64), 0), LLVM.ConstantInt(LLVM.IntType(32), j - 1)],
+            "$(name)_gep_$(j - 1)",
+        )
+        if fval isa Vector{Any}
+            te = isa(target_ty, LLVM.ArrayType) ? target_ty.element_type : (target_ty::LLVM.StructType).elements[j]
+            store_prepared_fields!(builder, te, fptr, fval, "$(name)_f$(j - 1)")
+        else
+            v = fval::LLVM.Value
+            fptr = pointercast!(builder, fptr, LLVM.PointerType(v.value_type, fptr.value_type.addrspace))
+            store!(builder, v, fptr)
+        end
+    end
+    return nothing
+end
+
+function box_value!(
+        builder::LLVM.IRBuilder,
+        @nospecialize(jl_ty::DataType),
+        val::LLVM.Value,
+        name::String,
+    )::LLVM.Value
+    @assert Base.isconcretetype(jl_ty) && !Base.allocatedinline(jl_ty)
+    target_ty = struct_to_llvm(jl_ty)
+    val_ty = val.value_type
+    if !has_boxed_field_mismatch(target_ty, val_ty)
+        obj = emit_allocobj!(builder, jl_ty, name)
+        st = store!(builder, val, struct_ptr!(builder, obj, val_ty))
+        LLVM.alignment!(st, Base.datatype_alignment(jl_ty))
+        return obj
+    end
+    # Box all mismatched descendants before allocating `obj` so `obj` is never live
+    # across a safepoint with uninitialized GC pointers and needs no write barrier.
+    fields = prepare_boxed_fields!(builder, jl_ty, target_ty, val, name)
+    obj = emit_allocobj!(builder, jl_ty, name)
+    store_prepared_fields!(builder, target_ty, struct_ptr!(builder, obj, target_ty), fields, name)
+    return obj
+end
+
+function store_sret_field!(
+        builder::LLVM.IRBuilder,
+        @nospecialize(jltype::LLVM.LLVMType),
+        sret::LLVM.Value,
+        field_idx::Int,
+        @nospecialize(field_jl_ty::Type),
+        eval::LLVM.Value,
+        name::String;
+        split_roots::Bool = true,
+    )
+    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    slot_ty = if isa(jltype, LLVM.ArrayType)
+        jltype.element_type
+    else
+        @assert isa(jltype, LLVM.StructType)
+        jltype.elements[field_idx + 1]
+    end
+    ptr = inbounds_gep!(
+        builder,
+        jltype,
+        sret,
+        [
+            LLVM.ConstantInt(LLVM.IntType(64), 0),
+            LLVM.ConstantInt(LLVM.IntType(32), field_idx),
+        ],
+        "$(name)_gep_$(field_idx)",
+    )
+    as = ptr.value_type.addrspace
+    if is_tracked_ptr(slot_ty) && !is_jl_ptr(eval.value_type)
+        obj = box_value!(builder, field_jl_ty::DataType, eval, "$(name)_box_$(field_idx)")
+        ptr = pointercast!(builder, ptr, LLVM.PointerType(T_prjlvalue, as), "$(name)_cast_$(field_idx)")
+        store!(builder, obj, ptr)
+    elseif has_boxed_field_mismatch(slot_ty, eval.value_type)
+        dt = field_jl_ty::DataType
+        idx = 0
+        for k in 1:fieldcount(dt)
+            ft = fieldtype(dt, k)
+            arity = llvm_field_arity(ft)
+            arity == 0 && continue
+            if arity == 1
+                subeval = extract_value!(builder, eval, idx, "$(name)_subext_$(field_idx)_$(idx)")
+                store_sret_field!(builder, slot_ty, ptr, idx, ft, subeval, "$(name)_f$(field_idx)"; split_roots)
+                idx += 1
+            else
+                for j in 0:(arity - 1)
+                    subeval = extract_value!(builder, eval, idx + j, "$(name)_subext_$(field_idx)_$(idx + j)")
+                    subptr = inbounds_gep!(
+                        builder,
+                        slot_ty,
+                        ptr,
+                        [LLVM.ConstantInt(LLVM.IntType(64), 0), LLVM.ConstantInt(LLVM.IntType(32), idx + j)],
+                        "$(name)_f$(field_idx)_gep_$(idx + j)",
+                    )
+                    subptr = pointercast!(builder, subptr, LLVM.PointerType(subeval.value_type, subptr.value_type.addrspace))
+                    store!(builder, subeval, subptr)
+                end
+                idx += arity
+            end
+        end
+    else
+        ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type, as), "$(name)_cast_$(field_idx)")
+        if split_roots
+            extract_struct_into!(builder, ptr, eval, "$(name)_extract_$(field_idx)")
+        else
+            store!(builder, eval, ptr)
+        end
+    end
+    return nothing
+end
+
 function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLVM.Value, name::String)
     count = 0
     jltype = src.value_type
@@ -5528,7 +5798,7 @@ function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLV
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     while length(todo) != 0
@@ -5586,7 +5856,7 @@ function copy_struct_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMType, dst::
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     if src.value_type.addrspace == 10
@@ -5820,7 +6090,7 @@ function lower_convention(
         if arg.rooted_typ !== nothing
 
             # There cannot exist a root arg if the original arg was boxed
-            @assert !GPUCompiler.deserves_argbox(arg.rooted_typ)
+            @assert !deserves_argbox(arg.rooted_typ)
 
             # There only can exist a rooting if the original argument was a bits_ref
             @assert arg.rooted_cc === GPUCompiler.BITS_REF
@@ -5843,7 +6113,7 @@ function lower_convention(
             @assert false "Unhandled rooted arg condition"
         end
 
-        if GPUCompiler.deserves_argbox(arg.typ)
+        if deserves_argbox(arg.typ)
             push!(boxedArgs, arg.arg_i)
             push!(wrapper_types, typ)
             push!(wrapper_attrs, LLVM.Attribute[])
@@ -7881,6 +8151,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 delete!(f.function_attributes, :returns_twice)
             end
         end
+        fold_invariant_agg_loads!(mod)
     else
         adjointf = primalf
         augmented_primalf = nothing
@@ -8313,7 +8584,7 @@ const DumpLLVMCall = Ref(false)
     ccexprs = Union{Expr, Symbol}[] # The expressions passed to the `llvmcall`
 
     if !isghostty(F) && !Core.Compiler.isconstType(F)
-        isboxed = GPUCompiler.deserves_argbox(F)
+        isboxed = deserves_argbox(F)
         argexpr = :(fn.val)
 
         if isboxed
@@ -8331,7 +8602,7 @@ const DumpLLVMCall = Ref(false)
             argexpr = :(fn.dval)
             F_ABI = F
             if width == 1
-                if (FA <: MixedDuplicated)
+                if (FA <: MixedDuplicated) || isboxed
                     push!(types, Any)
                 else
                     push!(types, F_ABI)
@@ -8341,7 +8612,7 @@ const DumpLLVMCall = Ref(false)
                     F_ABI = Base.RefValue{F_ABI}
                 end
                 F_ABI = NTuple{width, F_ABI}
-                isboxedvec = GPUCompiler.deserves_argbox(F_ABI)
+                isboxedvec = deserves_argbox(F_ABI)
                 if isboxedvec
                     push!(types, Any)
                 else
@@ -8368,7 +8639,7 @@ const DumpLLVMCall = Ref(false)
             continue
         end
 
-        isboxed = GPUCompiler.deserves_argbox(source_typ)
+        isboxed = deserves_argbox(source_typ)
 
         argexpr = if RawCall
             expr
@@ -8424,7 +8695,7 @@ const DumpLLVMCall = Ref(false)
             else
                 argexpr = Expr(:., expr, QuoteNode(:dval))
             end
-            isboxedvec = GPUCompiler.deserves_argbox(NTuple{width, source_typ})
+            isboxedvec = deserves_argbox(NTuple{width, source_typ})
             if isboxedvec
                 push!(types, Any)
             else
@@ -8454,7 +8725,7 @@ const DumpLLVMCall = Ref(false)
                 argexpr = Expr(:., expr, QuoteNode(:dval))
             end
             isboxedvec =
-                GPUCompiler.deserves_argbox(NTuple{width, Base.RefValue{source_typ}})
+                deserves_argbox(NTuple{width, Base.RefValue{source_typ}})
             if isboxedvec
                 push!(types, Any)
             else
@@ -8516,7 +8787,7 @@ const DumpLLVMCall = Ref(false)
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
-    (ir, fn, combinedReturn) = try
+    (ir, fn, combinedReturn, ret_boxed) = try
 
         if is_adjoint
             NT = Tuple{ActiveRetTypes...}
@@ -8640,7 +8911,8 @@ const DumpLLVMCall = Ref(false)
         T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
         T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
 
-        T_ret = jltype
+        ret_boxed = !(CC <: PrimalErrorThunk) && combinedReturn !== Union{} && !isghostty(combinedReturn) && deserves_retbox(combinedReturn)
+        T_ret = ret_boxed ? T_prjlvalue : jltype
         # if returnRoots
         #     T_ret = T_prjlvalue
         # end
@@ -8785,7 +9057,7 @@ const DumpLLVMCall = Ref(false)
 
             ir = convert(Vector{UInt8}, mod)
             fn = llvm_f.name
-            (ir, fn, combinedReturn)
+            (ir, fn, combinedReturn, ret_boxed)
         end
     finally
         deactivate(ctx)
@@ -8794,13 +9066,14 @@ const DumpLLVMCall = Ref(false)
 
     @assert length(types) == length(ccexprs)
 
+    llvmcall_rt = ret_boxed ? Any : combinedReturn
 
-    if !(PT <: InlineThunk || isghosttype(PT) || Core.Compiler.isconstType(PT))
-        return quote
+    call_expr = if !(PT <: InlineThunk || isghosttype(PT) || Core.Compiler.isconstType(PT))
+        quote
             Base.@_inline_meta
             Base.llvmcall(
                 ($ir, $fn),
-                $combinedReturn,
+                $llvmcall_rt,
                 Tuple{$PT, $(types...)},
                 fptr,
                 $(ccexprs...),
@@ -8821,11 +9094,11 @@ const DumpLLVMCall = Ref(false)
             push!(slot_types, Ptr{Cvoid})
             push!(slot_exprs, Expr(:call, :cglobal, isempty(lib) ? QuoteNode(fname) : Expr(:tuple, QuoteNode(fname), lib)))
         end
-        return quote
+        quote
             Base.@_inline_meta
             Base.llvmcall(
                 $llvmcall_mod,
-                $combinedReturn,
+                $llvmcall_rt,
                 Tuple{Ptr{Cvoid}, $(types...), $(slot_types...)},
                 current_pgcstack(),
                 $(ccexprs...),
@@ -8833,6 +9106,13 @@ const DumpLLVMCall = Ref(false)
             )
         end
     end
+    if ret_boxed
+        return quote
+            Base.@_inline_meta
+            Core.typeassert($call_expr, $combinedReturn)
+        end
+    end
+    return call_expr
 end
 
 ##

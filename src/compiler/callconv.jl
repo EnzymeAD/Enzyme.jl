@@ -163,7 +163,7 @@ function specsig(mi::Core.MethodInstance, @nospecialize(RT::Type); gcstack_arg::
         # A `Union` whose members are all ghosts returns only the selector
         # byte (the `Ghosts` return convention of `get_specsig_function`).
         retty = T_int8
-    elseif rt === Any || GPUCompiler.deserves_retbox(RT)
+    elseif rt === Any || deserves_retbox(RT)
         retty = T_prjlvalue
     else
         retty = convert(LLVMType, rt)
@@ -229,6 +229,8 @@ function deserves_argbox(@nospecialize(T::Type))::Bool
     Base.issingletontype(T) && return false
     return !Base.allocatedinline(T)
 end
+
+deserves_retbox(@nospecialize(T::Type))::Bool = deserves_argbox(T)
 
 """
     arg_kind(T) -> Symbol
