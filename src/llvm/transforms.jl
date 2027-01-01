@@ -602,7 +602,28 @@ function rewrite_abi_converter_calls!(mod::LLVM.Module, enzyme_ctx::EnzymeContex
     return nothing
 end
 
-function force_recompute!(mod::LLVM.Module)
+# Whether `inst` loads a data pointer that stays the same for as long as the object
+# holding it lives: that of the `GenericMemory` `mem` itself, the field after its
+# length, or that of an `Array` which cannot be resized. The pointer of a `Vector`
+# changes whenever the vector gets a new memory, as does that of any other mutable
+# `MemoryRef` field when it is assigned.
+function loads_fixed_data_ptr(inst::LLVM.LoadInst, mem::LLVM.Value, enzyme_ctx::Union{EnzymeContext, Nothing})
+    base, off = get_base_and_offset(inst.operands[1]; inst)
+    mem_base, mem_off = get_base_and_offset(mem; inst)
+    if base == mem_base && off == mem_off + sizeof(Csize_t)
+        return true
+    end
+    off == 0 || return false
+    legal, T, _ = abs_typeof(base, enzyme_ctx)
+    (legal && T isa DataType && T <: Array) || return false
+    N = T.parameters[2]
+    return N isa Int && N != 1
+end
+
+# Enzyme takes `enzyme_nocache` on a load to say both that its result cannot be cached
+# and that the memory it reads never changes. Of the pointers given to
+# `julia.gc_loaded`, the latter only holds for those which are fixed.
+function force_recompute!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing})
     for f in mod.functions, bb in f.blocks
         # iteration looks up the next instruction first, so `inst` can be erased
         for inst in bb.instructions
@@ -612,7 +633,8 @@ function force_recompute!(mod::LLVM.Module)
                     v = u.user
                     if isa(v, LLVM.CallInst)
                         cf = v.called_operand
-                        if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && v.operands[2] == inst
+                        if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && v.operands[2] == inst &&
+                                loads_fixed_data_ptr(inst, v.operands[1], enzyme_ctx)
                             has_loaded = true
                             break
                         end
@@ -622,7 +644,8 @@ function force_recompute!(mod::LLVM.Module)
                             v2 = u2.user
                             if isa(v2, LLVM.CallInst)
                                 cf = v2.called_operand
-                                if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && v2.operands[2] == v
+                                if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && v2.operands[2] == v &&
+                                        loads_fixed_data_ptr(inst, v2.operands[1], enzyme_ctx)
                                     has_loaded = true
                                     break
                                 end

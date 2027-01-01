@@ -461,3 +461,143 @@ end
 @testset "Shadow of an isbits-Union array" begin
     @test autodiff(Reverse, union_array_prod, Active, Active(3.0))[1][1] ≈ 12.0
 end
+
+function resize_in_loop_loss(u::Float64, n::Int)
+    k = Vector{Float64}(undef, 10)
+    s = 0.0
+    for _ in 1:n
+        k[5] = 0.5 * u
+        k[6] = 0.6 * u
+        if length(k) < 16
+            resize!(k, 16)
+        end
+        k[16] = k[6] + 0.16 * u
+        s += k[16] + k[5]
+        resize!(k, 10)
+    end
+    return s
+end
+
+function resize_in_loop_tuple_loss(u::NTuple{2, Float64}, n::Int)
+    k = Vector{NTuple{2, Float64}}(undef, 10)
+    s = 0.0
+    for _ in 1:n
+        k[5] = (0.5 * u[1], 0.5 * u[2])
+        k[6] = (0.6 * u[1], 0.6 * u[2])
+        if length(k) < 16
+            resize!(k, 16)
+        end
+        prev = k[6]
+        k[16] = (prev[1] + 0.16 * u[1], prev[2] + 0.16 * u[2])
+        s += k[16][1] + k[16][2] + k[5][1] + k[5][2]
+        resize!(k, 10)
+    end
+    return s
+end
+
+@noinline first_two_prod(x) = x[1] * x[2]
+
+function resize_after_call(u)
+    k = [u, 2u]
+    y = first_two_prod(k)
+    resize!(k, 16)
+    return y + k[1]
+end
+
+@testset "Vector used before it is resized" begin
+    @test autodiff(Reverse, resize_in_loop_loss, Active, Active(1.0), Const(1))[1][1] ≈ 1.26
+    @test autodiff(Reverse, resize_in_loop_loss, Active, Active(1.0), Const(2))[1][1] ≈ 2.52
+    @test autodiff(Reverse, resize_in_loop_loss, Active, Active(1.0), Const(3))[1][1] ≈ 3.78
+    g1 = autodiff(Reverse, resize_in_loop_tuple_loss, Active, Active((1.0, 2.0)), Const(1))[1][1]
+    @test g1[1] ≈ 1.26
+    @test g1[2] ≈ 1.26
+    g3 = autodiff(Reverse, resize_in_loop_tuple_loss, Active, Active((1.0, 2.0)), Const(3))[1][1]
+    @test g3[1] ≈ 3.78
+    @test g3[2] ≈ 3.78
+    # Not on Julia 1.10, where the data pointer of an array is still taken to
+    # never change.
+    @static if VERSION >= v"1.11-"
+        @test autodiff(Reverse, resize_after_call, Active, Active(3.0))[1][1] ≈ 13.0
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    mutable struct MemoryRefBox
+        ref::MemoryRef{Float64}
+    end
+
+    @noinline function MemoryRefBox(vals::Vector{Float64})
+        mem = Memory{Float64}(undef, length(vals))
+        copyto!(mem, vals)
+        return MemoryRefBox(memoryref(mem))
+    end
+
+    @noinline weak_memory(box::MemoryRefBox) = WeakRef(box.ref.mem)
+
+    function read_then_replace_ref(box::MemoryRefBox, next::MemoryRefBox)
+        s = box.ref[] * memoryref(box.ref, 2)[]
+        box.ref = next.ref
+        return s
+    end
+
+    # The copy takes the pointer of `box.ref` without its memory.
+    function copy_then_replace_ref(y::Memory{Float64}, box::MemoryRefBox, next::MemoryRefBox)
+        c = box.ref[] > 0.0
+        unsafe_copyto!(memoryref(y), box.ref, 2)
+        box.ref = next.ref
+        return c ? y[1] * y[2] : 0.0
+    end
+
+    @testset "MemoryRef used before it is replaced" begin
+        box = MemoryRefBox([3.0, 5.0])
+        dbox = MemoryRefBox([0.0, 0.0])
+        next = MemoryRefBox([7.0, 9.0])
+        dnext = MemoryRefBox([0.0, 0.0])
+        dmem = dbox.ref.mem
+
+        forward, reverse = autodiff_thunk(
+            ReverseSplitNoPrimal,
+            Const{typeof(read_then_replace_ref)},
+            Active,
+            Duplicated{MemoryRefBox},
+            Duplicated{MemoryRefBox},
+        )
+        args = (Duplicated(box, dbox), Duplicated(next, dnext))
+        tape = forward(Const(read_then_replace_ref), args...)[1]
+        reverse(Const(read_then_replace_ref), args..., 1.0, tape)
+        @test dmem == [5.0, 3.0]
+        @test dnext.ref.mem == [0.0, 0.0]
+    end
+
+    @testset "Memory of a replaced MemoryRef stays alive for the reverse pass" begin
+        y = Memory{Float64}(undef, 2)
+        dy = fill!(Memory{Float64}(undef, 2), 0.0)
+        box = MemoryRefBox([3.0, 5.0])
+        dbox = MemoryRefBox([0.0, 0.0])
+        next = MemoryRefBox([7.0, 9.0])
+        dnext = MemoryRefBox([0.0, 0.0])
+        # Once the forward pass has run, `dbox` no longer refers to this memory.
+        old = weak_memory(dbox)
+
+        forward, reverse = autodiff_thunk(
+            ReverseSplitNoPrimal,
+            Const{typeof(copy_then_replace_ref)},
+            Active,
+            Duplicated{Memory{Float64}},
+            Duplicated{MemoryRefBox},
+            Duplicated{MemoryRefBox},
+        )
+        args = (Duplicated(y, dy), Duplicated(box, dbox), Duplicated(next, dnext))
+        tape = forward(Const(copy_then_replace_ref), args...)[1]
+        GC.gc(true)
+        @test old.value !== nothing
+        # The reverse pass writes through the pointer, so it can only run if the
+        # memory is still there.
+        if old.value !== nothing
+            reverse(Const(copy_then_replace_ref), args..., 1.0, tape)
+            @test old.value == [5.0, 3.0]
+            @test dnext.ref.mem == [0.0, 0.0]
+            @test dy == [0.0, 0.0]
+        end
+    end
+end

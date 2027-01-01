@@ -23,7 +23,12 @@ using Enzyme, Test
         @static if VERSION < v"1.11-"
             @test Tuple{Float64, Float64} === TapeType
         else
-            @test NamedTuple{(Symbol("1"), Symbol("2"), Symbol("3")), Tuple{Any, Float64, Float64}} === TapeType
+            # The memory of the array and its pointer, whose order depends on bounds checking.
+            tape_types = fieldtypes(TapeType)
+            @test length(tape_types) == 4
+            @test count(==(Float64), tape_types) == 2
+            @test count(==(Any), tape_types) == 1
+            @test count(T -> T <: Core.LLVMPtr, tape_types) == 1
         end
         Ret = Active
         fwd, rev = Enzyme.autodiff_deferred_thunk(
