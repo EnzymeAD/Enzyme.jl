@@ -138,6 +138,133 @@ end
     end
 end
 
+if VERSION >= v"1.12"
+    @testset "Keep unused roots of split returns" begin
+        for union_return in (false, true), constant_roots in (false, true)
+            LLVM.Context() do _
+                buffer_type = union_return ? "[8 x i8]" : "{ i8, {} addrspace(10)* }"
+                buffer_attr = union_return ? "\"enzymejl_sret_union_bytes\"=\"8\"" : "sret($buffer_type)"
+                return_type = union_return ? "{ {} addrspace(10)*, i8 }" : "void"
+                return_inst = union_return ? "ret $return_type { {} addrspace(10)* null, i8 1 }" : "ret void"
+                call_result = union_return ? "%result = " : ""
+                selector = union_return ? "%selector = extractvalue $return_type %result, 1" : ""
+                ret_value = union_return ? "%selector" : "0"
+                global_roots = constant_roots ? "@roots = internal global [1 x {} addrspace(10)*] zeroinitializer" : ""
+                local_roots = constant_roots ? "" : "%roots = alloca [1 x {} addrspace(10)*]"
+                roots_argument = constant_roots ? "@roots" : "%roots"
+                ir = """
+                $global_roots
+                define internal $return_type @split($buffer_type* $buffer_attr %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8 %unused) {
+                    %payload = getelementptr $buffer_type, $buffer_type* %data, i32 0, i32 0
+                    store i8 42, i8* %payload
+                    %root = getelementptr [1 x {} addrspace(10)*], [1 x {} addrspace(10)*]* %roots, i32 0, i32 0
+                    store {} addrspace(10)* null, {} addrspace(10)** %root
+                    $return_inst
+                }
+                define i8 @caller() {
+                    %data = alloca $buffer_type
+                    $local_roots
+                    $(call_result)call $return_type @split($buffer_type* $buffer_attr %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" $roots_argument, i8 3)
+                    $selector
+                    %payload = getelementptr $buffer_type, $buffer_type* %data, i32 0, i32 0
+                    %loaded = load i8, i8* %payload
+                    %sum = add i8 %loaded, $ret_value
+                    ret i8 %sum
+                }
+                """
+                LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                    callee = mod.functions["split"]
+                    @test Enzyme.Compiler.needs_split_return_roots(callee, Int32(2))
+                    @test !Enzyme.Compiler.needs_split_return_roots(callee, Int32(3))
+                    push!(callee.parameter_attributes[2], Enzyme.Compiler.nocapture_attr())
+                    Enzyme.Compiler.propagate_returned!(mod)
+                    LLVM.verify(mod)
+                    callee = mod.functions["split"]
+                    @test length(callee.parameters) == 2
+                    @test length(callee.parameters) >= 2 && haskey(callee.parameter_attributes[2], "enzymejl_returnRoots")
+                end
+            end
+        end
+    end
+
+    @testset "Recognize nonadjacent return roots" begin
+        LLVM.Context() do _
+            ir = """
+            define void @inspect({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, i8 %separator, {} addrspace(10)** "enzymejl_returnRoots"="1" %roots, {} addrspace(10)** "enzymejl_returnRoots_v"="1" %unused) {
+                %root = load {} addrspace(10)*, {} addrspace(10)** %roots
+                ret void
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                callee = mod.functions["inspect"]
+                @test Enzyme.Compiler.needs_split_return_roots(callee, 3)
+                @test Enzyme.Compiler.needs_split_return_roots(callee, 4)
+            end
+        end
+    end
+
+    @testset "Unused return roots stay in Julia's convention alone" begin
+        LLVM.Context() do _
+            tracked_pointer = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Enzyme.Compiler.Tracked)
+            shadow_type = LLVM.StructType(LLVM.LLVMType[LLVM.Int8Type(), tracked_pointer])
+            shadow_type_address = UInt(Base.unsafe_convert(LLVM.API.LLVMTypeRef, shadow_type))
+            ir = """
+            define void @julia({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, {} addrspace(10)** "enzymejl_returnRoots"="1" %roots) {
+                ret void
+            }
+            define internal i8 @reverse({ i8, {} addrspace(10)* }* "enzyme_sret"="$shadow_type_address" %shadow, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots) {
+                %scalar = getelementptr { i8, {} addrspace(10)* }, { i8, {} addrspace(10)* }* %shadow, i32 0, i32 0
+                %gradient = load i8, i8* %scalar
+                ret i8 %gradient
+            }
+            define i8 @reverse_caller({ i8, {} addrspace(10)* }* %shadow) {
+                %gradient = call i8 @reverse({ i8, {} addrspace(10)* }* %shadow, [1 x {} addrspace(10)*]* undef)
+                ret i8 %gradient
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                @test Enzyme.Compiler.needs_split_return_roots(mod.functions["julia"], 2)
+                reverse_fn = mod.functions["reverse"]
+                @test Enzyme.sret_ty(reverse_fn, 1) == shadow_type
+                @test !Enzyme.Compiler.needs_split_return_roots(reverse_fn, 2)
+                Enzyme.Compiler.propagate_returned!(mod)
+                LLVM.verify(mod)
+                @test length(mod.functions["reverse"].parameters) == 1
+            end
+        end
+    end
+
+    # Roots without their buffer would be as wrong as a buffer without its roots.
+    @testset "Remove the buffer and the roots of an ignored return together" begin
+        LLVM.Context() do _
+            ir = """
+            define internal void @split({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8* %out) noinline {
+                %payload = getelementptr { i8, {} addrspace(10)* }, { i8, {} addrspace(10)* }* %data, i32 0, i32 0
+                store i8 42, i8* %payload
+                %root = getelementptr [1 x {} addrspace(10)*], [1 x {} addrspace(10)*]* %roots, i32 0, i32 0
+                store {} addrspace(10)* null, {} addrspace(10)** %root
+                store i8 7, i8* %out
+                ret void
+            }
+            define void @caller(i8* %out) {
+                %data = alloca { i8, {} addrspace(10)* }
+                %roots = alloca [1 x {} addrspace(10)*]
+                call void @split({ i8, {} addrspace(10)* }* sret({ i8, {} addrspace(10)* }) %data, [1 x {} addrspace(10)*]* "enzymejl_returnRoots"="1" %roots, i8* %out)
+                ret void
+            }
+            """
+            LLVM.@dispose mod = parse(LLVM.Module, ir) begin
+                for index in 1:2
+                    push!(mod.functions["split"].parameter_attributes[index], Enzyme.Compiler.nocapture_attr())
+                end
+                Enzyme.Compiler.propagate_returned!(mod)
+                LLVM.verify(mod)
+                @test length(mod.functions["split"].parameters) == 1
+            end
+        end
+    end
+end
+
 @testset "Recursively dead function removal" begin
     @test @filecheck begin
         # Both the recursive function and its callee are dead and must be removed.
