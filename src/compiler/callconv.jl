@@ -403,21 +403,41 @@ function native_invoke_available(mod::LLVM.Module)::Bool
     return !generating_output() && module_targets_host(mod)
 end
 
+"""
+    native_typeinf_world() -> UInt
+
+The world to run `NativeInterpreter` in, with `Enzyme._call_in_world`: Julia's frozen
+compiler world (`jl_typeinf_world`) rather than the current session world, where custom
+`AbstractInterpreter` methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage
+`typeinf_ext` specializations. Calling into it also leaves no backedge from Enzyme's
+compiler to Julia's inference, which the methods a package adds to `Base` invalidate.
+"""
+function native_typeinf_world()::UInt
+    tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
+    return tw == 0 ? ccall(:jl_get_tls_world_age, UInt, ()) : tw
+end
+
 function _codeinst_impl(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
     @static if VERSION >= v"1.12-"
         CC = Core.Compiler
-        # Run `NativeInterpreter` in Julia's frozen compiler world (`jl_typeinf_world`)
-        # rather than the current session world, where custom `AbstractInterpreter`
-        # methods (GPUCompiler, Enzyme, REPL) invalidate the sysimage `typeinf_ext`
-        # specializations.
-        tw = UInt(unsafe_load(cglobal(:jl_typeinf_world, Csize_t)))
-        if tw == 0
-            tw = ccall(:jl_get_tls_world_age, UInt, ())
-        end
+        tw = native_typeinf_world()
         interp = Enzyme._call_in_world(tw, CC.NativeInterpreter, world)::CC.NativeInterpreter
         ci = Enzyme._call_in_world(tw, CC.typeinf_ext, interp, mi, CC.SOURCE_MODE_ABI)
         ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, ci, CC.SOURCE_MODE_ABI)
-        return ci isa Core.CodeInstance ? ci : nothing
+        ci isa Core.CodeInstance || return nothing
+        # Since Julia 1.14, a method whose cached CodeInstance lost its source (one inferred
+        # for a caller only, say) is inferred again, and when it is recursive `typeinf_ext`
+        # returns the CodeInstance of that inference, which is valid for `world` only and
+        # not in the cache of `mi`. The JIT compiles the cached one its calls refer to,
+        # and never the one returned: take the cached one, which a native call runs too.
+        if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, ci))
+            cache = Enzyme._call_in_world(tw, CC.code_cache, interp)
+            cached = Enzyme._call_in_world(tw, CC.get, cache, mi, nothing)
+            cached isa Core.CodeInstance || return nothing
+            ci = Enzyme._call_in_world(tw, CC.add_codeinsts_to_jit!, interp, cached, CC.SOURCE_MODE_ABI)
+            ci isa Core.CodeInstance || return nothing
+        end
+        return ci
     else
         # The runtime's own compilation entry: infer with the native
         # interpreter, hand the result to the JIT, and return the
@@ -664,6 +684,8 @@ function materialize_native_invokes!(mode::API.CDerivativeMode, mod::LLVM.Module
     for fn in collect(mod.functions)
         isdeclaration(fn) || continue
         haskey(fn.function_attributes, "enzymejl_native_invoke") || continue
+        # A callee Enzyme never differentiates needs no body (see `bind_native_callees!`).
+        haskey(fn.function_attributes, "enzymejl_native_inactive") && continue
         mi, RT = enzyme_custom_extract_mi(fn)
         llvmf = nested_codegen!(mode, mod, mi, true)
         check_specsig(llvmf, mi, enzyme_custom_extract_mi(llvmf)[2])
