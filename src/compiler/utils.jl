@@ -635,3 +635,23 @@ function calling_conv_fixup(
     end
     throw(AssertionError(msg2))
 end
+
+"""
+    inline_union_elements(T, field) -> Integer
+
+The number of LLVM elements that Julia gives the `field` of `T`, whose type is a union stored inline.
+Integers of the union's alignment hold the data, `i8`s hold the rest of it, and one more `i8` selects the type.
+A union of types without data has the selector alone.
+This follows `_julia_struct_to_llvm` in Julia's `src/cgutils.cpp`.
+"""
+function inline_union_elements(@nospecialize(T::DataType), field::Integer)::Integer
+    slot = Int(field)
+    data = Int(Base.DataTypeFieldDesc(T)[slot].size) - 1
+    data == 0 && return 1
+    _, _, alignment = Base.uniontype_layout(typed_fieldtype(T, slot))
+    # Julia caps primitive alignment at MAX_ALIGN. UInt128 has a natural alignment of 16.
+    alignment_limit = Base.datatype_alignment(UInt128)
+    padding = alignment > alignment_limit ? 1 : 0
+    width = min(alignment, alignment_limit)
+    return padding + data ÷ width + data % width + 1
+end

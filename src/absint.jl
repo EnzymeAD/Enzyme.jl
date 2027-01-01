@@ -1192,23 +1192,25 @@ function abs_typeof(
                         continue
                     end
 
-                    # Extra i8 at the end of an inline union type
-                    inline_union = !desc[i].isptr && styp isa Union
+                    if !desc[i].isptr && styp isa Union
+                        elements = inline_union_elements(typ, i)
+                        if ind == cnt + elements - 1
+                            typ = UInt8
+                            break
+                        elseif cnt <= ind < cnt + elements
+                            # One of several integers has no Julia type of its own.
+                            elements == 2 || return (false, nothing, nothing)
+                            typ = remove_nothing_from_union_type(styp)
+                            break
+                        end
+                        cnt += elements
+                        continue
+                    end
                     if cnt == ind
                         typ = styp
-                        if inline_union
-                            typ = remove_nothing_from_union_type(typ)
-                        end
                         break
                     end
                     cnt += 1
-                    if inline_union
-                        if cnt == ind
-                            typ = UInt8
-                            break
-                        end
-                        cnt += 1
-                    end
                 end
             end
             if Base.allocatedinline(typ)
