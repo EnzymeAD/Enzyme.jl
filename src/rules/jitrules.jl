@@ -268,7 +268,43 @@ function setup_macro_wraps(
         dfns
 end
 
-function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
+function specialize_invoke_mi(mi, @nospecialize(FT::Type), @nospecialize(tt::Type))
+    if mi isa Core.CodeInstance
+        mi = mi.def
+        @static if isdefined(Core, :ABIOverride)
+            if mi isa Core.ABIOverride
+                mi = mi.def
+            end
+        end
+    end
+    m = mi isa Core.MethodInstance ? mi.def : mi
+    m isa Method || return Val(0)
+    sig = Tuple{FT, (tt.parameters::Core.SimpleVector)...}
+    if mi isa Core.MethodInstance && mi.specTypes === sig
+        return mi
+    end
+    ti, env = ccall(
+        :jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig
+    )::Core.SimpleVector
+    ti === Union{} && return Val(0)
+    return ccall(
+        :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+        (Any, Any, Any), m, ti, env
+    )::Core.MethodInstance
+end
+
+function runtime_primal_return_type(
+        mode, mi::Core.MethodInstance, @nospecialize(FT::Type), @nospecialize(tt::Type)
+    )
+    return Compiler.primal_return_type_world(mode, GPUCompiler.tls_world_age(), mi)
+end
+function runtime_primal_return_type(
+        mode, ::Val{0}, @nospecialize(FT::Type), @nospecialize(tt::Type)
+    )
+    return Compiler.primal_return_type(mode, FT, tt)
+end
+
+function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns; invoke_mi::Bool = false)
     nnothing = Vector{Nothing}(undef, Width + 1)
     nres = Vector{Expr}(undef, Width + 1)
     fill!(nnothing, nothing)
@@ -311,7 +347,11 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
         tt = Tuple{$(ElTypes...)}
         tt′ = Tuple{$(Types...)}
         FT = Core.Typeof(f)
-        rt = Compiler.primal_return_type(Forward, FT, tt)
+        $(invoke_mi ? :(spec_mi = specialize_invoke_mi(mi, FT, tt)) : nothing)
+        rt = $(
+            invoke_mi ? :(runtime_primal_return_type(Forward, spec_mi, FT, tt)) :
+                :(Compiler.primal_return_type(Forward, FT, tt))
+        )
         annotation = guess_activity(rt, API.DEM_ForwardMode)
 
         if annotation <: DuplicatedNoNeed
@@ -329,7 +369,7 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
         end
 
         forward = thunk(
-            Val(0),
+            $(invoke_mi ? :spec_mi : :(Val(0))),
             dupClosure ? $dupty : Const{FT},
             annotation,
             tt′,
@@ -392,7 +432,23 @@ end
     return body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
 end
 
-function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs, dfns)
+@generated function runtime_invoke_fwd(
+        activity::Type{Val{ActivityTup}},
+        runtimeActivity::Val{RuntimeActivity},
+        strongZero::Val{StrongZero},
+        width::Val{Width},
+        RT::Val{ReturnType},
+        mi,
+        f::F,
+        df::DF,
+        allargs...,
+    ) where {ActivityTup, RuntimeActivity, StrongZero, Width, ReturnType, F, DF}
+    N = div(length(allargs) + 2, Width + 1) - 1
+    _, _, primtypes, _, _, wrapped, _, _, _, dfns = setup_macro_wraps(true, N, Width, :allargs)
+    return body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns; invoke_mi = true)
+end
+
+function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs, dfns; invoke_mi::Bool = false)
     nres = Vector{Symbol}(undef, Width + 1)
     fill!(nres, :origRet)
     nzeros = Vector{Expr}(undef, Width)
@@ -524,7 +580,11 @@ function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs,
 
             tt = Tuple{$(ElTypes...)}
 
-            rt = Compiler.primal_return_type(Reverse, FT, tt)
+            $(invoke_mi ? :(spec_mi = specialize_invoke_mi(mi, FT, tt)) : nothing)
+            rt = $(
+                invoke_mi ? :(runtime_primal_return_type(Reverse, spec_mi, FT, tt)) :
+                    :(Compiler.primal_return_type(Reverse, FT, tt))
+            )
             annotation0 = guess_activity(rt, API.DEM_ReverseModePrimal)
 
             annotationA = if $Width != 1 && annotation0 <: Duplicated
@@ -535,13 +595,13 @@ function body_runtime_generic_augfwd(N, Width, wrapped, primttypes, active_refs,
                 annotation0
             end
             forward, adjoint = thunk(
-                Val(0),
+                $(invoke_mi ? :spec_mi : :(Val(0))),
                 dupClosure0 ? $dupty : Const{FT},
                 annotationA,
                 Tuple{$(Types...)},
                 Val(API.DEM_ReverseModePrimal),
                 width,
-                ModifiedBetween,
+                $(invoke_mi ? :(Val(Base.tail(MB))) : :ModifiedBetween),
                 Val(true),
                 Val(false),
                 FFIABI,
@@ -617,6 +677,24 @@ end
     return body_runtime_generic_augfwd(N, Width, wrapped, primtypes, active_refs, dfns)
 end
 
+@generated function runtime_invoke_augfwd(
+        activity::Type{Val{ActivityTup}},
+        runtimeActivity::Val{RuntimeActivity},
+        strongZero::Val{StrongZero},
+        width::Val{Width},
+        ModifiedBetween::Val{MB},
+        RT::Val{ReturnType},
+        mi,
+        f::F,
+        df::DF,
+        allargs...,
+    )::ReturnType where {ActivityTup, MB, RuntimeActivity, StrongZero, Width, ReturnType, F, DF}
+    N = div(length(allargs) + 2, Width + 1) - 1
+    _, _, primtypes, _, _, wrapped, _, _, active_refs, dfns =
+        setup_macro_wraps(false, N, Width, :allargs)
+    return body_runtime_generic_augfwd(N, Width, wrapped, primtypes, active_refs, dfns; invoke_mi = true)
+end
+
 function nonzero_active_data(x::T) where {T <: AbstractFloat}
     return x != zero(T)
 end
@@ -650,7 +728,8 @@ function body_runtime_generic_rev(
         primttypes,
         shadowargs,
         active_refs,
-        dfns,
+        dfns;
+        invoke_mi::Bool = false,
     )
     outs = Vector{Expr}(undef, N * Width)
     for i in 1:N
@@ -762,7 +841,11 @@ function body_runtime_generic_rev(
                 false
             end
             tt = Tuple{$(ElTypes...)}
-            rt = Compiler.primal_return_type(Reverse, FT, tt)
+            $(invoke_mi ? :(spec_mi = specialize_invoke_mi(mi, FT, tt)) : nothing)
+            rt = $(
+                invoke_mi ? :(runtime_primal_return_type(Reverse, spec_mi, FT, tt)) :
+                    :(Compiler.primal_return_type(Reverse, FT, tt))
+            )
             annotation0 = guess_activity(rt, API.DEM_ReverseModePrimal)
 
             annotation = if $Width != 1 && annotation0 <: Duplicated
@@ -774,13 +857,13 @@ function body_runtime_generic_rev(
             end
 
             _, adjoint = thunk(
-                Val(0),
+                $(invoke_mi ? :spec_mi : :(Val(0))),
                 dupClosure0 ? $dupty : Const{FT},
                 annotation,
                 Tuple{$(Types...)},
                 Val(API.DEM_ReverseModePrimal),
                 width,
-                ModifiedBetween,
+                $(invoke_mi ? :(Val(Base.tail(MB))) : :ModifiedBetween),
                 Val(true),
                 Val(false),
                 FFIABI,
@@ -867,6 +950,35 @@ end
         batchshadowargs,
         active_refs,
         dfns,
+    )
+end
+
+@generated function runtime_invoke_rev(
+        activity::Type{Val{ActivityTup}},
+        runtimeActivity::Val{RuntimeActivity},
+        strongZero::Val{StrongZero},
+        width::Val{Width},
+        ModifiedBetween::Val{MB},
+        atomic::Val{Atomic},
+        tape::TapeType,
+        mi,
+        f::F,
+        df::DF,
+        allargs...,
+    ) where {ActivityTup, MB, RuntimeActivity, StrongZero, Width, Atomic, TapeType, F, DF}
+    N = div(length(allargs) + 2, Width + 1) - 1
+    _, _, primtypes, _, _, wrapped, batchshadowargs, _, active_refs, dfns =
+        setup_macro_wraps(false, N, Width, :allargs)
+    return body_runtime_generic_rev(
+        N,
+        Width,
+        Atomic,
+        wrapped,
+        primtypes,
+        batchshadowargs,
+        active_refs,
+        dfns;
+        invoke_mi = true,
     )
 end
 
@@ -1912,6 +2024,9 @@ end
 set_fn_max_args(runtime_generic_fwd)
 set_fn_max_args(runtime_generic_augfwd)
 set_fn_max_args(runtime_generic_rev)
+set_fn_max_args(runtime_invoke_fwd)
+set_fn_max_args(runtime_invoke_augfwd)
+set_fn_max_args(runtime_invoke_rev)
 set_fn_max_args(runtime_iterate_fwd)
 set_fn_max_args(runtime_iterate_augfwd)
 set_fn_max_args(runtime_iterate_rev)
@@ -2066,7 +2181,7 @@ function generic_setup(
         for idx in 1:(ops_count + firstconst)
             push!(ModifiedBetween, uncacheable[(start - 1) + idx] != 0)
         end
-        if func == runtime_generic_rev
+        if func == runtime_generic_rev || func == runtime_invoke_rev
             pushfirst!(vals, unsafe_to_llvm(B, Val(get_atomic_add(gutils))))
         end
         pushfirst!(vals, unsafe_to_llvm(B, Val((ModifiedBetween...,))))
@@ -2873,13 +2988,15 @@ function common_invoke_fwd(offset, B, orig, gutils, normalR, shadowR)
     width = get_width(gutils)
     sret = generic_setup(
         orig,
-        runtime_generic_fwd,
+        runtime_invoke_fwd,
         AnyArray(1 + Int(width)),
         gutils,
-        offset + 1,
+        offset,
         B,
         false,
-        enzyme_ctx,
+        enzyme_ctx;
+        firstconst = true,
+        firstconst_after_tape = false,
     ) #=start=#
     AT = LLVM.ArrayType(T_prjlvalue, 1 + Int(width))
 
@@ -2950,13 +3067,15 @@ function common_invoke_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
     width = get_width(gutils)
     sret = generic_setup(
         orig,
-        runtime_generic_augfwd,
+        runtime_invoke_augfwd,
         AnyArray(2 + Int(width)),
         gutils,
-        offset + 1,
+        offset,
         B,
         false,
-        enzyme_ctx,
+        enzyme_ctx;
+        firstconst = true,
+        firstconst_after_tape = false,
     ) #=start=#
     AT = LLVM.ArrayType(T_prjlvalue, 2 + Int(width))
 
@@ -3023,7 +3142,19 @@ function common_invoke_rev(offset, B, orig, gutils, tape)
     end
 
     width = get_width(gutils)
-    generic_setup(orig, runtime_generic_rev, Nothing, gutils, offset + 1, B, true, enzyme_ctx; tape) #=start=#
+    generic_setup(
+        orig,
+        runtime_invoke_rev,
+        Nothing,
+        gutils,
+        offset,
+        B,
+        true,
+        enzyme_ctx;
+        tape,
+        firstconst = true,
+        firstconst_after_tape = false,
+    ) #=start=#
 
     return nothing
 end
