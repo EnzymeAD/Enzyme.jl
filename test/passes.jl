@@ -717,6 +717,178 @@ end
     @test !occursin("add nuw", ir)
 end
 
+@testset "nodecayed_phis! unfold_decayed_phi_loads!" begin
+    function run_nodecayed_ir(body::String)
+        return LLVM.Context() do ctx
+            mod = parse(
+                LLVM.Module,
+                """
+                source_filename = "start"
+                target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+                target triple = "x86_64-linux-gnu"
+
+                declare void @side_effect()
+                declare void @use_derived(i8 addrspace(11)*)
+
+                $body
+
+                attributes #0 = { "enzymejl_world"="1" }
+                """,
+            )
+            Enzyme.Compiler.nodecayed_phis!(mod)
+            LLVM.verify(mod)
+            string(mod)
+        end
+    end
+
+    # Mixed addrspace(11) argument + addrspace(10) heap object, with both a direct
+    # load and a constant-offset GEP + load (gpena/Bramble.jl#1694).
+    ir = run_nodecayed_ir(
+        """
+        define i64 @arg_and_heap_gep(i1 %cond, i8 addrspace(11)* %arg, {} addrspace(10)* %obj) #0 {
+        top:
+          br i1 %cond, label %heap, label %from_arg
+
+        heap:
+          %bc = bitcast {} addrspace(10)* %obj to i8 addrspace(10)*
+          %p_heap = addrspacecast i8 addrspace(10)* %bc to i8 addrspace(11)*
+          br label %merge
+
+        from_arg:
+          %p_arg = getelementptr inbounds i8, i8 addrspace(11)* %arg, i64 40
+          br label %merge
+
+        merge:
+          %p = phi i8 addrspace(11)* [ %p_heap, %heap ], [ %p_arg, %from_arg ]
+          %p8 = getelementptr inbounds i8, i8 addrspace(11)* %p, i64 8
+          %p_i64 = bitcast i8 addrspace(11)* %p to i64 addrspace(11)*
+          %p8_i64 = bitcast i8 addrspace(11)* %p8 to i64 addrspace(11)*
+          %v0 = load i64, i64 addrspace(11)* %p_i64, align 8
+          %v1 = load i64, i64 addrspace(11)* %p8_i64, align 8
+          %sum = add i64 %v0, %v1
+          ret i64 %sum
+        }
+        """,
+    )
+    @test !occursin("nodecayed", ir)
+    @test !occursin("unreachable", ir)
+    @test occursin("phi i64", ir)
+
+    # Heterogeneous constant offsets into different addrspace(10) objects (#4093),
+    # including a speculative load on an edge from a conditional branch.
+    ir_het = run_nodecayed_ir(
+        """
+        define i64 @het_offsets_spec(i1 %c, {} addrspace(10)* dereferenceable(24) align 8 %a, {} addrspace(10)* %b) #0 {
+        top:
+          %a8 = bitcast {} addrspace(10)* %a to i8 addrspace(10)*
+          %a11 = addrspacecast i8 addrspace(10)* %a8 to i8 addrspace(11)*
+          br i1 %c, label %other, label %merge
+
+        other:
+          %b8 = bitcast {} addrspace(10)* %b to i8 addrspace(10)*
+          %b11 = addrspacecast i8 addrspace(10)* %b8 to i8 addrspace(11)*
+          %b_off = getelementptr inbounds i8, i8 addrspace(11)* %b11, i64 8
+          br label %merge
+
+        merge:
+          %p = phi i8 addrspace(11)* [ %a11, %top ], [ %b_off, %other ]
+          %pi = bitcast i8 addrspace(11)* %p to i64 addrspace(11)*
+          %v = load i64, i64 addrspace(11)* %pi, align 8, !noundef !0
+          ret i64 %v
+        }
+        !0 = !{}
+        """,
+    )
+    @test !occursin("nodecayed", ir_het)
+    @test occursin("phi i64", ir_het)
+    # The speculative load in `top` must drop `!noundef`, while `other` keeps it.
+    @test @filecheck begin
+        @check_label "top:"
+        @check "load i64"
+        @check_not "!noundef"
+        @check_label "other:"
+        @check "load i64"
+        @check_same "!noundef"
+        ir_het
+    end
+
+    # Must NOT speculate when the conditional predecessor's argument is not dereferenceable.
+    ir_nospec = run_nodecayed_ir(
+        """
+        define i64 @het_offsets_nospec(i1 %c, {} addrspace(10)* %a, {} addrspace(10)* %b) #0 {
+        top:
+          %a8 = bitcast {} addrspace(10)* %a to i8 addrspace(10)*
+          %a11 = addrspacecast i8 addrspace(10)* %a8 to i8 addrspace(11)*
+          br i1 %c, label %other, label %merge
+
+        other:
+          %b8 = bitcast {} addrspace(10)* %b to i8 addrspace(10)*
+          %b11 = addrspacecast i8 addrspace(10)* %b8 to i8 addrspace(11)*
+          %b_off = getelementptr inbounds i8, i8 addrspace(11)* %b11, i64 8
+          br label %merge
+
+        merge:
+          %p = phi i8 addrspace(11)* [ %a11, %top ], [ %b_off, %other ]
+          %pi = bitcast i8 addrspace(11)* %p to i64 addrspace(11)*
+          %v = load i64, i64 addrspace(11)* %pi, align 8
+          ret i64 %v
+        }
+        """,
+    )
+    @test occursin("nodecayed.p", ir_nospec)
+
+    # Must NOT speculate a GC-tracked (addrspace(10)) pointer load on a conditional edge.
+    ir_nospec_gc = run_nodecayed_ir(
+        """
+        define {} addrspace(10)* @het_offsets_nospec_gc(i1 %c, {} addrspace(10)* dereferenceable(24) align 8 %a, {} addrspace(10)* %b) #0 {
+        top:
+          %a8 = bitcast {} addrspace(10)* %a to i8 addrspace(10)*
+          %a11 = addrspacecast i8 addrspace(10)* %a8 to i8 addrspace(11)*
+          br i1 %c, label %other, label %merge
+
+        other:
+          %b8 = bitcast {} addrspace(10)* %b to i8 addrspace(10)*
+          %b11 = addrspacecast i8 addrspace(10)* %b8 to i8 addrspace(11)*
+          %b_off = getelementptr inbounds i8, i8 addrspace(11)* %b11, i64 8
+          br label %merge
+
+        merge:
+          %p = phi i8 addrspace(11)* [ %a11, %top ], [ %b_off, %other ]
+          %pp = bitcast i8 addrspace(11)* %p to {} addrspace(10)* addrspace(11)*
+          %v = load {} addrspace(10)*, {} addrspace(10)* addrspace(11)* %pp, align 8
+          ret {} addrspace(10)* %v
+        }
+        """,
+    )
+    @test occursin("nodecayed.p", ir_nospec_gc)
+
+    # Must NOT unfold across an intervening side effect.
+    ir_effect = run_nodecayed_ir(
+        """
+        define i64 @intervening_effect(i1 %c, i8 addrspace(11)* %arg, {} addrspace(10)* %obj) #0 {
+        top:
+          br i1 %c, label %heap, label %from_arg
+
+        heap:
+          %bc = bitcast {} addrspace(10)* %obj to i8 addrspace(10)*
+          %p_heap = addrspacecast i8 addrspace(10)* %bc to i8 addrspace(11)*
+          br label %merge
+
+        from_arg:
+          br label %merge
+
+        merge:
+          %p = phi i8 addrspace(11)* [ %p_heap, %heap ], [ %arg, %from_arg ]
+          call void @side_effect()
+          %pi = bitcast i8 addrspace(11)* %p to i64 addrspace(11)*
+          %v = load i64, i64 addrspace(11)* %pi, align 8
+          ret i64 %v
+        }
+        """,
+    )
+    @test occursin("unreachable", ir_effect)
+end
+
 
 # --- fix_decayaddr! -----------------------------------------------------------
 
