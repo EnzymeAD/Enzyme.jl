@@ -1035,9 +1035,18 @@ end
 """
     fast_math!(val::Bool)
 
-Whether generated derivatives have fast math on or off, default on.
+Whether the instructions Enzyme adds to a derivative carry LLVM's `fast` flags, default off.
+
+The flags promise that no operand is infinite or NaN. The reverse pass evaluates part of the
+primal again, for instance to decide which branch the forward pass took, and LLVM then drops
+a comparison with `Inf` or `NaN` there: a step which the primal skipped is differentiated, and
+the derivative is wrong without an error. Turn them on only for a function whose values, and
+whose derivatives, are all finite.
+
+It applies to derivatives compiled after the call.
 """
 function fast_math!(val)
+    ensure_init!()
     ptr = cglobal((:EnzymeFastMath, libEnzyme))
     return EnzymeSetCLBool(ptr, val)
 end
@@ -1203,6 +1212,8 @@ function init_defaults!()
     EnzymeSetCLBool(cglobal((:EnzymeMemmoveWarning, libEnzyme)), false)
     EnzymeSetCLBool(cglobal((:EnzymeTypeWarning, libEnzyme)), false)
     EnzymeSetCLBool(cglobal((:EnzymeNonPower2Cache, libEnzyme)), false)
+    # The library's own default is on.
+    EnzymeSetCLBool(cglobal((:EnzymeFastMath, libEnzyme)), false)
     return nothing
 end
 
