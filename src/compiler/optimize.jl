@@ -576,6 +576,7 @@ end
 
 PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
 DecayTrackedGEPsPass() = ModulePass("decay_tracked_geps", decay_tracked_geps!)
+GuardWriteBarriersPass() = ModulePass("guard_write_barriers", guard_write_barriers!)
 
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
@@ -591,6 +592,7 @@ function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bo
         add!(mpm, VerifierPass())
         add!(mpm, RemoveNIPass())
         add!(mpm, PreserveSafepointEffectsPass())
+        add!(mpm, GuardWriteBarriersPass())
         add!(mpm, FunctionPassManager()) do fpm
             if RETURN_ROOTS_ATTRIBUTE
                 add!(fpm, MarkReturnRootsPass())
@@ -764,6 +766,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, RestoreAllocaType())
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
+        register!(pb, GuardWriteBarriersPass())
         register!(pb, DecayTrackedGEPsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         add!(pb, AAManager()) do aam
