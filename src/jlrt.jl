@@ -204,6 +204,45 @@ function modern_write_barriers!(mod::LLVM.Module)
     end
     return
 end
+
+"""
+    guard_write_barriers!(mod::LLVM.Module) -> Bool
+
+Give each write barrier its parent in place of a null child. The collector reads the header of
+the child, and Enzyme can cache a null reference beside the selector of an inline union.
+
+`AllocOptPass` keeps an allocation that such a `select` uses, so run this after it where Enzyme
+runs the pipeline.
+"""
+function guard_write_barriers!(mod::LLVM.Module)::Bool
+    haskey(mod.functions, WRITE_BARRIER) || return false
+    wb = mod.functions[WRITE_BARRIER]
+    changed = false
+    LLVM.@dispose builder = LLVM.IRBuilder() begin
+        for use in wb.uses
+            barrier = use.user
+            isa(barrier, LLVM.CallInst) && barrier.called_operand == wb || continue
+            position!(builder, LLVM.before(barrier))
+            arguments = barrier.arguments
+            parent = arguments[1]
+            for index in 2:length(arguments)
+                child = arguments[index]
+                isa(child, LLVM.Constant) && !LLVM.isnull(child) && continue
+                # With typed pointers (Julia 1.11 and older) the child can point to another type.
+                T_child = child.value_type
+                stand_in = parent.value_type == T_child ? parent : pointercast!(builder, parent, T_child)
+                arguments[index] = if isa(child, LLVM.Constant)
+                    stand_in
+                else
+                    missing_child = icmp!(builder, LLVM.API.LLVMIntEQ, child, LLVM.null(T_child))
+                    select!(builder, missing_child, stand_in, child)
+                end
+                changed = true
+            end
+        end
+    end
+    return changed
+end
 declare_apply_generic!(mod::LLVM.Module) =
     get_function!(mod, "ijl_apply_generic") do
     T_jlvalue = LLVM.StructType(LLVMType[])
