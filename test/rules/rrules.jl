@@ -849,4 +849,102 @@ end
     end
 end
 
+# Function with both an `rrule` and an `frule` called with a constant argument.
+# The primal branches on `iszero(β)` / `isone(β)` so differentiating the primal body
+# in the outer forward pass would drop ∂/∂β at β ∈ {0, 1}, whereas preserving the
+# full signature in cached bitcode lets outer forward dispatch to the `frule`.
+@noinline function both_rules_const_arg!(y::Vector{Float64}, x::Vector{Float64}, α::Float64, β::Float64)
+    if iszero(β)
+        fill!(y, 0.0)
+    elseif !isone(β)
+        y .*= β
+    end
+    y .+= α .* x
+    return y
+end
+
+function EnzymeRules.forward(
+        cfg::EnzymeRules.FwdConfig,
+        ::Const{typeof(both_rules_const_arg!)},
+        ::Type{RT},
+        y::Duplicated{Vector{Float64}},
+        x::Annotation{Vector{Float64}},
+        α::Annotation{Float64},
+        β::Annotation{Float64},
+    ) where {RT}
+    dy = y.dval
+    dy .*= β.val
+    if !(β isa Const)
+        dy .+= β.dval .* y.val
+    end
+    if !(α isa Const)
+        dy .+= α.dval .* x.val
+    end
+    if !(x isa Const)
+        dy .+= α.val .* x.dval
+    end
+    both_rules_const_arg!(y.val, x.val, α.val, β.val)
+    if EnzymeRules.needs_shadow(cfg)
+        return EnzymeRules.needs_primal(cfg) ? Duplicated(y.val, y.dval) : y.dval
+    end
+    return EnzymeRules.needs_primal(cfg) ? y.val : nothing
+end
+
+function augmented_primal(
+        cfg::RevConfigWidth{1},
+        ::Const{typeof(both_rules_const_arg!)},
+        ::Type{RT},
+        y::Duplicated{Vector{Float64}},
+        x::Annotation{Vector{Float64}},
+        α::Annotation{Float64},
+        β::Annotation{Float64},
+    ) where {RT}
+    y0 = copy(y.val)
+    both_rules_const_arg!(y.val, x.val, α.val, β.val)
+    primal = EnzymeRules.needs_primal(cfg) ? y.val : nothing
+    shadow = EnzymeRules.needs_shadow(cfg) ? y.dval : nothing
+    return AugmentedReturn(primal, shadow, y0)
+end
+
+function reverse(
+        cfg::RevConfigWidth{1},
+        ::Const{typeof(both_rules_const_arg!)},
+        ::Type{RT},
+        y0::Vector{Float64},
+        y::Duplicated{Vector{Float64}},
+        x::Annotation{Vector{Float64}},
+        α::Annotation{Float64},
+        β::Annotation{Float64},
+    ) where {RT}
+    dy = y.dval
+    dβ = β isa Const ? nothing : dot(dy, y0)
+    dα = α isa Const ? nothing : dot(dy, x.val)
+    if !(x isa Const)
+        x.dval .+= α.val .* dy
+    end
+    dy .*= β.val
+    return (nothing, nothing, dα, dβ)
+end
+
+@testset "Forward-over-Reverse through rrule with frule and constant argument" begin
+    @test EnzymeRules.has_rrule_from_sig(
+        Tuple{typeof(both_rules_const_arg!), Vector{Float64}, Vector{Float64}, Float64, Float64}
+    )
+    @test EnzymeRules.has_frule_from_sig(
+        Tuple{typeof(both_rules_const_arg!), Vector{Float64}, Vector{Float64}, Float64, Float64}
+    )
+    x0 = [1.5, -2.0, 0.5]
+    y0 = [0.4, -0.8, 1.2]
+    f_both(p) = sum(abs2, both_rules_const_arg!(p[1:3], x0, 0.7, p[4]))
+    vy = [0.2, -0.3, 0.5]
+    for β in (0.0, 1.0, 0.4)
+        p = vcat(y0, β)
+        ax = 0.7 .* x0
+        @test Enzyme.hvp(f_both, p, vcat(zeros(3), 1.0)) ≈
+            vcat(2 .* (ax .+ 2 .* β .* y0), 2 * dot(y0, y0))
+        @test Enzyme.hvp(f_both, p, vcat(vy, 0.0)) ≈
+            vcat((2 * β^2) .* vy, 2 * dot(ax .+ 2 .* β .* y0, vy))
+    end
+end
+
 end # ReverseRules

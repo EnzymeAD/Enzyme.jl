@@ -1014,5 +1014,19 @@ end
                 Const([1.0, 2.0]), Const(1.0), Const(0.0),
             )
         end
+
+        # Second-order HVP at β = 0.0, 1.0, 0.4 for plain, Adjoint, and Transpose
+        for M in (A, A', transpose(A))
+            f_quad(p) = sum(abs2, mul!(p[1:N], M, x0, 0.7, p[N + 1]))
+            Ax = 0.7 * (M * x0)
+            vy = sin.(1:N)
+            for β in (0.0, 1.0, 0.4)
+                p = vcat(y0, β)
+                @test Enzyme.hvp(f_quad, p, vcat(zeros(N), 1.0)) ≈
+                    vcat(2 .* (Ax .+ 2 .* β .* y0), 2 * dot(y0, y0))
+                @test Enzyme.hvp(f_quad, p, vcat(vy, 0.0)) ≈
+                    vcat((2 * β^2) .* vy, 2 * dot(Ax .+ 2 .* β .* y0, vy))
+            end
+        end
     end
 end

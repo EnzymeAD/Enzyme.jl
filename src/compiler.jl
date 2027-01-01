@@ -1814,7 +1814,8 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
     jlmod = meth.module
 
     julia_activity_rule(llvmfn, method_table)
-    if has_custom_rule
+    # `enzyme_custom_setup_args` requires all original parameters to be present.
+    if has_custom_rule && !haskey(llvmfn.function_attributes, "enzyme_parmremove")
         handleCustom(
             state,
             custom,
@@ -5688,8 +5689,10 @@ end
 # forward-over-reverse through a function with an `rrule` but no `frule`, or vice
 # versa) does not dispatch to a nonexistent rule in the outer mode; the outer
 # compilation's `set_module_types!` re-applies `"enzyme_custom"` if and only if a
-# rule exists for the outer mode.
-function strip_custom_rule_attrs!(fn::LLVM.Function)
+# rule exists for the outer mode. Pass `strip_preserve_primal = false` while the
+# module may still undergo `fixup_callconv!` / `prepost` caching so dead-arg removal
+# does not strip parameters needed by an outer-mode custom rule.
+function strip_custom_rule_attrs!(fn::LLVM.Function; strip_preserve_primal::Bool = true)
     attributes = fn.function_attributes
     had_custom = false
     for fattr in collect(attributes)
@@ -5700,19 +5703,15 @@ function strip_custom_rule_attrs!(fn::LLVM.Function)
             had_custom = true
         end
     end
-    if had_custom
-        for fattr in collect(attributes)
-            if isa(fattr, LLVM.StringAttribute) && fattr.kind == PRESERVEPRIMAL_ATTR_KIND
-                delete!(attributes, fattr)
-            end
-        end
+    if strip_preserve_primal && haskey(attributes, PRESERVEPRIMAL_ATTR_KIND)
+        delete!(attributes, PRESERVEPRIMAL_ATTR_KIND)
     end
     return had_custom
 end
 
-function strip_custom_rule_attrs!(mod::LLVM.Module)
+function strip_custom_rule_attrs!(mod::LLVM.Module; strip_preserve_primal::Bool = true)
     for f in mod.functions
-        strip_custom_rule_attrs!(f)
+        strip_custom_rule_attrs!(f; strip_preserve_primal)
     end
     return
 end
@@ -7911,7 +7910,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # Every deferred module is linked by now, so nothing declares the entry of
     # an imported cached thunk any more.
     internalize_imported_thunks!(mod)
-    strip_custom_rule_attrs!(mod)
+    # Keep `enzyme_preserve_primal` until `post_optimize!` (after `prepost` bitcode is
+    # cached in `autodiff_cache`) so `fixup_callconv!` / `removeDeadArgs!` does not strip
+    # parameters from functions whose custom rule an outer mode may dispatch to.
+    strip_custom_rule_attrs!(mod; strip_preserve_primal = false)
 
     for (fname, lnk) in custom
         haskey(mod.functions, fname) || continue
