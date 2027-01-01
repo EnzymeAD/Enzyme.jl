@@ -475,7 +475,7 @@ end
     Enzyme.API.strictAliasing!(true)
     f10(x) = hypot(x, 2x)
     @test autodiff(Reverse, f10, Active, Active(2.0))[1][1] == sqrt(5)
-    @test autodiff(Forward, f10, Duplicated(2.0, 1.0))[1] == sqrt(5)
+    @test autodiff(Forward, f10, Duplicated(2.0, 1.0))[1] ≈ sqrt(5)
 
     f11(x) = x * sum(LinRange(x, 10.0, 6))
     @test autodiff(Reverse, f11, Active, Active(2.0))[1][1] == 42

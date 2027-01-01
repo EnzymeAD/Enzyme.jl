@@ -11,6 +11,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Changed
 
+- The instructions that Enzyme adds to a derivative no longer carry LLVM's `fast` flags by default. The flags promise that no number is infinite or NaN, so LLVM dropped comparisons such as `x == -Inf` from the reverse pass and the derivative was wrong without an error. `Enzyme.API.fast_math!(true)` turns them on. Without them LLVM no longer vectorizes a sum into a scalar in the reverse pass, and a product `0 * Inf` in a derivative stays NaN [#4506].
 - On Julia 1.13.6 and later 1.13 releases, a derivative that Julia compiles into an image (a package image, or a program compiled by `juliac`) no longer stores the Julia values it refers to into globals each time it is called: Julia binds them to the code when it compiles it, and the thunk of the derivative no longer holds them. A program compiled with `--trim` is smaller, since its image no longer holds the LLVM IR of its derivatives. A thunk from `autodiff_thunk` that a package creates while it precompiles has to be called there as well: called first by a process that loads the package image, it throws an error that says so.
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
 
@@ -196,3 +197,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
 [#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
 [#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292
+[#4506]: https://github.com/EnzymeAD/Enzyme.jl/issues/4506
