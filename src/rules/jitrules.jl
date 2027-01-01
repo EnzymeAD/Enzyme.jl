@@ -1114,7 +1114,7 @@ function fwddiff_with_return(
     ModifiedBetween = Val(Enzyme.falses_from_args(Nargs + 1))
 
     dupClosure = dupClosure0 && !guaranteed_const(FT)
-    FA = dupClosure ? Duplicated{FT} : Const{FT}
+    FA = dupClosure ? (width == 1 ? Duplicated{FT} : BatchDuplicated{FT, width}) : Const{FT}
 
     tt = Enzyme.vaEltypes(tt′)
 
@@ -1200,7 +1200,14 @@ end
     end
 end
 
-function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+# Return the expression for the shadow of the function in the runtime iterate path.
+# At width 1 this is the shadow. At a larger width this is a tuple with one shadow for each lane.
+function iterate_func_shadow(Width, dfns)
+    return Width == 1 ? :df : :(($(dfns...),))
+end
+
+function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs, dfns)
+    df = iterate_func_shadow(Width, dfns)
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
@@ -1224,7 +1231,7 @@ function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
             FT,
             tt′,
             f,
-            df,
+            $df,
             args...,
         )::ReturnType
     end
@@ -1233,7 +1240,7 @@ end
 function func_runtime_iterate_fwd(N, Width)
     _, _, primtypes, allargs, typeargs, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(true, N, Width, nothing, true) #=iterate=#
-    body = body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+    body = body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs, dfns)
 
     return quote
         function runtime_iterate_fwd(
@@ -1264,7 +1271,7 @@ end
     N = div(length(allargs) + 2, Width + 1) - 1
     _, _, primtypes, _, _, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(true, N, Width, :allargs, true) #=iterate=#
-    return body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+    return body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs, dfns)
 end
 
 @generated function primal_tuple(args::Vararg{Annotation, Nargs}) where {Nargs}
@@ -1394,7 +1401,7 @@ function augfwd_with_return(
         end
 
         dupClosure = dupClosure0 && !guaranteed_const(FT)
-        FA = dupClosure ? Duplicated{FT} : Const{FT}
+        FA = dupClosure ? (width == 1 ? Duplicated{FT} : BatchDuplicated{FT, width}) : Const{FT}
 
         fa = if dupClosure
             if width == 1
@@ -1489,7 +1496,8 @@ function augfwd_with_return(
     end
 end
 
-function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs)
+function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs, dfns)
+    df = iterate_func_shadow(Width, dfns)
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
@@ -1519,7 +1527,7 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
             FT,
             tt′,
             f,
-            df,
+            $df,
             args...,
         )::ReturnType
         ReturnType(($(results...), (tmpvals[$(Width + 2)], refs)))
@@ -1530,7 +1538,7 @@ function func_runtime_iterate_augfwd(N, Width)
     _, _, primtypes, allargs, typeargs, wrapped, _, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, nothing, true) #=iterate=#
     body =
-        body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs)
+        body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs, dfns)
 
     return quote
         function runtime_iterate_augfwd(
@@ -1570,6 +1578,7 @@ end
         wrapped,
         primtypes,
         active_refs,
+        dfns,
     )
 end
 
@@ -1720,7 +1729,7 @@ end
             ModifiedBetween = Val($ModifiedBetween0)
 
             dupClosure = $dupClosure0 && !guaranteed_const($FT)
-            FA = dupClosure ? Duplicated{$FT} : Const{$FT}
+            FA = dupClosure ? $(width == 1 ? :(Duplicated{$FT}) : :(BatchDuplicated{$FT, $width})) : Const{$FT}
 
             tt = $tt
 
@@ -1785,7 +1794,9 @@ function body_runtime_iterate_rev(
         primargs,
         shadowargs,
         active_refs,
+        dfns,
     )
+    df = iterate_func_shadow(Width, dfns)
     shadow_ret = nothing
     if Width == 1
         shadowret = :(tape.shadow_return[])
@@ -1833,7 +1844,7 @@ function body_runtime_iterate_rev(
             FT,
             tt′,
             f,
-            df,
+            $df,
             tape0,
             ($(shadowsplat...),),
             args...,
@@ -1860,6 +1871,7 @@ function func_runtime_iterate_rev(N, Width)
         primargs,
         batchshadowargs,
         active_refs,
+        dfns,
     )
 
     return quote
@@ -1900,6 +1912,7 @@ end
         primargs,
         batchshadowargs,
         active_refs,
+        dfns,
     )
 end
 
