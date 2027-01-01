@@ -625,4 +625,394 @@ end
         @test dB_view ≈ conj(α0) * (A_view' * dC_view_init)
         @test dC_view ≈ conj(β0) .* dC_view_init
     end
+
+    @testset "Forward rule and Adjoint/Transpose sparse mul! (#4347)" begin
+        # Exact regression from #4347: β = 0.0 and β = 1.0 must differentiate w.r.t. β
+        # in both forward and reverse modes for plain, Adjoint, Transpose, and views.
+        N = 6
+        A = sparse(
+            [
+                1.2 0.0 -0.4 0.0 0.3 0.0;
+                0.0 0.8 0.5 0.0 0.0 -0.2;
+                -0.1 0.0 1.5 0.6 0.0 0.0;
+                0.0 0.7 0.0 1.1 -0.5 0.0;
+                0.4 0.0 0.0 0.0 0.9 0.8;
+                0.0 -0.3 0.0 0.2 0.0 1.3
+            ]
+        )
+        x0 = collect(range(0.1, 1.0; length = N))
+        y0 = cos.(1:N)
+        X0 = [x0 2.0 .* x0 .- 0.3]
+        Y0 = [y0 sin.(1:N)]
+
+        for M in (A, A', transpose(A), view(A, :, 1:N), view(A, :, 1:N)', transpose(view(A, :, 1:N)))
+            for (rhs, C0) in ((x0, y0), (X0, Y0))
+                for β in (0.0, 1.0, 0.4)
+                    for rmode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+                        r = Enzyme.autodiff(
+                            rmode, mul!, Const,
+                            Duplicated(copy(C0), ones(size(C0))),
+                            Const(M), Const(rhs), Const(0.7), Active(β),
+                        )[1][5]
+                        @test r ≈ sum(C0)
+                    end
+                    for fmode in (Enzyme.Forward, Enzyme.set_runtime_activity(Enzyme.Forward))
+                        y = copy(C0)
+                        dy = zeros(size(C0))
+                        Enzyme.autodiff(
+                            fmode, mul!, Const,
+                            Duplicated(y, dy),
+                            Const(M), Const(rhs), Const(0.7), Duplicated(β, 1.0),
+                        )
+                        @test y ≈ 0.7 * (M * rhs) + β * C0
+                        @test dy ≈ C0
+                    end
+                end
+            end
+        end
+
+        # Finite-difference checks for forward and reverse modes with nonzero C₀,
+        # covering complex/real, Adjoint/Transpose, views, vec/mat, β ∈ {0, 1, 0.4},
+        # and Duplicated/DuplicatedNoNeed/BatchDuplicated/BatchDuplicatedNoNeed returns.
+        Sc = sparse(
+            ComplexF64[
+                1.0 + 0.5im 2.0 - 0.3im 0.4 + 0.1im;
+                0.0 3.0 + 1.0im -0.2 + 0.6im;
+                0.5 - 0.1im 0.0 1.2 + 0.2im
+            ]
+        )
+        Vc = view(Sc, :, 1:2)
+        for M in (Sc, Sc', transpose(Sc), Vc', transpose(Vc), real(Sc)', transpose(real(Sc)))
+            T = eltype(M)
+            α = T <: Complex ? (1.2 - 0.3im) : 1.2
+            β_mid = T <: Complex ? (0.4 + 0.2im) : 0.4
+            for ismat in (false, true)
+                B = ismat ? reshape(collect(T, 1:(2 * size(M, 2))) ./ 3, size(M, 2), 2) :
+                    collect(T, 1:size(M, 2)) ./ 3
+                C = ismat ? reshape(cos.(1:(2 * size(M, 1))), size(M, 1), 2) .+ zero(T) :
+                    cos.(1:size(M, 1)) .+ zero(T)
+                βs = ismat ? (β_mid,) : (zero(T), one(T), β_mid)
+                for β in βs
+                    for Tret in (Duplicated, BatchDuplicated)
+                        test_forward(LinearAlgebra.mul!, Tret, (C, Tret), (M, Tret), (B, Tret), (α, Tret), (β, Tret))
+                        if M !== Sc
+                            test_reverse(LinearAlgebra.mul!, Tret, (C, Tret), (M, Tret), (B, Tret), (α, Active), (β, Active))
+                        end
+                    end
+                end
+            end
+        end
+        for M in (Sc, Sc', transpose(Sc))
+            B = collect(ComplexF64, 1:size(M, 2)) ./ 3
+            C = cos.(1:size(M, 1)) .+ 0.0im
+            for (Tret, TA) in ((DuplicatedNoNeed, Duplicated), (BatchDuplicatedNoNeed, BatchDuplicated))
+                test_forward(LinearAlgebra.mul!, Tret, (C, TA), (M, TA), (B, TA), (1.2 - 0.3im, TA), (0.0 + 0.0im, TA))
+            end
+        end
+
+        # Individual active argument combinations, Bool α/β, and Const(C) in forward mode
+        _wrap_like(M, P) = M isa Adjoint ? P' : M isa Transpose ? transpose(P) : P
+        S2 = sparse([1.0 2.0; 0.0 3.0])
+        for M in (S2, S2', transpose(S2))
+            B = [1.5, -0.5]
+            C = [0.7, -1.2]
+            dM_val = _wrap_like(M, sparse([0.4 -0.2; 0.0 0.6]))
+            dB_val = [0.3, -0.7]
+            dC_val = [0.2, -0.5]
+            for (TM, TB, Tα, Tβ) in (
+                    (Const, Duplicated, Const, Const),
+                    (Duplicated, Const, Const, Const),
+                    (Const, Const, Duplicated, Const),
+                    (Const, Const, Const, Duplicated),
+                    (Const, Const, Const, Const),
+                    (Duplicated, Duplicated, Const, Const),
+                )
+                for β in (0.0, 1.0)
+                    # Direct static-activity call (without EnzymeTestUtils varargs wrapper)
+                    c_dir = copy(C)
+                    dc_dir = copy(dC_val)
+                    dM_a = TM === Const ? Const(M) : Duplicated(M, dM_val)
+                    dB_a = TB === Const ? Const(B) : Duplicated(B, dB_val)
+                    dα_a = Tα === Const ? Const(0.8) : Duplicated(0.8, 0.5)
+                    dβ_a = Tβ === Const ? Const(β) : Duplicated(β, 0.9)
+                    ret_dir = Enzyme.autodiff(
+                        Enzyme.ForwardWithPrimal, mul!, Duplicated,
+                        Duplicated(c_dir, dc_dir), dM_a, dB_a, dα_a, dβ_a,
+                    )
+                    expected_c = 0.8 * (M * B) + β * C
+                    expected_dc = β * dC_val +
+                        (Tβ === Const ? zeros(2) : 0.9 * C) +
+                        (Tα === Const ? zeros(2) : 0.5 * (M * B)) +
+                        (TM === Const ? zeros(2) : 0.8 * (dM_val * B)) +
+                        (TB === Const ? zeros(2) : 0.8 * (M * dB_val))
+                    @test ret_dir[2] === c_dir && c_dir ≈ expected_c
+                    @test ret_dir[1] === dc_dir && dc_dir ≈ expected_dc
+                    # Finite-difference check via EnzymeTestUtils (runtime_activity avoids
+                    # CallWithKWargs tuple-packing mismatch on Const(SparseMatrixCSC))
+                    if β == 0.0 && !(M isa Transpose)
+                        test_forward(
+                            LinearAlgebra.mul!, Duplicated,
+                            (C, Duplicated), (M, TM), (B, TB), (0.8, Tα), (β, Tβ);
+                            runtime_activity = true,
+                        )
+                    end
+                end
+            end
+            for bα in (true, false), bβ in (true, false)
+                test_forward(LinearAlgebra.mul!, Duplicated, (C, Duplicated), (M, Duplicated), (B, Duplicated), (bα, Const), (bβ, Const))
+                if !(M isa Transpose)
+                    test_forward(LinearAlgebra.mul!, BatchDuplicated, (C, BatchDuplicated), (M, BatchDuplicated), (B, BatchDuplicated), (bα, Const), (bβ, Const))
+                    test_reverse(LinearAlgebra.mul!, Duplicated, (C, Duplicated), (M, Duplicated), (B, Duplicated), (bα, Const), (bβ, Const))
+                end
+            end
+            test_forward(LinearAlgebra.mul!, Const, (C, Const), (M, Const), (B, Const), (0.8, Const), (0.5, Const))
+            c_primal = copy(C)
+            dc_primal = zeros(2)
+            ret_primal = Enzyme.autodiff(
+                Enzyme.ForwardWithPrimal, mul!, Const,
+                Duplicated(c_primal, dc_primal), Const(M), Const(B), Const(0.8), Duplicated(0.0, 1.0),
+            )
+            @test ret_primal[1] === c_primal && c_primal ≈ 0.8 * (M * B) && dc_primal ≈ C
+            c_rta = copy(C)
+            ret_rta = Enzyme.autodiff(
+                Enzyme.set_runtime_activity(Enzyme.ForwardWithPrimal), mul!, Duplicated,
+                Const(c_rta), Const(M), Const(B), Const(0.8), Const(0.5),
+            )
+            @test ret_rta[2] === c_rta && ret_rta[1] === c_rta
+            @test c_rta ≈ 0.8 * (M * B) + 0.5 * C
+            c_rta2 = copy(C)
+            ret_rta2 = Enzyme.autodiff(
+                Enzyme.set_runtime_activity(Enzyme.ForwardWithPrimal), mul!, BatchDuplicated,
+                Const(c_rta2), Const(M), Const(B), BatchDuplicated(0.8, (0.0, 0.0)), Const(0.5),
+            )
+            @test ret_rta2[2] === c_rta2 && all(d -> d === c_rta2, ret_rta2[1])
+            @test c_rta2 ≈ 0.8 * (M * B) + 0.5 * C
+        end
+
+        # Const(SubArray) with Duplicated / BatchDuplicated return preserves SubArray type
+        Cbuf = [0.0, 1.0, 2.0, 0.0]
+        Cv = view(Cbuf, 2:3)
+        ret_sub = Enzyme.autodiff(
+            Enzyme.ForwardWithPrimal, mul!, Duplicated,
+            Const(Cv), Const(S2), Const([1.0, 2.0]), Const(1.0), Const(0.0),
+        )
+        @test ret_sub[1] isa typeof(Cv) && all(iszero, ret_sub[1])
+        @test ret_sub[2] === Cv && Cv ≈ S2 * [1.0, 2.0]
+
+        # Mixed real/complex eltypes for Adjoint and Transpose (forward & reverse)
+        Cmix = ComplexF64[0.2 + 0.3im, -0.4 + 0.5im, 0.6 - 0.1im]
+        vmix = ComplexF64[0.7 - 0.2im, -1.1 + 0.4im, 0.3 + 0.8im]
+        αmix = 1.3 - 0.5im
+        βmix = 0.6 + 0.2im
+        for M in (Sc', transpose(Sc))
+            Mr = M isa Adjoint ? real(parent(M))' : transpose(real(parent(M)))
+            for T in (Duplicated, BatchDuplicated)
+                test_reverse(LinearAlgebra.mul!, T, (Cmix, T), (Mr, T), (vmix, T), (αmix, Active), (βmix, Active))
+                test_reverse(LinearAlgebra.mul!, T, (Cmix, T), (M, T), (real(vmix), T), (real(αmix), Active), (real(βmix), Active))
+                test_forward(LinearAlgebra.mul!, T, (Cmix, T), (Mr, T), (vmix, T), (αmix, T), (real(βmix), T))
+                test_forward(LinearAlgebra.mul!, T, (Cmix, T), (M, T), (real(vmix), T), (real(αmix), T), (βmix, T))
+            end
+        end
+
+        # Strong-zero α = false with NaN/Inf and β = 0 / false clearing NaN in dC (forward mode)
+        for M in (S2, S2', transpose(S2))
+            y_nan = [1.0, 2.0]
+            dy_nan = [NaN, NaN]
+            Enzyme.autodiff(
+                Enzyme.Forward, mul!, Const,
+                Duplicated(y_nan, dy_nan), Const(M), Const([1.0, 2.0]),
+                Const(0.7), Duplicated(0.0, 1.0),
+            )
+            @test dy_nan ≈ [1.0, 2.0]
+
+            y_sz = [1.0, 2.0]
+            dy_sz = [3.0, 4.0]
+            dM_sz = _wrap_like(M, Enzyme.make_zero(parent(M)))
+            nonzeros(parent(dM_sz)) .= NaN
+            Enzyme.autodiff(
+                Enzyme.Forward, mul!, Const,
+                Duplicated(y_sz, dy_sz), Duplicated(M, dM_sz), Duplicated([Inf, 1.0], [NaN, Inf]),
+                Const(false), Const(true),
+            )
+            @test dy_sz == [3.0, 4.0]
+
+            # Mismatched shadow dimensions in forward mode (no-matmul else branch)
+            @test_throws DimensionMismatch Enzyme.autodiff(
+                Enzyme.Forward, mul!, Const,
+                Duplicated(zeros(2), [1.0]), Const(M), Const([1.0, 2.0]),
+                Const(1.0), Const(1.0),
+            )
+        end
+
+        # Batched runtime activity in forward mode with mixed active and runtime-const lanes
+        for M in (S2, S2', transpose(S2))
+            B0 = [1.5, -2.0]
+            C0 = [0.4, -0.8]
+            dC1 = [0.2, 0.3]
+            dM1 = _wrap_like(M, sparse([0.5 -0.1; 0.0 0.7]))
+            dB1 = [0.3, -0.4]
+            C_rta = copy(C0)
+            Enzyme.autodiff(
+                Enzyme.set_runtime_activity(Enzyme.Forward), mul!, Const,
+                BatchDuplicated(C_rta, (dC1, C_rta)),
+                BatchDuplicated(M, (dM1, M)),
+                BatchDuplicated(B0, (dB1, B0)),
+                BatchDuplicated(0.7, (0.2, 0.9)),
+                BatchDuplicated(1.0, (1.0, 0.5)),
+            )
+            @test C_rta ≈ 0.7 * (M * B0) + C0
+            @test dC1 ≈ 1.0 * [0.2, 0.3] + 1.0 * C0 + 0.2 * (M * B0) + 0.7 * (dM1 * B0 + M * dB1)
+        end
+
+        # Zero allocations for forward rule and Adjoint/Transpose reverse helpers
+        A40 = sprand(ComplexF64, 40, 35, 0.25)
+        for M in (A40', transpose(A40), view(A40, :, 5:25)', transpose(view(A40, :, 5:25)))
+            P = parent(M)
+            dP = P isa SubArray ? view(Enzyme.make_zero(parent(P)), parentindices(P)...) : Enzyme.make_zero(P)
+            dM = M isa Adjoint ? dP' : transpose(dP)
+            dC = randn(ComplexF64, size(M, 1), 3)
+            B = randn(ComplexF64, size(M, 2), 3)
+            dB = zeros(ComplexF64, size(M, 2), 3)
+            dB_real = zeros(Float64, size(M, 2), 3)
+            α = 1.2 - 0.7im
+            f_out(dM, dC, B, α) = (Enzyme._sparse_accumulate_outer!(dM, dC, B, α); @allocated Enzyme._sparse_accumulate_outer!(dM, dC, B, α))
+            f_adj(dB, M, dC, α, B) = (Enzyme._sparse_adjoint_mul_and_dot!(dB, M, dC, α, B); @allocated Enzyme._sparse_adjoint_mul_and_dot!(dB, M, dC, α, B))
+            @test f_out(dM, dC, B, α) == 0
+            @test f_adj(dB, M, dC, α, B) == 0
+            @test f_adj(dB, M, dC, α, nothing) == 0
+            @test f_adj(nothing, M, dC, α, B) == 0
+            @test f_adj(dB_real, M, dC, α, B) == 0
+        end
+        let
+            cfg_fwd = Enzyme.EnzymeCore.EnzymeRules.FwdConfig{false, false, 1, false, false}()
+            cfg_fwd2 = Enzyme.EnzymeCore.EnzymeRules.FwdConfig{false, false, 2, false, false}()
+            for M in (A40, A40', transpose(A40))
+                dM = _wrap_like(M, Enzyme.make_zero(parent(M)))
+                C = randn(ComplexF64, size(M, 1))
+                dC = randn(ComplexF64, size(M, 1))
+                dC2 = randn(ComplexF64, size(M, 1))
+                B = randn(ComplexF64, size(M, 2))
+                dB = randn(ComplexF64, size(M, 2))
+                dB2 = randn(ComplexF64, size(M, 2))
+                f_fwd(C, dC, M, dM, B, dB) = begin
+                    Enzyme.EnzymeCore.EnzymeRules.forward(
+                        cfg_fwd, Const(LinearAlgebra.mul!), Const{typeof(C)},
+                        Duplicated(C, dC), Duplicated(M, dM), Duplicated(B, dB),
+                        Duplicated(1.2 - 0.3im, 0.4 + 0.1im), Duplicated(0.5 + 0.2im, 0.7 - 0.3im),
+                    )
+                    return @allocated Enzyme.EnzymeCore.EnzymeRules.forward(
+                        cfg_fwd, Const(LinearAlgebra.mul!), Const{typeof(C)},
+                        Duplicated(C, dC), Duplicated(M, dM), Duplicated(B, dB),
+                        Duplicated(1.2 - 0.3im, 0.4 + 0.1im), Duplicated(0.5 + 0.2im, 0.7 - 0.3im),
+                    )
+                end
+                f_fwd2(C, dC, dC2, M, dM, B, dB, dB2) = begin
+                    Enzyme.EnzymeCore.EnzymeRules.forward(
+                        cfg_fwd2, Const(LinearAlgebra.mul!), Const{typeof(C)},
+                        BatchDuplicated(C, (dC, dC2)), BatchDuplicated(M, (dM, dM)),
+                        BatchDuplicated(B, (dB, dB2)),
+                        BatchDuplicated(1.2 - 0.3im, (0.4 + 0.1im, -0.2 + 0.5im)),
+                        BatchDuplicated(0.5 + 0.2im, (0.7 - 0.3im, 0.1 + 0.4im)),
+                    )
+                    return @allocated Enzyme.EnzymeCore.EnzymeRules.forward(
+                        cfg_fwd2, Const(LinearAlgebra.mul!), Const{typeof(C)},
+                        BatchDuplicated(C, (dC, dC2)), BatchDuplicated(M, (dM, dM)),
+                        BatchDuplicated(B, (dB, dB2)),
+                        BatchDuplicated(1.2 - 0.3im, (0.4 + 0.1im, -0.2 + 0.5im)),
+                        BatchDuplicated(0.5 + 0.2im, (0.7 - 0.3im, 0.1 + 0.4im)),
+                    )
+                end
+                @test f_fwd(C, dC, M, dM, B, dB) == 0
+                @test f_fwd2(C, dC, dC2, M, dM, B, dB, dB2) == 0
+            end
+        end
+
+        # Overwritten inputs, tape preservation, empty matrices, and error guards for Adjoint/Transpose in reverse
+        A0 = sparse(ComplexF64[1.0 + 0.5im 2.0 - 0.3im; 0.0 3.0 + 1.0im])
+        B0 = ComplexF64[0.7 - 0.2im, -1.1 + 0.4im]
+        C0 = ComplexF64[0.2 + 0.1im, -0.3 + 0.5im]
+        α0 = 1.5 - 0.4im
+        β0 = 0.6 + 0.2im
+
+        function mul_overwrite_wrapped!(C, A, B, α, β)
+            mul!(C, A, B, α, β)
+            parent(A).nzval .= 0
+            B .= 0
+            return nothing
+        end
+
+        cfg_rta = Enzyme.EnzymeCore.EnzymeRules.RevConfig{
+            false, false, 1, (false, true, true, true, false, false), true, false,
+        }()
+        for wrapper in (Adjoint, Transpose)
+            M0 = wrapper(A0)
+            # Runtime-activity tape keeps wrapper without materializing sparse transpose
+            ret_t = Enzyme.EnzymeCore.EnzymeRules.augmented_primal(
+                cfg_rta, Const(LinearAlgebra.mul!), Const{typeof(C0)},
+                Duplicated(copy(C0), zero(C0)), Const(wrapper(copy(A0))),
+                Duplicated(copy(B0), zero(B0)), Active(α0), Active(β0),
+            )
+            @test ret_t.tape.A isa wrapper{ComplexF64, SparseMatrixCSC{ComplexF64, Int}}
+
+            for mode in (Enzyme.Reverse, Enzyme.set_runtime_activity(Enzyme.Reverse))
+                for B_const in (false, true)
+                    C = copy(C0); dC = ComplexF64[1.0 + 0.3im, -0.5 + 0.8im]
+                    P = copy(A0); dP = Enzyme.make_zero(P)
+                    B = copy(B0); dB = zero(B)
+                    dC_init = copy(dC)
+                    res = Enzyme.autodiff(
+                        mode, Const(mul_overwrite_wrapped!), Const,
+                        Duplicated(C, dC),
+                        Duplicated(wrapper(P), wrapper(dP)),
+                        B_const ? Const(B) : Duplicated(B, dB),
+                        Active(α0), Active(β0),
+                    )[1]
+                    @test res[4] ≈ conj(dot(dC_init, M0 * B0))
+                    @test res[5] ≈ conj(dot(dC_init, C0))
+                    @test dC ≈ conj(β0) .* dC_init
+                    if !B_const
+                        @test dB ≈ conj(α0) * (M0' * dC_init)
+                    end
+                    expected_dP = wrapper === Adjoint ? (α0 * (B0 * dC_init')) :
+                        (conj(α0) * transpose(dC_init * B0'))
+                    @test dP[1, 1] ≈ expected_dP[1, 1]
+                    @test dP[1, 2] ≈ expected_dP[1, 2]
+                    @test dP[2, 2] ≈ expected_dP[2, 2]
+                    @test dP[2, 1] == 0
+                end
+            end
+
+            # Empty / zero-nnz and mismatched shadow guards
+            for (Ae, xe) in (
+                    (spzeros(2, 2), [1.0, 2.0]),
+                    (spzeros(0, 2), Float64[]),
+                    (spzeros(2, 0), [1.0, 2.0]),
+                )
+                Me = wrapper(Ae)
+                dMe = wrapper(Enzyme.make_zero(Ae))
+                ye = zeros(size(Me, 1))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, call_mul!, Const,
+                    Duplicated(ye, ones(size(Me, 1))), Duplicated(Me, dMe),
+                    Const(xe), Const(1.0), Const(0.0),
+                )
+                @test all(iszero, nonzeros(parent(dMe)))
+            end
+            @test_throws DimensionMismatch Enzyme.autodiff(
+                Enzyme.Reverse, call_mul!, Const,
+                Duplicated(zeros(2), [1.0]),
+                Duplicated(wrapper(S2), wrapper(Enzyme.make_zero(S2))),
+                Const([1.0, 2.0]), Const(1.0), Const(0.0),
+            )
+            @test_throws DimensionMismatch Enzyme._sparse_adjoint_mul_and_dot!(
+                zeros(1), wrapper(S2), zeros(2), 1.0, nothing,
+            )
+            @test_throws BoundsError Enzyme.autodiff(
+                Enzyme.Reverse, call_mul!, Const,
+                Duplicated(zeros(2), [1.0, 1.0]),
+                Duplicated(wrapper(S2), wrapper(zero(S2))),
+                Const([1.0, 2.0]), Const(1.0), Const(0.0),
+            )
+        end
+    end
 end
