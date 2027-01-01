@@ -647,6 +647,12 @@ end
     @test autodiff(Forward, f9, Duplicated(2.0, 1.0))[1] == 1.2
 end
 
+struct _HvcatCustomReal <: Real
+    v::Float64
+end
+Base.convert(::Type{Float64}, x::_HvcatCustomReal) = x.v
+Base.Float64(x::_HvcatCustomReal) = x.v
+
 @testset "hvcat_fill" begin
     if isdefined(Base, :hvcat_fill!)
         ar = Matrix{Float64}(undef, 2, 3)
@@ -660,7 +666,147 @@ end
         @test res[2][4] ≈ 4.0
         @test res[2][5] ≈ 0
         @test res[2][6] ≈ 6.0
+        @test all(iszero, dar)
+
+        # Batched reverse mode
+        dar1 = [1.0 2.0 3.0; 4.0 5.0 6.0]
+        dar2 = [10.0 20.0 30.0; 40.0 50.0 60.0]
+        bres = first(
+            Enzyme.autodiff(
+                Reverse,
+                Base.hvcat_fill!,
+                Const,
+                BatchDuplicated(ar, (dar1, dar2)),
+                Active((1, 2.2, 3, 4.4, 5, 6.6)),
+            ),
+        )
+        @test bres[2][1] == (0, 2.0, 0, 4.0, 0, 6.0)
+        @test bres[2][2] == (0, 20.0, 0, 40.0, 0, 60.0)
+        @test all(iszero, dar1)
+        @test all(iszero, dar2)
+
+        # Reverse mode with Const input still zeroes overwritten output shadow
+        dar_c = [1.0 2.0 3.0; 4.0 5.0 6.0]
+        Enzyme.autodiff(Reverse, Base.hvcat_fill!, Const, Duplicated(ar, dar_c), Const((1, 2.2, 3, 4.4, 5, 6.6)))
+        @test all(iszero, dar_c)
+
+        # Reverse mode with Const output returns zero gradient for Active input
+        cres = first(Enzyme.autodiff(Reverse, Base.hvcat_fill!, Const, Const(ar), Active((1, 2.2, 3, 4.4, 5, 6.6))))
+        @test cres[2] == (0, 0.0, 0, 0.0, 0, 0.0)
+
+        # Forward mode (single and batched, Duplicated and Const input/output, Duplicated return)
+        dar_f = fill(99.0, 2, 3)
+        fres = Enzyme.autodiff(
+            ForwardWithPrimal,
+            Base.hvcat_fill!,
+            Duplicated,
+            Duplicated(ar, dar_f),
+            Duplicated((1, 2.2, 3, 4.4, 5, 6.6), (1, 10.0, 3, 20.0, 5, 30.0)),
+        )
+        @test fres[1] === dar_f
+        @test fres[2] === ar
+        @test ar == [1.0 2.2 3.0; 4.4 5.0 6.6]
+        @test dar_f == [0.0 10.0 0.0; 20.0 0.0 30.0]
+
+        dar_fc = fill(99.0, 2, 3)
+        Enzyme.autodiff(Forward, Base.hvcat_fill!, Const, Duplicated(ar, dar_fc), Const((1, 2.2, 3, 4.4, 5, 6.6)))
+        @test all(iszero, dar_fc)
+
+        Enzyme.autodiff(
+            Forward,
+            Base.hvcat_fill!,
+            Const,
+            Const(ar),
+            Duplicated((1, 2.2, 3, 4.4, 5, 6.6), (1, 10.0, 3, 20.0, 5, 30.0)),
+        )
+        @test ar == [1.0 2.2 3.0; 4.4 5.0 6.6]
+
+        dar_fb1 = fill(99.0, 2, 3)
+        dar_fb2 = fill(99.0, 2, 3)
+        Enzyme.autodiff(
+            Forward,
+            Base.hvcat_fill!,
+            Const,
+            BatchDuplicated(ar, (dar_fb1, dar_fb2)),
+            BatchDuplicated(
+                (1, 2.2, 3, 4.4, 5, 6.6),
+                ((1, 10.0, 3, 20.0, 5, 30.0), (1, -1.0, 3, -2.0, 5, -3.0)),
+            ),
+        )
+        @test dar_fb1 == [0.0 10.0 0.0; 20.0 0.0 30.0]
+        @test dar_fb2 == [0.0 -1.0 0.0; -2.0 0.0 -3.0]
     end
+
+    if isdefined(Base, :hvncat_fill!)
+        for row_first in (true, false)
+            a3 = Array{Float64, 3}(undef, 2, 2, 2)
+            xs3 = (1, 2.2, 3, 4.4, 5.5, 6, 7.7, 8)
+            da3 = reshape(collect(1.0:8.0), 2, 2, 2)
+            da3_copy = copy(da3)
+            res3 = first(Enzyme.autodiff(Reverse, Base.hvncat_fill!, Const, Duplicated(a3, da3), Const(row_first), Active(xs3)))
+            @test all(iszero, da3)
+            expected_rev = if row_first
+                (0, da3_copy[1, 2, 1], 0, da3_copy[2, 2, 1], da3_copy[1, 1, 2], 0, da3_copy[2, 1, 2], 0)
+            else
+                (0, da3_copy[2], 0, da3_copy[4], da3_copy[5], 0, da3_copy[7], 0)
+            end
+            @test res3[3] == expected_rev
+
+            da3_f = fill(99.0, 2, 2, 2)
+            dxs3 = (1, 10.0, 3, 20.0, 30.0, 6, 40.0, 8)
+            Enzyme.autodiff(Forward, Base.hvncat_fill!, Const, Duplicated(a3, da3_f), Const(row_first), Duplicated(xs3, dxs3))
+            if row_first
+                @test da3_f[1, 1, 1] == 0.0 && da3_f[1, 2, 1] == 10.0 && da3_f[2, 1, 1] == 0.0 && da3_f[2, 2, 1] == 20.0
+                @test da3_f[1, 1, 2] == 30.0 && da3_f[1, 2, 2] == 0.0 && da3_f[2, 1, 2] == 40.0 && da3_f[2, 2, 2] == 0.0
+            else
+                @test vec(da3_f) == [0.0, 10.0, 0.0, 20.0, 30.0, 0.0, 40.0, 0.0]
+            end
+        end
+    end
+
+    # Typed matrix/array literals with concrete float/complex and boxed element types
+    x = [1.5, 0.5]
+    for (f, expected) in (
+            (x -> sum(abs2, Float64[x[1] 2; 1 x[2]]), [3.0, 1.0]),
+            (x -> Float64(sum(abs2, Float32[x[1] 2; 1 x[2]])), [3.0, 1.0]),
+            (x -> sum(abs2, Float64[x[1] pi; 1 // 2 x[2]]), [3.0, 1.0]),
+            (x -> sum(abs2, Float64[x[1] true; false x[2]]), [3.0, 1.0]),
+            (x -> sum(abs2, Float64[x[1] 2;;; 1 x[2]]), [3.0, 1.0]),
+            (x -> sum(abs2, ComplexF64[x[1] + 0im 2; 1 + 2im x[2] + 0im]), [3.0, 1.0]),
+            (x -> real(sum(v -> v * (3.0 + 4.0im) + abs2(v), ComplexF64[x[1] 2; 1 x[2]])), [6.0, 4.0]),
+            (x -> sum(abs2, Float64[_HvcatCustomReal(x[1]) _HvcatCustomReal(2.0); _HvcatCustomReal(1.0) _HvcatCustomReal(x[2])]), [3.0, 1.0]),
+            (x -> sum(v -> v^2, Real[x[1] 2; 1 x[2]]), [3.0, 1.0]),
+            (x -> sum(v -> v^2, Real[x[1] 2]), [3.0, 0.0]),
+            (x -> sum(v -> v^2, Real[x[1]; 2]), [3.0, 0.0]),
+            (x -> sum(v -> v^2, Number[x[1] 2; 1 x[2]]), [3.0, 1.0]),
+            (x -> sum(v -> v^2, Any[x[1] 2; 1 x[2]]), [3.0, 1.0]),
+            (x -> sum(v -> v[1]^2, Any[[x[1]] [2.0]; [1.0] [x[2]]]), [3.0, 1.0]),
+        )
+        @test collect(Enzyme.gradient(Forward, Const(f), x)[1]) ≈ expected
+        @test collect(Enzyme.gradient(set_runtime_activity(Forward), Const(f), x)[1]) ≈ expected
+        @test Enzyme.gradient(Reverse, Const(f), x)[1] ≈ expected
+        @test Enzyme.gradient(set_runtime_activity(Reverse), Const(f), x)[1] ≈ expected
+    end
+
+    # Batched reverse via jacobian on both concrete and boxed literals
+    for f in (
+            x -> [sum(abs2, Float64[x[1] 2; 1 x[2]]), 2.0 * sum(abs2, Float64[x[1] 2; 1 x[2]])],
+            x -> [sum(abs2, ComplexF64[x[1] + 0im 2; 1 x[2] + 0im]), 2.0 * sum(abs2, ComplexF64[x[1] + 0im 2; 1 x[2] + 0im])],
+            x -> [sum(v -> v^2, Real[x[1] 2; 1 x[2]]), 2.0 * sum(v -> v^2, Real[x[1] 2; 1 x[2]])],
+        )
+        J = Enzyme.jacobian(Reverse, Const(f), x)[1]
+        @test J ≈ [3.0 1.0; 6.0 2.0]
+    end
+
+    # Complex input into ComplexF64 and Float64 matrix literals
+    zc = [1.5 + 0.2im, 0.5 - 0.3im]
+    fc(z) = real(sum(v -> v * (3.0 + 4.0im) + abs2(v), ComplexF64[z[1] 2; 1 z[2]]))
+    @test Enzyme.gradient(Reverse, Const(fc), zc)[1] ≈ ComplexF64[6.0 - 3.6im, 4.0 - 4.6im]
+
+    zr = [1.5 + 0.0im, 0.5 + 0.0im]
+    fcr(z) = sum(abs2, Float64[z[1] 2; 1 z[2]])
+    @test Enzyme.gradient(Reverse, Const(fcr), zr)[1] ≈ ComplexF64[3.0 + 0.0im, 1.0 + 0.0im]
+    @test Enzyme.autodiff(Forward, Const(fcr), Duplicated, Duplicated(zr, ComplexF64[1.0 + 5.0im, 0.0 + 2.0im]))[1] ≈ 3.0
 end
 
 function named_deepcopy(x, nt)

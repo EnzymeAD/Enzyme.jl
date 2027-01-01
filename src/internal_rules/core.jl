@@ -537,22 +537,265 @@ function EnzymeRules.reverse(
     return ntuple(Returns(nothing), Val(2 + length(args)))
 end
 
+# Force rules around hvcat_fill!/hvncat_fill! for concrete float/complex-float
+# arrays and concrete isbits numeric scalar tuples, as indexing a heterogeneous
+# tuple (e.g., Int and Float64) in a loop causes type-analysis conflicts when
+# unboxing into a concrete element array.
+# Boxed/abstract arrays (e.g., Matrix{Real}, Matrix{Any}, Matrix{BigFloat}) and
+# tuples with non-isbits or custom Real elements are excluded so native AD
+# handles them instead of leaving shadows uninitialized or dropping derivatives.
+const _ConcreteFloatArray = Union{
+    Array{Float16},
+    Array{Float32},
+    Array{Float64},
+    Array{ComplexF16},
+    Array{ComplexF32},
+    Array{ComplexF64},
+}
+const _ConcreteBitInt = Union{Bool, Base.BitInteger}
+const _ConcreteHvcatElem = Union{
+    Base.IEEEFloat,
+    ComplexF16,
+    ComplexF32,
+    ComplexF64,
+    _ConcreteBitInt,
+    Irrational,
+    Rational{<:_ConcreteBitInt},
+    Complex{<:_ConcreteBitInt},
+    Complex{<:Rational{<:_ConcreteBitInt}},
+}
+const _ConcreteHvcatTuple = Tuple{Vararg{_ConcreteHvcatElem}}
+
+@inline function _hvcat_zero_elem(::Type{T})::T where {T}
+    return T <: Irrational ? T() : zero(T)
+end
+
+@inline function _hvcat_fwd_elem(::Type{ET}, dval::T)::ET where {ET, T}
+    if T <: Base.IEEEFloat
+        return convert(ET, dval)
+    elseif T <: Complex{<:Base.IEEEFloat}
+        return ET <: Complex ? convert(ET, dval) : convert(ET, real(dval))
+    else
+        return zero(ET)
+    end
+end
+
+@inline function _hvcat_rev_elem(::Type{T}, res::ET)::T where {T, ET}
+    if T <: Base.IEEEFloat
+        return ET <: Complex ? T(real(res)) : T(res)
+    elseif T <: Complex{<:Base.IEEEFloat}
+        return T(res)
+    else
+        return _hvcat_zero_elem(T)
+    end
+end
+
+@inline function _hvncat_linear_index(
+        ::Val{ND},
+        nr::Int,
+        nc::Int,
+        nrc::Int,
+        row_first::Bool,
+        k::Int,
+    )::Int where {ND}
+    if row_first && ND >= 2
+        if ND == 2
+            i0, j0 = divrem(k - 1, nc)
+            return j0 * nr + i0 + 1
+        else
+            d0, rem_d = divrem(k - 1, nrc)
+            i0, j0 = divrem(rem_d, nc)
+            return d0 * nrc + j0 * nr + i0 + 1
+        end
+    else
+        return k
+    end
+end
+
+@generated function _hvcat_zero_tuple(::Type{BT}) where {BT <: Tuple}
+    N = fieldcount(BT)
+    elems = Vector{Expr}(undef, N)
+    for k in 1:N
+        T = fieldtype(BT, k)
+        elems[k] = :(_hvcat_zero_elem($T))
+    end
+    return quote
+        Base.@_inline_meta
+        return ($(elems...),)::$BT
+    end
+end
+
+@generated function _hvncat_fill_fwd_shadow!(
+        da::Array{ET, ND},
+        nr::Int,
+        nc::Int,
+        nrc::Int,
+        row_first::Bool,
+        dvals::BT,
+    ) where {ET, ND, BT <: Tuple}
+    N = fieldcount(BT)
+    stmts = Vector{Expr}(undef, N)
+    for k in 1:N
+        stmts[k] = quote
+            @inbounds da[_hvncat_linear_index(Val($ND), nr, nc, nrc, row_first, $k)] =
+                _hvcat_fwd_elem($ET, getfield(dvals, $k))
+        end
+    end
+    return quote
+        Base.@_inline_meta
+        $(stmts...)
+        return nothing
+    end
+end
+
+@generated function _hvncat_fill_rev_pullback!(
+        da::Array{ET, ND},
+        nr::Int,
+        nc::Int,
+        nrc::Int,
+        row_first::Bool,
+        ::Type{BT},
+    ) where {ET, ND, BT <: Tuple}
+    N = fieldcount(BT)
+    elems = Vector{Expr}(undef, N)
+    for k in 1:N
+        T = fieldtype(BT, k)
+        elems[k] = quote
+            let idx = _hvncat_linear_index(Val($ND), nr, nc, nrc, row_first, $k)
+                @inbounds res = da[idx]
+                @inbounds da[idx] = zero($ET)
+                _hvcat_rev_elem($T, res)
+            end
+        end
+    end
+    return quote
+        Base.@_inline_meta
+        return ($(elems...),)::$BT
+    end
+end
+
+@inline function _hvncat_fill_zero_shadow!(da::Array{ET}, len::Int) where {ET}
+    z = zero(ET)
+    for idx in 1:len
+        @inbounds da[idx] = z
+    end
+    return nothing
+end
+
+@inline function _hvncat_fill_fwd_impl!(
+        config::EnzymeRules.FwdConfig,
+        out::Annotation{AT},
+        row_first::Bool,
+        inp::Annotation{BT},
+    ) where {AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+    out isa Const && return nothing
+    width = EnzymeRules.width(config)
+    if inp isa Const
+        len = isconcretetype(BT) ? fieldcount(BT) : length(inp.val)
+        if width == 1
+            _hvncat_fill_zero_shadow!(out.dval, len)
+        else
+            for b in 1:width
+                _hvncat_fill_zero_shadow!(out.dval[b], len)
+            end
+        end
+    else
+        nr, nc = size(out.val, 1), size(out.val, 2)
+        nrc = nr * nc
+        if width == 1
+            _hvncat_fill_fwd_shadow!(out.dval, nr, nc, nrc, row_first, inp.dval)
+        else
+            for b in 1:width
+                _hvncat_fill_fwd_shadow!(out.dval[b], nr, nc, nrc, row_first, inp.dval[b])
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _hvncat_fill_rev_impl!(
+        config::EnzymeRules.RevConfig,
+        out::Annotation{AT},
+        row_first::Bool,
+        inp::Annotation{BT},
+    ) where {AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+    width = EnzymeRules.width(config)
+    if out isa Const
+        if inp isa Active
+            z = _hvcat_zero_tuple(BT)
+            return width == 1 ? z : ntuple(Returns(z), Val(width))
+        end
+        return nothing
+    end
+    if inp isa Active
+        nr, nc = size(out.val, 1), size(out.val, 2)
+        nrc = nr * nc
+        if width == 1
+            return _hvncat_fill_rev_pullback!(out.dval, nr, nc, nrc, row_first, BT)
+        else
+            return ntuple(Val(width)) do b
+                Base.@_inline_meta
+                _hvncat_fill_rev_pullback!(out.dval[b], nr, nc, nrc, row_first, BT)
+            end
+        end
+    else
+        len = isconcretetype(BT) ? fieldcount(BT) : length(inp.val)
+        if width == 1
+            _hvncat_fill_zero_shadow!(out.dval, len)
+        else
+            for b in 1:width
+                _hvncat_fill_zero_shadow!(out.dval[b], len)
+            end
+        end
+        return nothing
+    end
+end
+
 if isdefined(Base, :hvcat_fill!)
-    # Force a rule around hvcat_fill as it is type unstable if the tuple is not of the same type (e.g., int, float, int, float)
+    function EnzymeRules.forward(
+            config::EnzymeRules.FwdConfig,
+            func::Const{typeof(Base.hvcat_fill!)},
+            ::Type{RT},
+            out::Annotation{AT},
+            inp::Annotation{BT},
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        func.val(out.val, inp.val)
+        _hvncat_fill_fwd_impl!(config, out, true, inp)
+        if EnzymeRules.needs_shadow(config)
+            width = EnzymeRules.width(config)
+            shadow = if out isa Const
+                width == 1 ? out.val : ntuple(Returns(out.val), Val(width))
+            else
+                out.dval
+            end
+            if EnzymeRules.needs_primal(config)
+                return width == 1 ? Duplicated(out.val, shadow) :
+                    BatchDuplicated(out.val, shadow)
+            else
+                return shadow
+            end
+        elseif EnzymeRules.needs_primal(config)
+            return out.val
+        else
+            return nothing
+        end
+    end
+
     function EnzymeRules.augmented_primal(
             config::EnzymeRules.RevConfig,
             func::Const{typeof(Base.hvcat_fill!)},
             ::Type{RT},
             out::Annotation{AT},
             inp::Annotation{BT},
-        ) where {RT, AT <: Array, BT <: Tuple}
-        primal = if EnzymeRules.needs_primal(config)
-            out.val
-        else
-            nothing
-        end
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        primal = EnzymeRules.needs_primal(config) ? out.val : nothing
         shadow = if EnzymeRules.needs_shadow(config)
-            out.dval
+            if out isa Const
+                width = EnzymeRules.width(config)
+                width == 1 ? out.val : ntuple(Returns(out.val), Val(width))
+            else
+                out.dval
+            end
         else
             nothing
         end
@@ -567,37 +810,49 @@ if isdefined(Base, :hvcat_fill!)
             _,
             out::Annotation{AT},
             inp::Annotation{BT},
-        ) where {RT, AT <: Array, BT <: Tuple}
-        nr, nc = size(out.val, 1), size(out.val, 2)
-        for b in 1:EnzymeRules.width(config)
-            da = if EnzymeRules.width(config) == 1
-                out.dval
-            else
-                out.dval[b]
-            end
-            i = 1
-            j = 1
-            if (typeof(inp) <: Active)
-                dinp = ntuple(Val(length(inp.val))) do k
-                    Base.@_inline_meta
-                    res = da[i, j]
-                    da[i, j] = 0
-                    j += 1
-                    if j == nc + 1
-                        i += 1
-                        j = 1
-                    end
-                    T = BT.parameters[k]
-                    if T <: AbstractFloat
-                        T(res)
-                    else
-                        T(0)
-                    end
-                end
-                return (nothing, dinp)::Tuple{Nothing, BT}
-            end
-        end
-        return (nothing, nothing)
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        dinp = _hvncat_fill_rev_impl!(config, out, true, inp)
+        return (nothing, dinp)
+    end
+end
+
+if isdefined(Base, :hvncat_fill!)
+    function EnzymeRules.forward(
+            config::EnzymeRules.FwdConfig,
+            func::Const{typeof(Base.hvncat_fill!)},
+            ::Type{RT},
+            out::Annotation{AT},
+            row_first::Const{Bool},
+            inp::Annotation{BT},
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        func.val(out.val, row_first.val, inp.val)
+        _hvncat_fill_fwd_impl!(config, out, row_first.val, inp)
+        return nothing
+    end
+
+    function EnzymeRules.augmented_primal(
+            config::EnzymeRules.RevConfig,
+            func::Const{typeof(Base.hvncat_fill!)},
+            ::Type{RT},
+            out::Annotation{AT},
+            row_first::Const{Bool},
+            inp::Annotation{BT},
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        func.val(out.val, row_first.val, inp.val)
+        return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+    end
+
+    function EnzymeRules.reverse(
+            config::EnzymeRules.RevConfig,
+            func::Const{typeof(Base.hvncat_fill!)},
+            ::Type{RT},
+            _,
+            out::Annotation{AT},
+            row_first::Const{Bool},
+            inp::Annotation{BT},
+        ) where {RT, AT <: _ConcreteFloatArray, BT <: _ConcreteHvcatTuple}
+        dinp = _hvncat_fill_rev_impl!(config, out, row_first.val, inp)
+        return (nothing, nothing, dinp)
     end
 end
 
