@@ -17,7 +17,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 ### Fixed
 
 - Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
-
+- The gradient of `A \ b` is now correct for a tall `A` and no longer throws for a wide `A` [#4360].
 
 ## v0.13.224 - 2026-12-16
 
@@ -196,3 +196,4 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
 [#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
 [#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292
+[#4360]: https://github.com/EnzymeAD/Enzyme.jl/issues/4360

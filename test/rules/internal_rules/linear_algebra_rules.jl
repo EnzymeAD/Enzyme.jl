@@ -74,6 +74,54 @@ using Test
     )
 end
 
+function overwriting_solve(A, b, c)
+    y = A \ b
+    fill!(A, 0)
+    fill!(b, 0)
+    return dot(c, y)
+end
+
+# The pullback for a non-square A was that for a square one (#4163)
+@testset "Reverse least-squares solve" begin
+    At = [1.0 2.0; 3.0 4.0; 5.0 7.0]
+    bt = [1.0, 0.0, 2.0]
+    Aw = collect(At')
+    bw = [1.0, 2.0]
+    @testset "size(A) = $(size(A)), size(b) = $(size(b))" for (A, b) in (
+            (At, bt), (At, [bt reverse(bt)]), (At[:, 1:1], bt),
+            (Aw, bw), (Aw, [bw reverse(bw)]), (Aw[1:1, :], [2.0]),
+        )
+        test_reverse(\, Duplicated, (A, Duplicated), (b, Duplicated))
+    end
+    test_reverse(\, Duplicated, (At, Duplicated), (bt, Const))
+    test_reverse(\, Duplicated, (Aw, Const), (bw, Duplicated))
+    test_reverse(\, BatchDuplicated, (At, BatchDuplicated), (bt, BatchDuplicated))
+
+    @testset "complex, size(A) = $(size(A)), size(b) = $(size(b))" for (A, b) in (
+            (At, bt), (At, [bt reverse(bt)]), (Aw, bw), (Aw, [bw reverse(bw)]),
+        )
+        test_reverse(\, Duplicated, (A + im * A .^ 2, Duplicated), (b .- im, Duplicated))
+    end
+
+    @testset "overwritten, size(A) = $(size(A))" for (A, b, c) in ((At, bt, bw), (Aw, bw, bt))
+        dA, db = zero(A), zero(b)
+        autodiff(Reverse, overwriting_solve, Active, Duplicated(copy(A), dA), Duplicated(copy(b), db), Const(c))
+        fA, fb = FiniteDifferences.grad(central_fdm(5, 1), (A, b) -> overwriting_solve(copy(A), copy(b), c), A, b)
+        @test dA ≈ fA
+        @test db ≈ fb
+    end
+
+    # The derivative for a rank-deficient A is that for perturbations that keep the rank
+    u, v = [1.0, 2.0, 4.0], [1.0, 3.0]
+    @testset "rank-deficient, size(A) = $(size(A))" for (A, b, c) in ((u * v', bt, bw), (v * u', bw, bt))
+        dA, db = zero(A), zero(b)
+        autodiff(Reverse, overwriting_solve, Active, Duplicated(copy(A), dA), Duplicated(copy(b), db), Const(c))
+        @test db ≈ pinv(A)' * c
+        # A -> (1 + t) A
+        @test dot(dA, A) ≈ -dot(c, A \ b)
+    end
+end
+
 function tr_solv(A, B, uplo, trans, diag, idx)
     B = copy(B)
     LAPACK.trtrs!(uplo, trans, diag, A, B)
