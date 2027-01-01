@@ -1602,28 +1602,19 @@ end
         @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
         LLVM.verify(mod)
 
+        # Each may collect, and a collection reads the roots on the stacks of all callers.
         for obj in (leaf, caller, caller_call, argmem_fn, writeonly_fn)
             eff = LLVM.MemoryEffects(obj.memory_effects)
             @test eff[:inaccessiblemem] == :readwrite
+            @test eff[:other] in (:read, :readwrite)
         end
 
         if LLVM.version() >= v"16"
-            @test LLVM.MemoryEffects(leaf.memory_effects) ==
-                LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
-                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
-                LLVM.MemoryEffects(:write; inaccessiblemem = :readwrite)
-        else
-            @test LLVM.MemoryEffects(leaf.memory_effects) == LLVM.MemoryEffects(:readwrite)
-            @test LLVM.MemoryEffects(caller.memory_effects) ==
-                LLVM.MemoryEffects(inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(argmem_fn.memory_effects) ==
-                LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
-            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) ==
-                LLVM.MemoryEffects(:readwrite)
+            collecting = LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
+            @test LLVM.MemoryEffects(leaf.memory_effects) == collecting
+            @test LLVM.MemoryEffects(caller.memory_effects) == collecting
+            @test LLVM.MemoryEffects(argmem_fn.memory_effects) == collecting | LLVM.MemoryEffects(argmem = :readwrite)
+            @test LLVM.MemoryEffects(writeonly_fn.memory_effects) == LLVM.MemoryEffects(:readwrite)
         end
 
         @test LLVM.MemoryEffects(pure_fn.memory_effects) == LLVM.MemoryEffects(:none)
@@ -1927,5 +1918,79 @@ end
             @check "unreachable"
             string(mod)
         end
+    end
+end
+
+@testset "preserve_safepoint_effects! at runtime functions that allocate" begin
+    LLVM.Context() do ctx
+        mod = LLVM.Module("allocating_runtime_functions")
+        T_obj = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), 10)
+        T_args = LLVM.PointerType(T_obj)
+        T_i32 = LLVM.Int32Type()
+        builtin_ft = LLVM.FunctionType(T_obj, [T_obj, T_args, T_i32])
+        getfield_fn = LLVM.Function(mod, "jl_f_getfield", builtin_ft)
+        sizeof_fn = LLVM.Function(mod, "jl_f_sizeof", builtin_ft)
+        field_fn_ft = LLVM.FunctionType(T_obj, [T_obj, T_i32])
+        field_fn = LLVM.Function(mod, "ijl_get_nth_field_checked", field_fn_ft)
+        # A call into a library has a name of its own and carries the known name as an attribute.
+        library_fn = LLVM.Function(mod, "ejlstr\$jl_types_equal\$libjulia", field_fn_ft)
+        push!(library_fn.function_attributes, LLVM.StringAttribute("enzyme_math", "jl_types_equal"))
+        for fn in (getfield_fn, sizeof_fn, field_fn, library_fn)
+            fn.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        end
+        trampoline_ft = LLVM.FunctionType(T_obj, [LLVM.value_type(getfield_fn)]; vararg = true)
+        trampoline = LLVM.Function(mod, "julia.call", trampoline_ft)
+
+        caller = LLVM.Function(mod, "reads_a_field", LLVM.FunctionType(T_obj, [T_obj]))
+        caller.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        object = first(caller.parameters)
+        field_call, size_call, direct_call, library_call = LLVM.IRBuilder() do B
+            LLVM.position!(B, LLVM.at_end(LLVM.BasicBlock(caller, "top")))
+            by_name = LLVM.call!(B, trampoline_ft, trampoline, [getfield_fn, object])
+            size = LLVM.call!(B, trampoline_ft, trampoline, [sizeof_fn, object])
+            by_index = LLVM.call!(B, field_fn_ft, field_fn, [object, LLVM.ConstantInt(T_i32, 0)])
+            by_library = LLVM.call!(B, field_fn_ft, library_fn, [object, LLVM.ConstantInt(T_i32, 0)])
+            LLVM.ret!(B, by_index)
+            by_name, size, by_index, by_library
+        end
+        for call in (field_call, size_call, direct_call, library_call)
+            call.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        end
+
+        @test Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        @test !Enzyme.Compiler.preserve_safepoint_effects!(mod)
+        LLVM.verify(mod)
+        for obj in (getfield_fn, field_fn, library_fn, field_call, direct_call, library_call, caller)
+            eff = LLVM.MemoryEffects(obj.memory_effects)
+            @test eff[:inaccessiblemem] == :readwrite
+            @test eff[:other] in (:read, :readwrite)
+        end
+        for obj in (sizeof_fn, size_call)
+            @test LLVM.MemoryEffects(obj.memory_effects) == LLVM.MemoryEffects(argmem = :read)
+        end
+    end
+end
+
+struct NumberAndArray
+    number::Float64
+    array::Vector{Float64}
+end
+
+# The derivative reads the field of the shadow, then that of the primal. Each read of the
+# number allocates its box, so the first box needs a root during the second read.
+@testset "A boxed field is rooted while the next field is read" begin
+    ir = sprint() do io
+        Enzyme.Compiler.enzyme_code_llvm(
+            io, getproperty, Duplicated, Tuple{Duplicated{NumberAndArray}, Const{Symbol}};
+            mode = Enzyme.API.DEM_ForwardMode, dump_module = true, debuginfo = :none,
+        )
+    end
+    reads = collect(eachmatch(r"(%\S+) = (?:tail )?call [^\n]*@i?jl_f_getfield\(", ir))
+    @test length(reads) == 2
+    between = SubString(ir, first(reads).offset, last(reads).offset)
+    stores = eachmatch(Regex("store [^\n]* \\Q$(first(reads)[1])\\E, \\S+ (?:addrspace\\S+ )?(%[^\\s,]+)"), between)
+    @test any(stores) do store
+        slot = store[1]
+        startswith(slot, "%gc_slot_addr") || occursin(Regex("\\Q$slot\\E = getelementptr [^\n]*%gcframe"), ir)
     end
 end
