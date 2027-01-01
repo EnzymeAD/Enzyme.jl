@@ -1272,3 +1272,43 @@ end
     @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(1.5)), Active(3.0)) == ((nothing, 3.0),)
     @test autodiff(Forward, absint_dynamic_typeof_any, Const(Ref{Any}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
 end
+
+struct EmptyA end
+struct EmptyB end
+
+struct AfterUnion{U}
+    choice::U
+    lean::Float32
+    counts::Tuple{Int, Int}
+    weights::Vector{Float64}
+end
+
+fields_after_union(x, s) = x[1] * (s.counts[2] + s.lean) + x[2] * s.weights[1]
+
+# Julia stores the data of an inline union as integers of its alignment, and then a selector:
+# no integer, one and two integers here.
+@testset "Fields after an inline union: $U" for (U, choice) in (
+        (Union{EmptyA, EmptyB}, EmptyB()),
+        (Union{Nothing, Int}, 7),
+        (Union{Nothing, Tuple{Int, Int}}, (7, 8)),
+    )
+    s = AfterUnion{U}(choice, 0.5f0, (2, 3), fill(5.0, 4))
+    for mode in (Forward, set_runtime_activity(Forward)), (k, slope) in ((1, 3.5), (2, 5.0))
+        x, dx = ones(32), zeros(32)
+        dx[k] = 1.0
+        @test only(autodiff(mode, Const(fields_after_union), Duplicated(x, dx), Const(s))) ≈ slope
+    end
+end
+
+@testset "Elements of an inline union in LLVM" begin
+    for U in (
+            Union{EmptyA, EmptyB}, Union{Nothing, Int}, Union{Nothing, Tuple{Int, Int}},
+            Union{UInt16, NTuple{3, UInt8}}, Union{Nothing, NTuple{2, VecElement{UInt64}}},
+        )
+        T = NamedTuple{(:choice, :tail), Tuple{U, Float64}}
+        LLVM.Context() do ctx
+            lowered = convert(LLVM.LLVMType, T)
+            @test Enzyme.Compiler.inline_union_elements(T, 1) + 1 == length(lowered.elements)
+        end
+    end
+end

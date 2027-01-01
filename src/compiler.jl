@@ -3149,16 +3149,15 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
                     continue
                 end
 
-                t = ty.elements[i]
-                npath = copy(path)
-                push!(npath, LLVM.ConstantInt(LLVM.IntType(32), i - 1))
-                push!(todo, (npath, t, jlet))
-                i += 1
-
-                # Extra i8 at the end of an inline union type
-                if !desc[ii].isptr && jlet isa Union
-                    i += 1
+                # The selector of an inline union needs no zero, as before; its data does.
+                inline_union = !desc[ii].isptr && jlet isa Union
+                elements = inline_union ? inline_union_elements(jlty, ii) : 1
+                for element in i:(i + elements - 1 - inline_union)
+                    npath = copy(path)
+                    push!(npath, LLVM.ConstantInt(LLVM.IntType(32), element - 1))
+                    push!(todo, (npath, ty.elements[element], jlet))
                 end
+                i += elements
             end
             if i != Int(length(ty.elements)) + 1
                 throw(AssertionError(lazy"Number of non-ghost elements of julia type $jlty ($i) did not match number number of elements of llvmtype $(string(ty)) ($(length(ty.elements))) "))
