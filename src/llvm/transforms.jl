@@ -1078,6 +1078,380 @@ function nodecayed_all_args(inst::LLVM.PHIInst)::Bool
     return true
 end
 
+# True if any value flowing into the addrspace(11) phi `inst` (through phis and selects) is
+# derived from a base that `nodecayed_phis!` cannot validly root as an addrspace(10) object
+# (an addrspace(11) argument or a stack alloca).
+function nodecayed_has_unrootable(inst::LLVM.PHIInst)::Bool
+    addrtodo = LLVM.Value[]
+    for (iv, _) in inst.incoming
+        push!(addrtodo, iv)
+    end
+    seen = Set{LLVM.Value}()
+    while !isempty(addrtodo)
+        v = pop!(addrtodo)
+        base = nodecayed_root(v)
+        if in(base, seen)
+            continue
+        end
+        push!(seen, base)
+        bty = base.value_type
+        if isa(base, LLVM.Argument) && isa(bty, LLVM.PointerType) && bty.addrspace == Derived
+            return true
+        end
+        if isa(base, LLVM.AllocaInst)
+            return true
+        end
+        if isa(base, LLVM.PHIInst)
+            for (iv, _) in base.incoming
+                push!(addrtodo, iv)
+            end
+            continue
+        end
+        if isa(base, LLVM.SelectInst)
+            push!(addrtodo, base.operands[2])
+            push!(addrtodo, base.operands[3])
+            continue
+        end
+    end
+    return false
+end
+
+"""
+    decayed_unfoldable_type(ty) -> Bool
+
+Whether a phi of loaded values of type `ty` needs no rooting of its own: a scalar
+or pointer that is not a derived (`addrspace(11)`) or loaded (`addrspace(13)`) pointer.
+"""
+function decayed_unfoldable_type(@nospecialize(ty::LLVM.LLVMType))::Bool
+    if isa(ty, LLVM.PointerType)
+        return ty.addrspace == 0 || ty.addrspace == Tracked
+    end
+    return isa(ty, LLVM.IntegerType) || isa(ty, LLVM.FloatingPointType)
+end
+
+"""
+    decayed_unfold_may_precede(inst) -> Bool
+
+Whether a load can be moved from after `inst` to the end of the predecessors of
+its block: `inst` neither writes memory nor can throw or fail to return.
+"""
+function decayed_unfold_may_precede(@nospecialize(inst::LLVM.Instruction))::Bool
+    if isa(inst, LLVM.CallInst)
+        callee = inst.called_operand
+        return isa(callee, LLVM.Function) && startswith(callee.name, "llvm.dbg.")
+    end
+    if isa(inst, LLVM.LoadInst)
+        return !inst.volatile && !LLVM.isatomic(inst)
+    end
+    return isa(inst, LLVM.PHIInst) || isa(inst, LLVM.GetElementPtrInst) ||
+        isa(inst, LLVM.BitCastInst) || isa(inst, LLVM.AddrSpaceCastInst) ||
+        isa(inst, LLVM.ICmpInst) || isa(inst, LLVM.SelectInst)
+end
+
+"""
+    is_speculatable_decayed_load(v, extra_off, sz, align, phi, dl) -> Bool
+
+Whether a load of `sz` bytes with alignment `align` at byte offset `extra_off` from `v`
+is safe to execute speculatively on a predecessor edge with multiple successors.
+"""
+function is_speculatable_decayed_load(
+        @nospecialize(v::LLVM.Value),
+        extra_off::Int,
+        sz::Int,
+        align::Int,
+        phi::LLVM.PHIInst,
+        dl::LLVM.DataLayout,
+    )::Bool
+    base, base_off = get_base_and_offset(v; inst = phi)
+    bty = base.value_type
+    isa(bty, LLVM.PointerType) || return false
+    base_off >= 0 || return false
+    total_off = base_off + extra_off
+    total_off >= 0 || return false
+    if align > 1 && mod(total_off, align) != 0
+        return false
+    end
+    if isa(base, LLVM.AllocaInst)
+        cnt = base.operands[1]
+        isa(cnt, LLVM.ConstantInt) || return false
+        n = convert(Int, cnt)
+        n > 0 || return false
+        at = base.allocated_type
+        if align > 1
+            base_align = Int(base.alignment)
+            eff_align = base_align > 0 ? base_align : Int(LLVM.abi_alignment(dl, at))
+            align <= eff_align || return false
+        end
+        max_bytes = widemul(n, Int(LLVM.storage_size(dl, at)))
+        return base_off <= max_bytes && total_off + sz <= max_bytes
+    end
+    if isa(base, LLVM.Argument)
+        (bty.addrspace == Tracked || bty.addrspace == Derived) || return false
+        f = base.parent
+        idx = 0
+        for (i, p) in enumerate(f.parameters)
+            if p == base
+                idx = i
+                break
+            end
+        end
+        idx == 0 && return false
+        deref_bytes = 0
+        base_align = 0
+        for attr in collect(f.parameter_attributes[idx])
+            if isa(attr, LLVM.EnumAttribute)
+                if attr.kind == :dereferenceable
+                    deref_bytes = max(deref_bytes, Int(attr.value))
+                elseif attr.kind == :align
+                    base_align = max(base_align, Int(attr.value))
+                end
+            end
+        end
+        if align > 1
+            eff_align = base_align > 0 ? base_align : (bty.addrspace == Tracked ? sizeof(Int) : 1)
+            align <= eff_align || return false
+        end
+        return base_off <= deref_bytes && total_off + sz <= deref_bytes
+    end
+    return false
+end
+
+"""
+    unfold_decayed_phi_loads!(f::LLVM.Function) -> Bool
+
+Turn plain loads through an `addrspace(11)` phi back into phis of loads in its
+predecessors when rooting the pointer phi would fail or lose object/offset pairing:
+
+- an incoming mixes an unrootable base (a by-reference `addrspace(11)` argument or
+  a stack `alloca`) with a GC-tracked `addrspace(10)` object (e.g. InstCombine
+  sinking scalar field loads past `cond ? arg : boxed_call(arg)`), or
+- incoming pointers address fields at different constant offsets of `addrspace(10)`
+  objects, where splitting into `(base_phi, offset_phi)` conflates layouts in type
+  analysis.
+
+Only rewrites phis whose users all stay in the phi's block and reach only plain
+(non-volatile, non-atomic) loads of non-decayed types via zero or more `bitcast` /
+constant-index `getelementptr` instructions, with no side-effecting instructions
+preceding the loads. On predecessors with multiple successors, each hoisted load is
+verified dereferenceable and aligned, and UB-implying metadata is stripped.
+"""
+function unfold_decayed_phi_loads!(f::LLVM.Function)::Bool
+    dl = f.parent.datalayout
+    changed = false
+    for bb in f.blocks
+        for phi in collect(bb.instructions)
+            isa(phi, LLVM.PHIInst) || break
+            pty = phi.value_type
+            (isa(pty, LLVM.PointerType) && pty.addrspace == Derived) || continue
+            nodecayed_all_args(phi) && continue
+
+            incs = collect(phi.incoming)
+            length(incs) > 1 || continue
+
+            needs_unfold = nodecayed_has_unrootable(phi)
+            if !needs_unfold
+                all_tracked = true
+                has_off = false
+                off0 = 0
+                diff_off = false
+                for (v, _) in incs
+                    if isa(v, LLVM.UndefValue) || isa(v, LLVM.PoisonValue)
+                        continue
+                    end
+                    if isa(v, LLVM.PointerNull)
+                        all_tracked = false
+                        break
+                    end
+                    base, offset = get_base_and_offset(v; inst = phi)
+                    bty = base.value_type
+                    if isa(bty, LLVM.PointerType) && bty.addrspace == Tracked
+                        if !has_off
+                            off0 = offset
+                            has_off = true
+                        elseif offset != off0
+                            diff_off = true
+                        end
+                    else
+                        all_tracked = false
+                        break
+                    end
+                end
+                needs_unfold = all_tracked && diff_off
+            end
+            needs_unfold || continue
+
+            accesses = Tuple{LLVM.LoadInst, Vector{LLVM.Instruction}, Int}[]
+            chain_insts = LLVM.Instruction[]
+            worklist = Tuple{LLVM.Value, LLVM.Value, Vector{LLVM.Instruction}, Int}[]
+            for u in phi.uses
+                push!(worklist, (u.user, phi, LLVM.Instruction[], 0))
+            end
+            ok = true
+            while !isempty(worklist)
+                inst, parent_val, chain, extra_off = pop!(worklist)
+                if !isa(inst, LLVM.Instruction) || inst.parent != bb
+                    ok = false
+                    break
+                end
+                if isa(inst, LLVM.BitCastInst) && inst.operands[1] == parent_val
+                    push!(chain_insts, inst)
+                    nchain = copy(chain)
+                    push!(nchain, inst)
+                    for u2 in inst.uses
+                        push!(worklist, (u2.user, inst, nchain, extra_off))
+                    end
+                elseif isa(inst, LLVM.GetElementPtrInst) && inst.operands[1] == parent_val
+                    all_const = true
+                    for i in 2:length(inst.operands)
+                        if !isa(inst.operands[i], LLVM.ConstantInt)
+                            all_const = false
+                            break
+                        end
+                    end
+                    if !all_const
+                        ok = false
+                        break
+                    end
+                    goff = LLVM.constant_offset(Int, inst, dl)
+                    if goff === nothing
+                        ok = false
+                        break
+                    end
+                    push!(chain_insts, inst)
+                    nchain = copy(chain)
+                    push!(nchain, inst)
+                    for u2 in inst.uses
+                        push!(worklist, (u2.user, inst, nchain, extra_off + goff))
+                    end
+                elseif isa(inst, LLVM.LoadInst) && inst.operands[1] == parent_val &&
+                        !inst.volatile && !LLVM.isatomic(inst) &&
+                        decayed_unfoldable_type(inst.value_type)
+                    push!(accesses, (inst, chain, extra_off))
+                else
+                    ok = false
+                    break
+                end
+            end
+            (ok && !isempty(accesses)) || continue
+
+            remaining = Set{LLVM.Instruction}()
+            for (ld, _, _) in accesses
+                push!(remaining, ld)
+            end
+            for inst in bb.instructions
+                isempty(remaining) && break
+                if in(inst, remaining)
+                    delete!(remaining, inst)
+                elseif !decayed_unfold_may_precede(inst)
+                    ok = false
+                    break
+                end
+            end
+            ok || continue
+
+            speculative = Set{LLVM.BasicBlock}()
+            for (v, pred) in incs
+                term = pred.terminator
+                if !(isa(term, LLVM.BrInst) || isa(term, LLVM.SwitchInst))
+                    ok = false
+                    break
+                end
+                if length(term.successors) != 1
+                    if !(isa(v, LLVM.UndefValue) || isa(v, LLVM.PoisonValue))
+                        for (ld, _, extra_off) in accesses
+                            lty = ld.value_type
+                            if isa(lty, LLVM.PointerType) && lty.addrspace == Tracked
+                                ok = false
+                                break
+                            end
+                            sz = Int(LLVM.storage_size(dl, lty))
+                            ld_align = Int(ld.alignment)
+                            req_align = ld_align > 0 ? ld_align : Int(LLVM.abi_alignment(dl, lty))
+                            if !is_speculatable_decayed_load(v, extra_off, sz, req_align, phi, dl)
+                                ok = false
+                                break
+                            end
+                        end
+                        ok || break
+                    end
+                    push!(speculative, pred)
+                end
+            end
+            ok || continue
+
+            @dispose builder = LLVM.IRBuilder() begin
+                for (ld, chain, _) in accesses
+                    ty = ld.value_type
+                    name = ld.name
+                    position!(builder, LLVM.before(phi))
+                    newphi = phi!(builder, ty)
+                    done = Dict{LLVM.BasicBlock, LLVM.Value}()
+                    for (v, pred) in incs
+                        if haskey(done, pred)
+                            nld = done[pred]
+                        else
+                            if isa(v, LLVM.PoisonValue)
+                                nld = LLVM.PoisonValue(ty)
+                            elseif isa(v, LLVM.UndefValue)
+                                nld = LLVM.UndefValue(ty)
+                            else
+                                position!(builder, LLVM.before(pred.terminator))
+                                ptr = v
+                                spec = in(pred, speculative)
+                                for c in chain
+                                    if isa(c, LLVM.BitCastInst)
+                                        ptr = bitcast!(builder, ptr, c.value_type)
+                                    elseif isa(c, LLVM.GetElementPtrInst)
+                                        elty = c.source_element_type
+                                        inds = LLVM.Value[]
+                                        for i in 2:length(c.operands)
+                                            push!(inds, c.operands[i])
+                                        end
+                                        ptr = if c.inbounds && !spec
+                                            inbounds_gep!(builder, elty, ptr, inds)
+                                        else
+                                            gep!(builder, elty, ptr, inds)
+                                        end
+                                    end
+                                end
+                                nld = load!(builder, ty, ptr)
+                                nld.alignment = ld.alignment
+                                if spec
+                                    if haskey(ld.metadata, LLVM.MD_dbg)
+                                        nld.metadata[LLVM.MD_dbg] = ld.metadata[LLVM.MD_dbg]
+                                    end
+                                else
+                                    copy_metadata!(nld, ld)
+                                end
+                            end
+                            done[pred] = nld
+                        end
+                        push!(newphi.incoming, (nld, pred))
+                    end
+                    for k in ("enzyme_type", "enzyme_inactive", "enzyme_active")
+                        if haskey(ld.metadata, k)
+                            newphi.metadata[k] = ld.metadata[k]
+                        end
+                    end
+                    replace_uses!(ld, newphi)
+                    LLVM.erase!(ld)
+                    newphi.name = name
+                end
+            end
+            for i in length(chain_insts):-1:1
+                inst = chain_insts[i]
+                if isempty(inst.uses)
+                    LLVM.erase!(inst)
+                end
+            end
+            @assert isempty(collect(phi.uses))
+            LLVM.erase!(phi)
+            changed = true
+        end
+    end
+    return changed
+end
+
 # If there is a phi node of a decayed value, Enzyme may need to cache it
 # Here we force all decayed pointer phis to first addrspace from 10
 # State shared by every level of the `nodecayed_getparent` recursion below. It used to be
@@ -1724,6 +2098,9 @@ function nodecayed_phis!(mod::LLVM.Module)
             if inactiveRet
                 continue
             end
+        end
+
+        while unfold_decayed_phi_loads!(f)
         end
 
         offty = LLVM.IntType(8 * sizeof(Int))

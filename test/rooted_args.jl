@@ -145,16 +145,24 @@ end
     @test dx ≈ fd rtol = 1.0e-6
 end
 
-# A phi joins the by-reference argument with a GC object copied from it, which
-# nodecayed_phis! cannot yet root (SciMLSensitivity.jl#1696). Reaching the phi's
-# block throws at runtime instead, so paths that skip it still work.
-# Once such phis are supported, the throwing case needs another trigger.
+# A phi joins the by-reference argument with a GC object copied from it
+# (SciMLSensitivity.jl#1696). When the phi is only used by plain scalar loads
+# in the merge block (`unrooted_phi_sum`), `unfold_decayed_phi_loads!` unfolds
+# the loads into the predecessors so differentiation succeeds. When the load is
+# deferred to another block (`unrooted_phi_deferred_sum`), the phi remains
+# unrootable and reaching its block throws at runtime while paths that skip it
+# still work.
 struct UnrootedPhiArg
     x::Float64
     flag::Bool
 end
 
+const _UNROOTED_PHI_COUNTER = Ref(0)
 @noinline _box_copy(@nospecialize(x)) = x
+@noinline function _unrooted_phi_bump()
+    _UNROOTED_PHI_COUNTER[] += 1
+    return nothing
+end
 
 @noinline function unrooted_phi_sum(s::UnrootedPhiArg, n::Int)
     acc = 0.0
@@ -165,12 +173,86 @@ end
     return acc + 2 * s.x
 end
 
-unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
+@noinline function unrooted_phi_deferred_sum(s::UnrootedPhiArg, n::Int, k::Int)
+    acc = 0.0
+    for i in 1:n
+        t = s.flag ? _box_copy(s)::UnrootedPhiArg : s
+        if i == k
+            _unrooted_phi_bump()
+            acc += t.x
+        end
+    end
+    return acc + 2 * s.x
+end
 
-@testset "Unrootable phi becomes a runtime error" begin
+unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
+unrooted_phi_deferred_loss(x, n, k) = unrooted_phi_deferred_sum(UnrootedPhiArg(x, true), n, k)
+
+@testset "Unrootable phi load unfolding and runtime error" begin
     @test autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(0))[1][1] == 2.0
     @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(0))[1] == 2.0
-    @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))
+    @test autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))[1][1] == 3.0
+    @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(1))[1] == 3.0
+    @test autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(3))[1][1] == 5.0
+
+    @test autodiff(Reverse, unrooted_phi_deferred_loss, Active, Active(2.0), Const(0), Const(1))[1][1] == 2.0
+    @test autodiff(Forward, unrooted_phi_deferred_loss, Duplicated(2.0, 1.0), Const(0), Const(1))[1] == 2.0
+    @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_deferred_loss, Active, Active(2.0), Const(1), Const(1))
+end
+
+# Reduced from gpena/Bramble.jl#1694: sequential `cond ? arg : opaque_copy(arg)` over a
+# tuple of immutable structs containing scalar fields and a GC-tracked vector causes
+# InstCombine to sink the scalar field loads across mixed addrspace(11) argument /
+# addrspace(10) heap phis (both directly and through constant-offset GEPs).
+struct MixedArgHeapMat
+    m::Int
+    n::Int
+    v::Vector{Float64}
+end
+
+@noinline _opaque_transpose_mat(@nospecialize(x)) = MixedArgHeapMat(x.n, x.m, copy(x.v))
+_pick_mat(F::MixedArgHeapMat, sym::Bool) = sym ? F : _opaque_transpose_mat(F)::MixedArgHeapMat
+
+@noinline function build_mixed_mats(scale::Float64, fs::NTuple{3, MixedArgHeapMat}, syms::NTuple{3, Bool})
+    rows = map(_pick_mat, fs, syms)
+    return (scale, rows)
+end
+
+function mixed_mats_loss(q, fs, syms)
+    s, rows = build_mixed_mats(q[1], fs, syms)
+    return s * (rows[1].m + rows[1].n + rows[2].m + rows[3].m)
+end
+
+@testset "Mixed addrspace(11) arg and heap scalar loads (Bramble#1694)" begin
+    fs = ntuple(i -> MixedArgHeapMat(i + 2, i + 10, [1.0, 2.0]), 3)
+    for s1 in (false, true), s2 in (false, true), s3 in (false, true)
+        syms = (s1, s2, s3)
+        expected = Float64(
+            (s1 ? fs[1].m : fs[1].n) + (s1 ? fs[1].n : fs[1].m) +
+                (s2 ? fs[2].m : fs[2].n) + (s3 ? fs[3].m : fs[3].n),
+        )
+        q = [0.4]
+        dq = zero(q)
+        autodiff(set_runtime_activity(Reverse), mixed_mats_loss, Active, Duplicated(q, dq), Const(fs), Const(syms))
+        @test dq[1] == expected
+        @test autodiff(set_runtime_activity(Forward), mixed_mats_loss, Duplicated(q, [1.0]), Const(fs), Const(syms))[1] == expected
+    end
+end
+
+# EnzymeAD/Enzyme.jl#4093: broadcast `copy` merges field addresses at different offsets
+# of `Array` and `Memory` objects into an addrspace(11) phi before loading the data pointer.
+function bcast_copy_nested_sum(us)
+    vs = copy.(us)
+    return sum(sum, vs)
+end
+
+@testset "Heterogeneous offset addrspace(11) phi loads (#4093)" begin
+    us = [[1.0, 2.0], [3.0, 4.0]]
+    dus = [zeros(2), zeros(2)]
+    autodiff(Reverse, bcast_copy_nested_sum, Active, Duplicated(us, dus))
+    @test dus == [[1.0, 1.0], [1.0, 1.0]]
+    d_fwd = autodiff(Forward, bcast_copy_nested_sum, Duplicated(us, [[1.0, 0.0], [0.0, 0.0]]))[1]
+    @test d_fwd == 1.0
 end
 
 # The second unrootable phi's block is reached only through the first's, so it
