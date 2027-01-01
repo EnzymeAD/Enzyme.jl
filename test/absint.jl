@@ -1272,3 +1272,38 @@ end
     @test autodiff(Reverse, absint_dynamic_typeof_any, Active, Const(Ref{Any}(1.5)), Active(3.0)) == ((nothing, 3.0),)
     @test autodiff(Forward, absint_dynamic_typeof_any, Const(Ref{Any}(Float64)), Duplicated(3.0, 1.0)) == (2.0,)
 end
+
+function unrolled_heterogeneous_tuple_sum(t)
+    s = 0.0
+    for i in 1:length(t)
+        a = t[i]
+        if a isa SubArray
+            s += a[1]
+        else
+            s += a[1]
+        end
+    end
+    return s
+end
+
+@testset "Unrolled heterogeneous tuple typeof folding" begin
+    x = [1.0, 2.0, 3.0]
+    dx = zero(x)
+    autodiff(Reverse, v -> unrolled_heterogeneous_tuple_sum((view(v, 1:2), v)), Active, Duplicated(x, dx))
+    @test dx ≈ [2.0, 0.0, 0.0]
+    @test autodiff(Forward, v -> unrolled_heterogeneous_tuple_sum((view(v, 1:2), v)), Duplicated(x, [1.0, 10.0, 100.0]))[1] ≈ 2.0
+
+    dx = zero(x)
+    autodiff(Reverse, v -> unrolled_heterogeneous_tuple_sum((v, view(v, 2:3))), Active, Duplicated(x, dx))
+    @test dx ≈ [1.0, 1.0, 0.0]
+
+    # Also verify under strictAliasing=false, which previously failed on dead-branch load metadata.
+    Enzyme.API.strictAliasing!(false)
+    try
+        dx = zero(x)
+        autodiff(Reverse, v -> unrolled_heterogeneous_tuple_sum((view(v, 1:2), v)), Active, Duplicated(x, dx))
+        @test dx ≈ [2.0, 0.0, 0.0]
+    finally
+        Enzyme.API.strictAliasing!(true)
+    end
+end

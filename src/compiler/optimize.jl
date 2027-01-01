@@ -64,6 +64,15 @@ end
 MarkLoadsDereferenceablePass(enzyme_ctx::Union{EnzymeContext, Nothing}) =
     FunctionPass("enzyme_mark_loads_dereferenceable", MarkLoadsDereferenceable(enzyme_ctx))
 
+# `fold_typeof_cmps!` for the compilation `enzyme_ctx`.
+struct FoldTypeofCmps
+    enzyme_ctx::Union{EnzymeContext, Nothing}
+end
+(pass::FoldTypeofCmps)(fn::LLVM.Function) = fold_typeof_cmps!(fn, pass.enzyme_ctx)
+
+FoldTypeofCmpsPass(enzyme_ctx::Union{EnzymeContext, Nothing}) =
+    FunctionPass("enzyme_fold_typeof_cmps", FoldTypeofCmps(enzyme_ctx))
+
 # `enzyme_ctx` is the compilation `mod` belongs to, `nothing` outside of one.
 function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enzyme_ctx::Union{EnzymeContext, Nothing}, tti = nothing)
     @dispose pb = PassBuilder() begin
@@ -137,6 +146,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             registerEnzymeAndPassPipeline!(pb)
             register!(pb, RestoreAllocaType())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
+            register!(pb, FoldTypeofCmpsPass(enzyme_ctx))
             add!(pb, AAManager()) do aam
                 add!(aam, ScopedNoAliasAA())
                 add!(aam, TypeBasedAA())
@@ -186,6 +196,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
                     # which the reverse pass inherits and the vectorizer after AD turns
                     # into gathers and scatters.
                     add!(fpm, LoopUnrollPass(opt_level = 2, partial = false, runtime = false)) # what opt level?
+                    add!(fpm, FoldTypeofCmpsPass(enzyme_ctx))
                     add!(fpm, AllocOptPass())
                     add!(fpm, RestoreAllocaType())
                     add!(fpm, SROAPass())
