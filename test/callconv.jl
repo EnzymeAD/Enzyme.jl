@@ -172,6 +172,103 @@ f_sret_roots_two(v) = sum(two_rooted(v).a) + sum(two_rooted(v).b)
     end
 end
 
+struct SearchProblem{S <: Real, W <: AbstractVector, H <: Real}
+    scale::S
+    weights::W
+    high::H
+end
+struct SearchSolution{R <: Real, E <: Real, P <: SearchProblem, N <: Integer}
+    root::R
+    residual::E
+    problem::P
+    steps::N
+end
+@noinline search_height(problem::SearchProblem, x::Real) = sum(problem.weights) * x * problem.scale - 1
+@noinline function search_root(problem::SearchProblem)
+    high = problem.high
+    low = zero(high)
+    for step in 1:60
+        x = (low + high) / 2
+        residual = search_height(problem, x)
+        iszero(residual) && return SearchSolution(x, residual, problem, Int32(step))
+        residual > 0 ? (high = x) : (low = x)
+    end
+    return SearchSolution(low, search_height(problem, low), problem, Int32(60))
+end
+search_collect() = (GC.gc(true); GC.gc(false); nothing)
+@noinline stack_numbers(x::Real) = ntuple(Base.Fix1(/, x), Val(256))
+@noinline fill_stack(x::Real) = stack_numbers(x)[Int(x > 0) + 3]
+@noinline function ignored_roots(scale::Real, weights::AbstractVector)
+    solution = search_root(SearchProblem(scale, weights, oftype(scale, 10)))
+    search_collect()
+    return solution.root
+end
+inactive_search(scale, weights) = 0 * fill_stack(6.0e-22) + ignored_roots(scale, weights)
+EnzymeRules.inactive(::typeof(inactive_search), args...) = nothing
+f_ignored_roots(x, scale, weights) = x^2 * inactive_search(scale, weights)
+
+@testset "Sret with ignored ReturnRoots" begin
+    # The caller ignores the array of the returned struct, so `returnRoots` looks dead. Without it
+    # the collector follows a slot that holds numbers which `fill_stack` left on the stack.
+    for _ in 1:20
+        dx = Enzyme.autodiff(Reverse, f_ignored_roots, Active, Active(2.0), Const(1.0), Const([0.3, 0.4, 0.5]))[1][1]
+        @test dx ≈ 4 / 1.2
+    end
+    weights = view(Float32[0.3, 0.4, 0.5, 1.0], 1:3)
+    @test ignored_roots(1.0f0, weights) ≈ 1.0f0 / sum(weights)
+end
+
+EnzymeRules.inactive(::typeof(search_collect), args...) = nothing
+EnzymeRules.inactive(::typeof(fill_stack), args...) = nothing
+@noinline function weighted_solution(x::Real, weights::AbstractVector)
+    return SearchSolution(x * sum(weights), x, SearchProblem(x, weights, one(x)), Int32(1))
+end
+function f_ignored_shadow_roots(x, weights, stack_seed)
+    stack_term = fill_stack(stack_seed)
+    solution = weighted_solution(x, weights)
+    search_collect()
+    return (solution.root + stack_term) * x
+end
+
+# The differentiated function returns the struct, and the caller ignores the array and its
+# shadow, which both leave through `returnRoots` arguments.
+@testset "Sret with ignored shadow ReturnRoots" begin
+    weights = [0.3, 0.4, 0.5]
+    stack_seed = 6.0e-22
+    expected_dx = 4 * sum(weights) + stack_seed / 4
+    for _ in 1:20
+        dx = Enzyme.autodiff(Forward, f_ignored_shadow_roots, Duplicated(2.0, 1.0), Duplicated(weights, [1.0, 0.0, 0.0]), Const(stack_seed))[1]
+        @test dx ≈ expected_dx + 4
+        dweights = zero(weights)
+        dx = Enzyme.autodiff(Reverse, f_ignored_shadow_roots, Active, Active(2.0), Duplicated(weights, dweights), Const(stack_seed))[1][1]
+        @test dx ≈ expected_dx
+        @test dweights ≈ fill(2.0^2, 3)
+    end
+    dx, dw = Enzyme.autodiff(
+        Forward, f_ignored_shadow_roots, BatchDuplicated(2.0, (1.0, 0.0)),
+        BatchDuplicated(weights, (zero(weights), [1.0, 0.0, 0.0])), Const(8.0),
+    )[1]
+    @test dx ≈ 4 * sum(weights) + 2
+    @test dw ≈ 4
+end
+
+@noinline maybe_solution(x, weights) = x > 1 ? weighted_solution(x, weights) : nothing
+function f_union_roots(x, weights)
+    solution = maybe_solution(x, weights)
+    search_collect()
+    return solution === nothing ? zero(x) : solution.root
+end
+
+# The reverse half gets the shadow of the union buffer with `undef` as the primal roots, so it
+# has to lose the roots argument.
+@testset "Union return with ignored ReturnRoots" begin
+    weights = [0.3, 0.4, 0.5]
+    @test Enzyme.autodiff(Forward, f_union_roots, Duplicated(2.0, 1.0), Duplicated(weights, zero(weights)))[1] ≈ sum(weights)
+    dweights = zero(weights)
+    @test Enzyme.autodiff(Reverse, f_union_roots, Active, Active(2.0), Duplicated(weights, dweights))[1][1] ≈ sum(weights)
+    @test dweights ≈ fill(2.0, 3)
+end
+
 # A layout whose GC-tracked pointers sit at its very end. Since Julia 1.13.1
 # (JuliaLang/julia#60388) the data half of such a value -- the buffer behind the
 # by-reference argument pointer, or the `sret` buffer next to `returnRoots` -- is

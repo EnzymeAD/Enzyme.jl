@@ -2800,6 +2800,37 @@ function remove_readonly_unused_calls!(fn::LLVM.Function, next::Set{String})
     return true
 end
 
+"""
+    needs_split_return_roots(fn, index) -> Bool
+
+Return true if the parameter at `index` carries the GC roots of a return buffer before it, and
+`fn` must keep it even if callers never read it.
+
+Julia 1.12 and later callee code leaves the tracked slots of a return buffer undefined.
+Removing the roots can make `enzyme-fixup-julia` create a roots parameter filled from those slots.
+A function in Julia's own convention (`sret`) always keeps its roots.
+A derivative function keeps them only if it uses them. The reverse half of a derivative never
+does: its buffer holds the shadow as input, and its callers may pass `undef` as the roots.
+The buffer of a union return has one attribute in both conventions, so the same rule applies.
+"""
+function needs_split_return_roots(fn::LLVM.Function, index::Integer)::Bool
+    (VERSION >= v"1.12" && index > 1) || return false
+    parameter_index = Int(index)
+    attrs = fn.parameter_attributes
+    roots_attrs = attrs[parameter_index]
+    (haskey(roots_attrs, "enzymejl_returnRoots") || haskey(roots_attrs, "enzymejl_returnRoots_v")) || return false
+    used = !isempty(fn.parameters[parameter_index].uses)
+    for buffer_index in 1:(parameter_index - 1)
+        buffer_attrs = attrs[buffer_index]
+        haskey(buffer_attrs, :sret) && return true
+        used && (
+            haskey(buffer_attrs, "enzyme_sret") || haskey(buffer_attrs, "enzyme_sret_v") ||
+                haskey(buffer_attrs, "enzymejl_sret_union_bytes") || haskey(buffer_attrs, "enzymejl_sret_union_bytes_v")
+        ) && return true
+    end
+    return false
+end
+
 function propagate_returned!(mod::LLVM.Module)
     globs = LLVM.GlobalVariable[]
     for g in mod.globals
@@ -2854,6 +2885,8 @@ function propagate_returned!(mod::LLVM.Module)
                         )
                         argn = i
                     end
+
+                    needs_split_return_roots(fn, i) && continue
 
                     # remove unused sret-like
                     if !prevent &&
