@@ -1842,3 +1842,90 @@ end
         LLVM.dispose(mod)
     end
 end
+
+@testset "nodecayed_cut_failed! dead cut block and loop-header backedge" begin
+    LLVM.Context() do ctx
+        # Block `merge2` has an unrootable phi and is only reachable through `merge1`,
+        # which also has an unrootable phi. `nodecayed_cut_failed!` must delete `merge2`
+        # once as dead code instead of cutting and erasing it twice (#3856).
+        mod = parse(
+            LLVM.Module,
+            """
+            source_filename = "start"
+            target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
+            target triple = "x86_64-linux-gnu"
+
+            declare void @use_derived(i8 addrspace(11)*)
+
+            define void @dominated_cuts(i1 %c1, i1 %c2, i8 addrspace(11)* %arg, {} addrspace(10)* %obj) #0 {
+            top:
+              br i1 %c1, label %a1, label %b1
+
+            a1:
+              %bc1 = bitcast {} addrspace(10)* %obj to i8 addrspace(10)*
+              %cast1 = addrspacecast i8 addrspace(10)* %bc1 to i8 addrspace(11)*
+              br label %merge1
+
+            b1:
+              br label %merge1
+
+            merge1:
+              %p1 = phi i8 addrspace(11)* [ %cast1, %a1 ], [ %arg, %b1 ]
+              call void @use_derived(i8 addrspace(11)* %p1)
+              br i1 %c2, label %a2, label %b2
+
+            a2:
+              %bc2 = bitcast {} addrspace(10)* %obj to i8 addrspace(10)*
+              %cast2 = addrspacecast i8 addrspace(10)* %bc2 to i8 addrspace(11)*
+              br label %merge2
+
+            b2:
+              br label %merge2
+
+            merge2:
+              %p2 = phi i8 addrspace(11)* [ %cast2, %a2 ], [ %arg, %b2 ]
+              call void @use_derived(i8 addrspace(11)* %p2)
+              ret void
+            }
+
+            ; A loop header in `cut` has another phi whose backedge uses a value from
+            ; the dead loop body; dropping dead incomings from cut blocks too allows
+            ; the loop body to be erased cleanly (#4033).
+            define i64 @loop_header_cut(i1 %c, i8 addrspace(11)* %arg, {} addrspace(10)* %obj) #0 {
+            top:
+              %bc = bitcast {} addrspace(10)* %obj to i8 addrspace(10)*
+              %cast = addrspacecast i8 addrspace(10)* %bc to i8 addrspace(11)*
+              br label %hdr
+
+            hdr:
+              %iv = phi i64 [ 0, %top ], [ %next, %body ]
+              %p = phi i8 addrspace(11)* [ %arg, %top ], [ %cast, %body ]
+              call void @use_derived(i8 addrspace(11)* %p)
+              br i1 %c, label %body, label %exit
+
+            body:
+              %next = add i64 %iv, 1
+              br label %hdr
+
+            exit:
+              ret i64 %iv
+            }
+
+            attributes #0 = { "enzymejl_world"="1" }
+            """,
+        )
+        Enzyme.Compiler.nodecayed_phis!(mod)
+        LLVM.verify(mod)
+        @test !any(bb -> LLVM.name(bb) == "merge2", mod.functions["dominated_cuts"].blocks)
+        @test !any(bb -> LLVM.name(bb) == "body", mod.functions["loop_header_cut"].blocks)
+        @test @filecheck begin
+            @check_label "@dominated_cuts"
+            @check_label "merge1:"
+            @check "unreachable"
+            @check_label "@loop_header_cut"
+            @check_label "hdr:"
+            @check "unreachable"
+            string(mod)
+        end
+    end
+end
