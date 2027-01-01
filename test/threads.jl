@@ -1156,3 +1156,251 @@ end
     @test UnoptimizedThreads.reverse([1.0, 2.0, 3.0]) ≈ [2.0, 4.0, 6.0]
     @test UnoptimizedThreads.forward([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]) ≈ 8.0
 end
+
+struct DeepcopyBuffer{T}
+    storage::Vector{T}
+end
+
+struct DeepcopyProblem{T}
+    state::DeepcopyBuffer{T}
+    aliases::Tuple{Vector{T}}
+end
+DeepcopyProblem(x::Vector) = DeepcopyProblem(DeepcopyBuffer(x), (x,))
+
+struct DeepcopyMixWrap
+    v::Vector{Float32}
+    a::Float64
+end
+
+mutable struct DeepcopyMutWrap
+    v::Vector{Float32}
+    a::Float64
+end
+
+mutable struct DeepcopyMutMixWrap
+    w::DeepcopyMixWrap
+    b::Float64
+end
+
+_dc_total(x::AbstractArray) = sum(x)
+_dc_total(x::Vector{Float16}) = sum(Float32, x)
+_dc_total(x::Vector{ComplexF64}) = real(sum(x)) + 2.0 * imag(sum(x))
+_dc_total(x::Vector{Tuple{Float64, Int, Tuple{Float32, ComplexF64}}}) =
+    sum(t -> t[1] + 2.0 * Float64(t[3][1]) + 3.0 * real(t[3][2]) + 4.0 * imag(t[3][2]), x)
+function _dc_total(x::AbstractVector{DeepcopyMixWrap})
+    s = 0.0
+    for j in eachindex(x)
+        if isassigned(x, j)
+            el = x[j]
+            s += Float64(sum(el.v)) + el.a
+        end
+    end
+    return s
+end
+_dc_total(x::DeepcopyProblem) = sum(x.state.storage) + sum(only(x.aliases))
+_dc_total(x::Base.RefValue) = x[]
+_dc_total(x::DeepcopyMutWrap) = Float64(sum(x.v)) + x.a
+_dc_total(x::DeepcopyMutMixWrap) = Float64(sum(x.w.v)) + x.w.a + 2.0 * x.b
+
+function _threaded_deepcopy_total(x, ::Type{T}) where {T}
+    y = zeros(T, 2)
+    Threads.@threads for i in eachindex(y)
+        y[i] = i * _dc_total(deepcopy(x))
+    end
+    return sum(y)
+end
+
+function _threaded_deepcopy_repeat(x, n)
+    y = zeros(Float64, 8)
+    Threads.@threads for i in eachindex(y)
+        s = 0.0
+        for _ in 1:n
+            s += _dc_total(deepcopy(x))
+        end
+        y[i] = s
+    end
+    return sum(y)
+end
+
+function _spawned_deepcopy_total(x)
+    y = zeros(Float32, 2)
+    t1 = Threads.@spawn begin
+        y[1] = 1.0f0 * sum(deepcopy(x))
+        nothing
+    end
+    t2 = Threads.@spawn begin
+        y[2] = 2.0f0 * sum(deepcopy(x))
+        nothing
+    end
+    wait(t1)
+    wait(t2)
+    return sum(y)
+end
+
+_single_deepcopy_weighted(x, w) = w * sum(deepcopy(x))
+
+@testset "Reverse of concurrent deepcopy ($(Threads.nthreads()) threads)" begin
+    mode = Enzyme.set_runtime_activity(ReverseWithPrimal)
+    for T in (Float32, Float64), wrap in (identity, DeepcopyProblem)
+        @testset "$T $wrap" begin
+            x = ones(T, 2^15)
+            dx = zero(x)
+            input = wrap(x)
+            shadow = wrap(dx)
+            weight = wrap === identity ? T(3) : T(6)
+            for _ in 1:8
+                fill!(dx, zero(T))
+                _, primal = autodiff(
+                    mode, _threaded_deepcopy_total, Active, Duplicated(input, shadow), Const(T)
+                )
+                @test primal === weight * length(x)
+                @test all(==(one(T)), x)
+                @test all(==(weight), dx)
+            end
+            if shadow isa DeepcopyProblem
+                @test shadow.state.storage === dx
+                @test only(shadow.aliases) === dx
+            end
+        end
+    end
+
+    @testset "Matrix, empty, and BatchDuplicated" begin
+        xm = ones(Float32, 128, 128)
+        dxm = zero(xm)
+        for _ in 1:6
+            fill!(dxm, 0.0f0)
+            _, primal = autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(xm, dxm), Const(Float32))
+            @test primal === 3.0f0 * length(xm)
+            @test all(==(3.0f0), dxm)
+        end
+
+        xe = Float64[]
+        dxe = Float64[]
+        _, primal_e = autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(xe, dxe), Const(Float64))
+        @test primal_e === 0.0
+
+        x = ones(Float32, 2^14)
+        dx1, dx2 = zero(x), zero(x)
+        for _ in 1:6
+            fill!(dx1, 0.0f0)
+            fill!(dx2, 0.0f0)
+            _, primal = autodiff(
+                mode, _threaded_deepcopy_total, Active, BatchDuplicated(x, (dx1, dx2)), Const(Float32)
+            )
+            @test primal === 3.0f0 * length(x)
+            @test all(==(3.0f0), dx1)
+            @test all(==(3.0f0), dx2)
+        end
+    end
+
+    @testset "ComplexF64, nested Tuple, and Float16 arrays" begin
+        xc = fill(1.0 + 2.0im, 2^14)
+        dxc = zero(xc)
+        for _ in 1:6
+            fill!(dxc, 0.0 + 0.0im)
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(xc, dxc), Const(Float64))
+            @test all(==(3.0 + 6.0im), dxc)
+        end
+
+        xt = fill((1.0, 7, (1.0f0, 1.0 + 1.0im)), 2^13)
+        for _ in 1:6
+            dxt = Enzyme.make_zero(xt)
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(xt, dxt), Const(Float64))
+            @test all(==((3.0, 7, (6.0f0, 9.0 + 12.0im))), dxt)
+        end
+
+        x16 = fill(Float16(1.0), 2^11)
+        dx16 = zero(x16)
+        for _ in 1:6
+            fill!(dx16, Float16(0.0))
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(x16, dx16), Const(Float32))
+            @test all(==(Float16(3.0)), dx16)
+        end
+    end
+
+    @testset "Mutable structs, Ref, and inline mixed structs" begin
+        for _ in 1:4
+            r = Ref(1.0)
+            dr = Ref(0.0)
+            autodiff(mode, _threaded_deepcopy_repeat, Active, Duplicated(r, dr), Const(250))
+            @test dr[] == 2000.0
+
+            mm = DeepcopyMutMixWrap(DeepcopyMixWrap(ones(Float32, 8), 1.0), 1.0)
+            dmm = Enzyme.make_zero(mm)
+            autodiff(mode, _threaded_deepcopy_repeat, Active, Duplicated(mm, dmm), Const(100))
+            @test all(==(800.0f0), dmm.w.v)
+            @test dmm.w.a == 800.0
+            @test dmm.b == 1600.0
+        end
+
+        for _ in 1:6
+            w = DeepcopyMutWrap(ones(Float32, 2^14), 1.0)
+            dw = DeepcopyMutWrap(zeros(Float32, 2^14), 0.0)
+            vref = dw.v
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(w, dw), Const(Float64))
+            @test dw.v === vref
+            @test all(==(3.0f0), dw.v)
+            @test dw.a == 3.0
+
+            arr = Vector{DeepcopyMixWrap}(undef, 513)
+            for j in 1:512
+                arr[j] = DeepcopyMixWrap(ones(Float32, 8), 1.0)
+            end
+            # Leave final slot #undef to exercise unassigned inline mixed elements
+            darr = Enzyme.make_zero(arr)
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(arr, darr), Const(Float64))
+            @test !isassigned(darr, 513)
+            @test all(j -> all(==(3.0f0), darr[j].v) && darr[j].a == 3.0, 1:512)
+        end
+    end
+
+    @testset "Threads.@spawn and concurrent autodiff" begin
+        x = ones(Float32, 2^15)
+        dx = zero(x)
+        for _ in 1:8
+            fill!(dx, 0.0f0)
+            _, primal = autodiff(mode, _spawned_deepcopy_total, Active, Duplicated(x, dx))
+            @test primal === 3.0f0 * length(x)
+            @test all(==(3.0f0), dx)
+        end
+
+        # Warm up so threads execute concurrently rather than serializing on compilation
+        fill!(dx, 0.0f0)
+        autodiff(mode, Const(_single_deepcopy_weighted), Active, Duplicated(x, dx), Const(1.0f0))
+        for _ in 1:8
+            fill!(dx, 0.0f0)
+            Threads.@threads for i in 1:2
+                autodiff(mode, Const(_single_deepcopy_weighted), Active, Duplicated(x, dx), Const(Float32(i)))
+            end
+            @test all(==(3.0f0), dx)
+        end
+    end
+
+    @static if VERSION >= v"1.11-"
+        @testset "Memory" begin
+            m = Memory{Float64}(undef, 2^14)
+            fill!(m, 1.0)
+            dm = Memory{Float64}(undef, 2^14)
+            for _ in 1:6
+                fill!(dm, 0.0)
+                autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(m, dm), Const(Float64))
+                @test all(==(3.0), dm)
+            end
+
+            mmix = Memory{DeepcopyMixWrap}(undef, 33)
+            for j in 1:32
+                mmix[j] = DeepcopyMixWrap(ones(Float32, 8), 1.0)
+            end
+            dmmix = Enzyme.make_zero(mmix)
+            autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(mmix, dmmix), Const(Float64))
+            @test !isassigned(dmmix, 33)
+            @test all(j -> all(==(3.0f0), dmmix[j].v) && dmmix[j].a == 3.0, 1:32)
+        end
+    end
+
+    @testset "Runtime-inactive shadow untouched" begin
+        x = fill(2.0f0, 1024)
+        autodiff(mode, _threaded_deepcopy_total, Active, Duplicated(x, x), Const(Float32))
+        @test all(==(2.0f0), x)
+    end
+end

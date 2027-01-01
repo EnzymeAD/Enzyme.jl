@@ -55,7 +55,7 @@ end
 @inline mutable_register(::Type{T}) where {T <: Array} = true
 @inline mutable_register(::Type{T}) where {T} = ismutabletype(T)
 
-@llvmgenerated builder function atomicrmw_add!(ptr::Ptr{T}, val::T)::Nothing where {T <: Union{Float32, Float64}}
+@llvmgenerated builder function atomicrmw_add!(ptr::Ptr{T}, val::T)::Nothing where {T <: Union{Float16, Float32, Float64}}
     if !(ptr.value_type isa LLVM.PointerType)
         # before Julia 1.12, `llvmcall` passes pointers as integers
         ptr = inttoptr!(builder, ptr, LLVM.PointerType(val.value_type))
@@ -64,17 +64,36 @@ end
     return nothing
 end
 
+"""
+    atomic_accumulate_supported(T)
 
-@generated function atomic_accumulate!(x::Ptr{T}, y::Ptr{T}, f::F = identity) where {T, F}
+Whether `atomic_accumulate!` can add a `T` in place: `T` is stored inline (`isbitstype`),
+and every floating-point field is `Float16`, `Float32`, or `Float64`.
+"""
+Base.@assume_effects :foldable function atomic_accumulate_supported(@nospecialize(T::Type))::Bool
+    (T === Float64 || T === Float32 || T === Float16) && return true
+    T <: AbstractFloat && return false
+    isbitstype(T) || return false
+    for i in 1:fieldcount(T)
+        atomic_accumulate_supported(fieldtype(T, i)) || return false
+    end
+    return true
+end
+
+
+@generated function atomic_accumulate!(
+        x::Ptr{T},
+        y::Ptr{T},
+        f::F = identity,
+        ::Val{zero_y} = Val(false),
+    ) where {T, F, zero_y}
     if !Base.isabstracttype(T) && Base.isconcretetype(T)
-        if T === Float64
+        if T === Float64 || T === Float32 || T === Float16
+            zero_expr = zero_y ? :(unsafe_store!(Ptr{$T}(y), $(zero(T)))) : nothing
             return quote
-                atomicrmw_add!(Ptr{Float64}(x), Float64(f(unsafe_load(y))))
-                return nothing
-            end
-        elseif T === Float32
-            return quote
-                atomicrmw_add!(Ptr{Float32}(x), Float32(f(unsafe_load(y))))
+                Base.@_inline_meta
+                atomicrmw_add!(Ptr{$T}(x), $T(f(unsafe_load(y))))
+                $zero_expr
                 return nothing
             end
         elseif T <: AbstractFloat
@@ -87,6 +106,7 @@ end
             end
         else
             nf = fieldcount(T)
+            nf == 0 && return :(return nothing)
             desc = Base.DataTypeFieldDesc(T)
             exprs = []
             for i in 1:nf
@@ -94,9 +114,9 @@ end
                 if !desc[i].isptr
                     push!(
                         exprs, quote
-                            px = Ptr{$ST}(x + fieldoffset($T, $i))
-                            py = Ptr{$ST}(y + fieldoffset($T, $i))
-                            atomic_accumulate!(px, py, f)
+                            px = Ptr{$ST}(x + $(fieldoffset(T, i)))
+                            py = Ptr{$ST}(y + $(fieldoffset(T, i)))
+                            atomic_accumulate!(px, py, f, Val($zero_y))
                         end
                     )
                 else
@@ -112,6 +132,7 @@ end
                 end
             end
             return quote
+                Base.@_inline_meta
                 if guaranteed_const($T)
                     return nothing
                 end

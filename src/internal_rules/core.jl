@@ -234,13 +234,175 @@ function EnzymeRules.augmented_primal(
 end
 
 
+const _AccumulateDenseArray = VERSION >= v"1.11-" ? Union{Array, Memory} : Array
+
+Base.@assume_effects :foldable function _atomic_inline_supported(@nospecialize(T::Type))::Bool
+    Enzyme.Compiler.atomic_accumulate_supported(T) && return true
+    T <: AbstractFloat && return false
+    Base.isconcretetype(T) && Base.allocatedinline(T) || return false
+    desc = Base.DataTypeFieldDesc(T)
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        if desc[i].isptr
+            # Concrete mutable objects (excluding mutable AbstractFloat like BigFloat
+            # on Julia <1.12) are accumulated in place and never need a pointer
+            # write-back; String, Symbol, and Module are guaranteed constant.
+            Base.isconcretetype(FT) && (
+                (ismutabletype(FT) && !(FT <: AbstractFloat)) ||
+                    FT === String || FT === Symbol || FT === Module
+            ) || return false
+        else
+            _atomic_inline_supported(FT) || return false
+        end
+    end
+    return true
+end
+
+@generated function _accumulate_inline!(
+        p_into::Ptr{T},
+        p_from::Ptr{T},
+        primal_val::T,
+        seen::IdDict,
+        ::Val{rtact},
+    ) where {T, rtact}
+    if Enzyme.Compiler.atomic_accumulate_supported(T)
+        return quote
+            Base.@_inline_meta
+            Enzyme.Compiler.atomic_accumulate!(p_into, p_from, identity, Val(true))
+            return nothing
+        end
+    end
+    desc = Base.DataTypeFieldDesc(T)
+    exprs = Expr[]
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        off = fieldoffset(T, i)
+        if desc[i].isptr
+            if !(FT === String || FT === Symbol || FT === Module)
+                push!(
+                    exprs,
+                    quote
+                        ptr_into = unsafe_load(Ptr{Ptr{Cvoid}}(p_into + $off))
+                        ptr_from = unsafe_load(Ptr{Ptr{Cvoid}}(p_from + $off))
+                        if ptr_into != C_NULL && ptr_from != C_NULL
+                            accumulate_into(
+                                unsafe_pointer_to_objref(ptr_into)::$FT,
+                                seen,
+                                unsafe_pointer_to_objref(ptr_from)::$FT,
+                                getfield(primal_val, $i),
+                                Val($rtact),
+                                Val(true),
+                            )
+                        elseif ptr_into != C_NULL || ptr_from != C_NULL
+                            throw(AssertionError("Unimplemented accumulate_into for type $T"))
+                        end
+                    end,
+                )
+            end
+        else
+            push!(
+                exprs,
+                :(
+                    _accumulate_inline!(
+                        Ptr{$FT}(p_into + $off),
+                        Ptr{$FT}(p_from + $off),
+                        getfield(primal_val, $i),
+                        seen,
+                        Val($rtact),
+                    )
+                ),
+            )
+        end
+    end
+    return quote
+        if Enzyme.Compiler.guaranteed_const($T)
+            return nothing
+        end
+        $(exprs...)
+        return nothing
+    end
+end
+
+@generated function _accumulate_mutable_fields!(
+        into::RT,
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        ::Val{rtact},
+        ::Val{atomic},
+    ) where {RT, rtact, atomic}
+    nf = fieldcount(RT)
+    nf == 0 && return :(return nothing)
+    desc = Base.DataTypeFieldDesc(RT)
+    exprs = Expr[]
+    for i in 1:nf
+        FT = fieldtype(RT, i)
+        off = fieldoffset(RT, i)
+        body = if atomic && !desc[i].isptr && _atomic_inline_supported(FT)
+            update = if Enzyme.Compiler.atomic_accumulate_supported(FT)
+                :(
+                    Enzyme.Compiler.atomic_accumulate!(
+                        Ptr{$FT}(pointer_from_objref(into) + $off),
+                        Ptr{$FT}(pointer_from_objref(from) + $off),
+                        identity,
+                        Val(true),
+                    )
+                )
+            else
+                :(
+                    _accumulate_inline!(
+                        Ptr{$FT}(pointer_from_objref(into) + $off),
+                        Ptr{$FT}(pointer_from_objref(from) + $off),
+                        getfield(primal, $i),
+                        seen,
+                        Val($rtact),
+                    )
+                )
+            end
+            :(GC.@preserve into from $update)
+        else
+            set_into = Base.isconst(RT, i) ?
+                :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, $(i - 1), tup[1])) :
+                :(setfield!(into, $i, tup[1]))
+            set_from = Base.isconst(RT, i) ?
+                :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, $(i - 1), tup[2])) :
+                :(setfield!(from, $i, tup[2]))
+            quote
+                xi_into = getfield(into, $i)
+                xi_from = getfield(from, $i)
+                xi_primal = getfield(primal, $i)
+                tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val($rtact), Val($atomic))
+                tup[1] !== xi_into && $set_into
+                tup[2] !== xi_from && $set_from
+            end
+        end
+        push!(
+            exprs,
+            quote
+                isdeffrom = isdefined(from, $i)
+                isdefinto = isdefined(into, $i)
+                if isdeffrom && isdefinto
+                    $body
+                elseif isdeffrom || isdefinto
+                    throw(AssertionError("Unimplemented accumulate_into for type $RT"))
+                end
+            end,
+        )
+    end
+    return quote
+        $(exprs...)
+        return nothing
+    end
+end
+
 @inline function accumulate_into(
         into::RT,
         seen::IdDict,
         from::RT,
         primal::RT,
         ::Val{rtact},
-    )::Tuple{RT, RT} where {RT <: Array, rtact}
+        ::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT <: _AccumulateDenseArray, rtact, atomic}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -249,17 +411,70 @@ end
     end
     if !haskey(seen, into)
         seen[into] = (into, from)
-        for i in eachindex(from)
-            isdefinto = isassigned(into, i)
-            isdeffrom = isassigned(from, i)
-            if isdefinto && isdeffrom
-                tup = accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
-                @inbounds into[i] = tup[1]
-                @inbounds from[i] = tup[2]
-            elseif !isdefinto && !isdeffrom
-                continue
-            else
-                throw(AssertionError("Unimplemented accumulate_into for array elements at index $i of type $RT"))
+        T = eltype(RT)
+        if atomic && Enzyme.Compiler.atomic_accumulate_supported(T)
+            indices = eachindex(from)
+            checkbounds(into, indices)
+            stride = Base.aligned_sizeof(T)
+            GC.@preserve into from begin
+                p_into = pointer(into)
+                p_from = pointer(from)
+                for i in indices
+                    off = (i - 1) * stride
+                    Enzyme.Compiler.atomic_accumulate!(
+                        p_into + off,
+                        p_from + off,
+                        identity,
+                        Val(true),
+                    )
+                end
+            end
+        elseif atomic && _atomic_inline_supported(T)
+            indices = eachindex(from)
+            checkbounds(into, indices)
+            checkbounds(primal, indices)
+            stride = Base.aligned_sizeof(T)
+            GC.@preserve into from begin
+                p_into = pointer(into)
+                p_from = pointer(from)
+                for i in indices
+                    isdefinto = isassigned(into, i)
+                    isdeffrom = isassigned(from, i)
+                    if isdefinto && isdeffrom
+                        off = (i - 1) * stride
+                        _accumulate_inline!(
+                            p_into + off,
+                            p_from + off,
+                            @inbounds(primal[i]),
+                            seen,
+                            Val(rtact),
+                        )
+                    elseif !isdefinto && !isdeffrom
+                        continue
+                    else
+                        throw(AssertionError("Unimplemented accumulate_into for array elements at index $i of type $RT"))
+                    end
+                end
+            end
+        else
+            for i in eachindex(from)
+                isdefinto = isassigned(into, i)
+                isdeffrom = isassigned(from, i)
+                if isdefinto && isdeffrom
+                    xi_into = @inbounds into[i]
+                    xi_from = @inbounds from[i]
+                    tup = accumulate_into(xi_into, seen, xi_from, primal[i], Val(rtact), Val(atomic))
+                    if tup[1] !== xi_into
+                        @inbounds into[i] = tup[1]
+                    end
+                    if tup[2] !== xi_from
+                        @inbounds from[i] = tup[2]
+                    end
+                elseif !isdefinto && !isdeffrom
+                    continue
+                else
+                    throw(AssertionError("Unimplemented accumulate_into for array elements at index $i of type $RT"))
+                end
             end
         end
     end
@@ -272,7 +487,8 @@ end
         from::RT,
         primal::RT,
         ::Val{rtact},
-    )::Tuple{RT, RT} where {RT <: AbstractFloat, rtact}
+        ::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT <: AbstractFloat, rtact, atomic}
     return (into + from, RT(0))
 end
 
@@ -282,20 +498,39 @@ end
         from::RT,
         primal::RT,
         ::Val{rtact},
-    )::Tuple{RT, RT} where {RT <: Tuple, rtact}
+        ::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT <: Complex{<:AbstractFloat}, rtact, atomic}
+    return (into + from, zero(RT))
+end
+
+@inline function accumulate_into(
+        into::RT,
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        ::Val{rtact},
+        ::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT <: Tuple, rtact, atomic}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
     res = ntuple(Val(length(into))) do i
         Base.@_inline_meta
-        @inline accumulate_into(into[i], seen, from[i], primal[i], Val(rtact))
+        @inline accumulate_into(into[i], seen, from[i], primal[i], Val(rtact), Val(atomic))
     end
     new_into = map(first, res)
     new_from = map(Base.Fix2(Base.getindex, 2), res)
     return (new_into, new_from)
 end
 
-@inline function accumulate_into(into::RT, seen::IdDict, from::RT, primal::RT, ::Val{rtact})::Tuple{RT, RT} where {RT, rtact}
+@inline function accumulate_into(
+        into::RT,
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        ::Val{rtact},
+        ::Val{atomic} = Val(false),
+    )::Tuple{RT, RT} where {RT, rtact, atomic}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -305,28 +540,7 @@ end
     if ismutable(into)
         if !haskey(seen, into)
             seen[into] = (into, from)
-            nf = fieldcount(RT)
-            for i in 1:nf
-                isdeffrom = isdefined(from, i)
-                isdefinto = isdefined(into, i)
-                if isdeffrom && isdefinto
-                    xi_into = getfield(into, i)
-                    xi_from = getfield(from, i)
-                    xi_primal = getfield(primal, i)
-                    tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
-                    if Base.isconst(RT, i)
-                        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), into, i - 1, tup[1])
-                        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), from, i - 1, tup[2])
-                    else
-                        setfield!(into, i, tup[1])
-                        setfield!(from, i, tup[2])
-                    end
-                elseif !isdeffrom && !isdefinto
-                    continue
-                else
-                    throw(AssertionError("Unimplemented accumulate_into for type $RT"))
-                end
-            end
+            _accumulate_mutable_fields!(into, seen, from, primal, Val(rtact), Val(atomic))
         end
         return seen[into]
     else
@@ -344,7 +558,7 @@ end
                 xi_into = getfield(into, i)
                 xi_from = getfield(from, i)
                 xi_primal = getfield(primal, i)
-                tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact))
+                tup = accumulate_into(xi_into, seen, xi_from, xi_primal, Val(rtact), Val(atomic))
                 flds_into[i] = tup[1]
                 flds_from[i] = tup[2]
             elseif !isdeffrom && !isdefinto
@@ -360,6 +574,16 @@ end
     end
 end
 
+@inline function _reverse_deepcopy!(config, x, shadow, rtact::Val, atomic::Val)
+    if EnzymeRules.width(config) == 1
+        accumulate_into(x.dval, IdDict(), shadow, x.val, rtact, atomic)
+    else
+        for i in 1:EnzymeRules.width(config)
+            accumulate_into(x.dval[i], IdDict(), shadow[i], x.val, rtact, atomic)
+        end
+    end
+    return nothing
+end
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
@@ -383,12 +607,10 @@ function EnzymeRules.reverse(
     end
     rtact = EnzymeRules.runtime_activity(config)
     if EnzymeRules.needs_shadow(config) && !(x isa Const)
-        if EnzymeRules.width(config) == 1
-            accumulate_into(x.dval, IdDict(), shadow, x.val, Val(rtact))
+        if Base.Threads.nthreads() > 1
+            _reverse_deepcopy!(config, x, shadow, Val(rtact), Val(true))
         else
-            for i in 1:EnzymeRules.width(config)
-                accumulate_into(x.dval[i], IdDict(), shadow[i], x.val, Val(rtact))
-            end
+            _reverse_deepcopy!(config, x, shadow, Val(rtact), Val(false))
         end
     end
 

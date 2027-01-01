@@ -104,5 +104,52 @@ end
         arr2 = [5.0, 6.0]
         Enzyme.Compiler.recursive_accumulate(arr1, arr2, Val(true), x -> x * 2)
         @test arr1 ≈ [12.0, 15.0]
+
+        # Test Float16, ComplexF64, and zero_y=Val(true)
+        f16_1 = Float16[1.5, 2.5]
+        f16_2 = Float16[3.0, 4.0]
+        GC.@preserve f16_1 f16_2 begin
+            for i in eachindex(f16_1)
+                Enzyme.Compiler.atomic_accumulate!(pointer(f16_1, i), pointer(f16_2, i), identity, Val(true))
+            end
+        end
+        @test f16_1 == Float16[4.5, 6.5]
+        @test f16_2 == Float16[0.0, 0.0]
+
+        c1 = ComplexF64[1.0 + 2.0im, 3.0 + 4.0im]
+        c2 = ComplexF64[5.0 + 6.0im, 7.0 + 8.0im]
+        GC.@preserve c1 c2 begin
+            for i in eachindex(c1)
+                Enzyme.Compiler.atomic_accumulate!(pointer(c1, i), pointer(c2, i), identity, Val(true))
+            end
+        end
+        @test c1 == ComplexF64[6.0 + 8.0im, 10.0 + 12.0im]
+        @test c2 == ComplexF64[0.0 + 0.0im, 0.0 + 0.0im]
+
+        @test Enzyme.Compiler.atomic_accumulate_supported(Float16)
+        @test Enzyme.Compiler.atomic_accumulate_supported(Float32)
+        @test Enzyme.Compiler.atomic_accumulate_supported(Float64)
+        @test Enzyme.Compiler.atomic_accumulate_supported(ComplexF64)
+        @test Enzyme.Compiler.atomic_accumulate_supported(Tuple{Float64, Int, Float32})
+        @test !Enzyme.Compiler.atomic_accumulate_supported(BigFloat)
+        @test !Enzyme.Compiler.atomic_accumulate_supported(Complex{BigFloat})
+        @test !Enzyme.Compiler.atomic_accumulate_supported(Vector{Float64})
+        @test !Enzyme.Compiler.atomic_accumulate_supported(Any)
+
+        @test !Enzyme._atomic_inline_supported(BigFloat)
+        @test !Enzyme._atomic_inline_supported(Complex{BigFloat})
+        bf_into = BigFloat[1.0, 2.0]
+        bf_from = BigFloat[3.0, 4.0]
+        bf_primal = BigFloat[5.0, 6.0]
+        Enzyme.accumulate_into(bf_into, IdDict(), bf_from, bf_primal, Val(false), Val(true))
+        @test bf_into == BigFloat[4.0, 6.0]
+        @test bf_from == BigFloat[0.0, 0.0]
+
+        cbf_into = Complex{BigFloat}[1.0 + 2.0im]
+        cbf_from = Complex{BigFloat}[3.0 + 4.0im]
+        cbf_primal = Complex{BigFloat}[5.0 + 6.0im]
+        Enzyme.accumulate_into(cbf_into, IdDict(), cbf_from, cbf_primal, Val(false), Val(true))
+        @test cbf_into == Complex{BigFloat}[4.0 + 6.0im]
+        @test cbf_from == Complex{BigFloat}[0.0 + 0.0im]
     end
 end
