@@ -462,6 +462,21 @@ const inactiveglobs = Set{String}(
     )
 )
 
+"""
+    known_name(fn::LLVM.Function) -> String
+
+Return the name by which Enzyme knows `fn`: its `enzyme_math` attribute, or else its own name.
+A call into a library has a longer name of its own, such as `ejlstr\$jl_types_equal\$path`.
+"""
+function known_name(fn::LLVM.Function)::String
+    for attribute in collect(fn.function_attributes)
+        if attribute isa LLVM.StringAttribute && attribute.kind == "enzyme_math"
+            return String(attribute.value)
+        end
+    end
+    return String(fn.name)
+end
+
 function annotate!(mod::LLVM.Module)
     inactive = LLVM.StringAttribute("enzyme_inactive", "")
     active = LLVM.StringAttribute("enzyme_active", "")
@@ -469,20 +484,7 @@ function annotate!(mod::LLVM.Module)
 
     funcs = Dict{String, Vector{LLVM.Function}}()
     for f in mod.functions
-        fname = f.name
-        for fattr in collect(f.function_attributes)
-            if isa(fattr, LLVM.StringAttribute)
-                if fattr.kind == "enzyme_math"
-                    fname = fattr.value
-                    break
-                end
-            end
-        end
-        fname = String(fname)
-        if !haskey(funcs, fname)
-            funcs[fname] = LLVM.Function[]
-        end
-        push!(funcs[String(fname)], f)
+        push!(get!(() -> LLVM.Function[], funcs, known_name(f)), f)
         API.EnzymeAttributeKnownFunctions(f.ref)
     end
 

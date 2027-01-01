@@ -512,40 +512,76 @@ end
 
 MarkReturnRootsPass() = FunctionPass("mark_return_roots", mark_return_roots!)
 
+"""
+    add_safepoint_memory_effects!(obj) -> Bool
+
+Let the function or call `obj` change `inaccessiblemem`, where the state of the GC lives, and
+read all memory. The first makes `LateLowerGCFrame` root objects across it. The second keeps
+those roots: they are stores to the caller's stack, which a collection reads, and a later pass
+deletes a store that no call claims to read.
+"""
 function add_safepoint_memory_effects!(obj::Union{LLVM.Function, LLVM.CallBase})::Bool
     old = LLVM.MemoryEffects(obj.memory_effects)
-    old[:inaccessiblemem] == :readwrite && return false
-    eff = if LLVM.version() >= v"16"
-        old | LLVM.MemoryEffects(inaccessiblemem = :readwrite)
-    elseif old[:other] != :none
-        LLVM.MemoryEffects(:readwrite)
-    elseif old[:argmem] != :none
-        LLVM.MemoryEffects(argmem = :readwrite, inaccessiblemem = :readwrite)
+    new = if LLVM.version() >= v"16"
+        old | LLVM.MemoryEffects(:read; inaccessiblemem = :readwrite)
     else
-        LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+        LLVM.MemoryEffects(:readwrite)
     end
-    obj.memory_effects = eff
+    new == old && return false
+    obj.memory_effects = new
     return true
+end
+
+# Functions of the Julia runtime that `annotate!` restricts to the memory of their arguments,
+# or to reads, although they can allocate (`JL_CANSAFEPOINT` in `julia.h`). For example,
+# `jl_f_getfield` boxes a field that is stored inline, and `jl_f__svec_ref` allocates its error.
+const COLLECTING_RUNTIME_FUNCTIONS = (
+    "jl_f_getfield",
+    "ijl_f_getfield",
+    "jl_get_nth_field_checked",
+    "ijl_get_nth_field_checked",
+    "jl_field_index",
+    "ijl_field_index",
+    "jl_types_equal",
+    "ijl_types_equal",
+    "jl_eqtable_put",
+    "ijl_eqtable_put",
+    "jl_f__svec_ref",
+    "ijl_f__svec_ref",
+)
+
+"""
+    calls_function(call::LLVM.CallBase, fn::LLVM.Value) -> Bool
+
+Return whether `call` calls `fn` directly, or through `julia.call` or `julia.call2`, which
+take the function to call as their first argument.
+"""
+function calls_function(call::LLVM.CallBase, fn::LLVM.Value)::Bool
+    callee = LLVM.called_operand(call)
+    callee == fn && return true
+    callee isa LLVM.Function && callee.name in ("julia.call", "julia.call2") || return false
+    return first(LLVM.arguments(call)) == fn
 end
 
 """
     preserve_safepoint_effects!(mod::LLVM.Module) -> Bool
 
-Ensure every defined function in `mod` that can reach `julia.safepoint` (and every
-direct call to one) has memory effects that allow reading and writing `inaccessiblemem`.
+Ensure every defined function in `mod` that can reach `julia.safepoint` or one of
+`COLLECTING_RUNTIME_FUNCTIONS` (and every call to one) has memory effects that allow reading
+all memory and writing `inaccessiblemem` (`add_safepoint_memory_effects!`).
 
 During AD and optimization, Enzyme marks pure Julia callees (including math routines
 and functions whose only side effect is `julia.safepoint`) `readonly` / `readnone` so
 LICM, DCE, and caching analyses can optimize across them. Julia's `LateLowerGCFrame`,
 however, treats any `onlyReadsMemory()` or `onlyAccessesArgPointees()` (`readonly` /
 `readnone` / `argmemonly`) callee or call site as a non-safepoint and omits GC roots
-across it. Running this pass immediately before `LateLowerGCFrame` restores
-`inaccessiblemem: readwrite` on functions that can reach `julia.safepoint` (preserving
-read-only / argmem-only effects on user memory on LLVM 16+).
+across it. Running this pass immediately before `LateLowerGCFrame` restores the effects of a
+collection on functions that can reach a safepoint. On LLVM 16+ they still promise not to
+write to memory that they left alone before.
 """
 function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
-    haskey(mod.functions, "julia.safepoint") || return false
-    todo = LLVM.Function[mod.functions["julia.safepoint"]]
+    todo = LLVM.Function[fn for fn in mod.functions if known_name(fn) in COLLECTING_RUNTIME_FUNCTIONS]
+    haskey(mod.functions, "julia.safepoint") && push!(todo, mod.functions["julia.safepoint"])
     done = Set{LLVM.Function}()
     changed = false
     while !isempty(todo)
@@ -560,7 +596,7 @@ function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
             v = pop!(work)
             for u in v.uses
                 usr = u.user
-                if usr isa LLVM.CallBase && LLVM.called_operand(usr) == v
+                if usr isa LLVM.CallBase && calls_function(usr, v)
                     changed |= add_safepoint_memory_effects!(usr)
                     caller = usr.parent.parent
                     caller in done || push!(todo, caller)
