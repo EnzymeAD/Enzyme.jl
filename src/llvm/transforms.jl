@@ -1572,6 +1572,23 @@ function nodecayed_cut_failed!(f::LLVM.Function, failed::Vector{Tuple{LLVM.PHIIn
         get!(cut, inst.parent, err)
     end
 
+    # The cut blocks will no longer branch anywhere.
+    reachable = Set{LLVM.BasicBlock}()
+    worklist = LLVM.BasicBlock[f.entry]
+    while !isempty(worklist)
+        bb = pop!(worklist)
+        in(bb, reachable) && continue
+        push!(reachable, bb)
+        haskey(cut, bb) && continue
+        append!(worklist, collect(bb.successors))
+    end
+    deadblocks = LLVM.BasicBlock[bb for bb in f.blocks if !in(bb, reachable)]
+    # A cut block reached only through other cut blocks is deleted with the rest
+    # of the dead code; cutting it too would erase its instructions twice.
+    for bb in deadblocks
+        delete!(cut, bb)
+    end
+
     dead = LLVM.Instruction[]
     for (bb, err) in cut
         rest = LLVM.Instruction[inst for inst in bb.instructions if !isa(inst, LLVM.PHIInst)]
@@ -1587,21 +1604,9 @@ function nodecayed_cut_failed!(f::LLVM.Function, failed::Vector{Tuple{LLVM.PHIIn
         unreachable!(B)
     end
 
-    # The cut blocks no longer branch anywhere.
-    reachable = Set{LLVM.BasicBlock}()
-    worklist = LLVM.BasicBlock[f.entry]
-    while !isempty(worklist)
-        bb = pop!(worklist)
-        in(bb, reachable) && continue
-        push!(reachable, bb)
-        haskey(cut, bb) && continue
-        append!(worklist, collect(bb.successors))
-    end
-    deadblocks = LLVM.BasicBlock[bb for bb in f.blocks if !in(bb, reachable)]
     dropped = Set{LLVM.BasicBlock}(deadblocks)
     union!(dropped, keys(cut))
     for bb in reachable
-        haskey(cut, bb) && continue
         for inst in collect(bb.instructions)
             isa(inst, LLVM.PHIInst) || break
             drop_phi_incoming!(inst, dropped)

@@ -172,3 +172,38 @@ unrooted_phi_loss(x, n) = unrooted_phi_sum(UnrootedPhiArg(x, true), n)
     @test autodiff(Forward, unrooted_phi_loss, Duplicated(2.0, 1.0), Const(0))[1] == 2.0
     @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss, Active, Active(2.0), Const(1))
 end
+
+# The second unrootable phi's block is reached only through the first's, so it
+# is dead code once the first block throws (#3856). Loading the field in a
+# separate guarded block keeps both phis unrootable even when same-block scalar
+# loads are unfolded.
+const _UNROOTED_PHI_COUNTER2 = Ref(0)
+@noinline function _unrooted_phi_bump2()
+    _UNROOTED_PHI_COUNTER2[] += 1
+    return nothing
+end
+
+@noinline function unrooted_phi_sum2(s::UnrootedPhiArg, n::Int, k::Int)
+    acc = 0.0
+    for i in 1:n
+        t = s.flag ? _box_copy(s)::UnrootedPhiArg : s
+        if i == k
+            _unrooted_phi_bump2()
+            acc += t.x
+        end
+        u = s.flag ? _box_copy(t)::UnrootedPhiArg : s
+        if i == k
+            _unrooted_phi_bump2()
+            acc += u.x
+        end
+    end
+    return acc + 2 * s.x
+end
+
+unrooted_phi_loss2(x, n, k) = unrooted_phi_sum2(UnrootedPhiArg(x, true), n, k)
+
+@testset "Unrootable phi reached only through another" begin
+    @test autodiff(Reverse, unrooted_phi_loss2, Active, Active(2.0), Const(0), Const(1))[1][1] == 2.0
+    @test autodiff(Forward, unrooted_phi_loss2, Duplicated(2.0, 1.0), Const(0), Const(1))[1] == 2.0
+    @test_throws Enzyme.Compiler.EnzymeRuntimeExceptionMI autodiff(Reverse, unrooted_phi_loss2, Active, Active(2.0), Const(1), Const(1))
+end
