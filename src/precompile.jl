@@ -151,6 +151,35 @@ using PrecompileTools: @setup_workload, @compile_workload
                 (Type{MemoryRef{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
             )
         end
+        precompile(
+            Compiler.Interpreter.codeinst_entry,
+            (Core.CodeInstance,),
+        )
+        # `julia_error` sits behind `@callback_cfunction` (`invoke_callback`) and handles
+        # soft-error/no-shadow recovery during `EnzymeCreatePrimalAndGradient`.
+        precompile(
+            Compiler.julia_error,
+            (
+                Cstring,
+                LLVM.API.LLVMValueRef,
+                API.ErrorType,
+                Ptr{Cvoid},
+                LLVM.API.LLVMValueRef,
+                LLVM.API.LLVMBuilderRef,
+            ),
+        )
+        precompile(
+            Compiler.julia_error,
+            (
+                String,
+                LLVM.API.LLVMValueRef,
+                API.ErrorType,
+                Ptr{Cvoid},
+                LLVM.API.LLVMValueRef,
+                LLVM.API.LLVMBuilderRef,
+                EnzymeContext,
+            ),
+        )
     end
 
     # Everything the workload cached belongs to this process: thunks are held as JIT

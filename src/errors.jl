@@ -1069,7 +1069,7 @@ function julia_error(
         data::Ptr{Cvoid},
         data2::LLVM.API.LLVMValueRef,
         B::LLVM.API.LLVMBuilderRef,
-        enzyme_ctx::Union{EnzymeContext, Nothing},
+        @nospecialize(enzyme_ctx::Union{EnzymeContext, Nothing}),
     )::LLVM.API.LLVMValueRef
     bt = nothing
     ir = nothing
