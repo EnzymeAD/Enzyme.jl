@@ -23,6 +23,7 @@ import Enzyme:
     TypeTree,
     typetree,
     typetree_in_world,
+    typetree_table,
     TypeTreeTable,
     only!,
     shift!,
@@ -2159,7 +2160,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
     # its functions overlap heavily (the same model / array types recur in
     # every kernel), and building a TypeTree walks the type's fields through
     # the C API each time.
-    seen = TypeTreeTable()
+    seen = typetree_table(enzyme_ctx, mod.context, string(mod.datalayout))
 
     for f in mod.functions
         if startswith(f.name, "japi3") || startswith(f.name, "japi1") || startswith(f.name, "jlcapi")
@@ -2316,7 +2317,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                     only!(typeTree, -1)
                     typeTree
                 else
-                    typetree_in_world(world, RT, ctx, dl)
+                    typetree_in_world(world, RT, ctx, dl, seen)
                 end
                 push!(f.return_attributes, StringAttribute("enzyme_type", string(rest)))
             end
@@ -3785,7 +3786,7 @@ function enzyme!(
         push!(args_known_values, API.IntList())
     end
 
-    seen = TypeTreeTable()
+    seen = typetree_table(enzyme_ctx, mod.context, string(mod.datalayout))
 
     seen_roots = 0
 
@@ -5904,7 +5905,7 @@ function lower_convention(
         end
     end
 
-    seen = TypeTreeTable()
+    seen = typetree_table(enzyme_ctx, mod.context, string(mod.datalayout))
     # emit IR performing the "conversions"
     let builder = IRBuilder()
         toErase = LLVM.CallInst[]
@@ -7347,7 +7348,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
     replace_nothing_loads!(mod)
 
-    seen = TypeTreeTable()
+    seen = typetree_table(enzyme_ctx, mod.context, string(mod.datalayout))
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     DL = mod.datalayout

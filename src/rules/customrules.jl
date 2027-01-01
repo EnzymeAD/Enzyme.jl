@@ -3287,7 +3287,7 @@ function enzyme_custom_common_rev(
         idx = 0
         dl = string(orig.parent.parent.parent.datalayout)
         Tys2 = (eltype(A) for A in activity[(2 + isKWCall):end] if A <: Active)
-        seen = TypeTreeTable()
+        seen = Enzyme.typetree_table(enzyme_context(), ctx, dl)
         for (v, Ty) in zip(actives, Tys2)
             TT = typetree_in_world(world, Ty, ctx, dl, seen)
             Typ = C_NULL

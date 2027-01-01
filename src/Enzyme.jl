@@ -230,6 +230,11 @@ mutable struct EnzymeContext
     # The `CompilerJob` of the primal, or `nothing` before it is known. `Compiler.emit_error`
     # reports errors in device code the way its back-end expects.
     primal_job::Union{Nothing, GPUCompiler.CompilerJob}
+    # Memoized TypeTree table shared across compiler phases within one compilation
+    # (keyed on `(ctx.ref, dl)` so switching LLVM contexts or data layouts resets it).
+    typetree_seen::Any
+    typetree_ctx::Ptr{Cvoid}
+    typetree_dl::String
     EnzymeContext(world::Integer) = new(
         world,
         LLVM.Module[],
@@ -244,7 +249,10 @@ mutable struct EnzymeContext
         true,
         Base.IdSet{Any}(),
         ccall(:jl_get_tls_world_age, UInt, ()),
-        nothing
+        nothing,
+        nothing,
+        C_NULL,
+        ""
     )
 end
 

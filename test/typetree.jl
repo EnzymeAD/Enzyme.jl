@@ -440,3 +440,67 @@ end
     res = autodiff(Forward, eval_monomial_like, Duplicated(x, [1.0, 0.5]), Const(m))
     @test res[1] == 3.5
 end
+
+struct _NoSpecTT1
+    a::Float64
+    b::Int
+end
+struct _NoSpecTT2
+    a::Float32
+    b::Int32
+    c::Float64
+end
+struct _NoSpecTT3
+    x::Vector{_NoSpecTT1}
+    y::Ptr{_NoSpecTT2}
+end
+
+@testset "typetree_inner does not specialize per element type" begin
+    # Edge cases for abstract / UnionAll / Union pointer and container types
+    @test tt(Ptr) == "{}"
+    @test tt(Ptr{Vector{T}} where {T}) == "{}"
+    @test tt(Union{Ptr{Int}, Ptr{Float64}}) == "{}"
+    @test tt(Core.LLVMPtr{Float64}) == "{[-1]:Pointer, [-1,-1]:Float@double}"
+    @test tt(Array) == "{}"
+    @test tt(Array{Vector{T}} where {T}) == "{}"
+    @static if VERSION >= v"1.11-"
+        @test tt(GenericMemory) == "{}"
+        @test tt(GenericMemory{:not_atomic, Vector{T}} where {T}) == "{}"
+        @test tt(GenericMemoryRef) == "{}"
+    end
+
+    # Warm once on `_NoSpecTT1`, then walk unrelated element types and verify no new
+    # `typetree_inner` specializations are compiled for Ptr / Array / GenericMemory / GenericMemoryRef.
+    @test !isempty(tt(Ptr{_NoSpecTT1}))
+    @test !isempty(tt(Vector{_NoSpecTT1}))
+
+    ptr_m = which(Enzyme.typetree_inner, (Type{Ptr{Int}}, LLVM.Context, String, Enzyme.TypeTreeTable))
+    generic_m = which(Enzyme.typetree_inner, (Type, LLVM.Context, String, Enzyme.TypeTreeTable))
+    @static if VERSION < v"1.11-"
+        cont_ms = (ptr_m, generic_m, which(Enzyme.typetree_inner, (Type{Vector{Int}}, LLVM.Context, String, Enzyme.TypeTreeTable)))
+    else
+        cont_ms = (
+            ptr_m,
+            generic_m,
+            which(Enzyme.typetree_inner, (Type{Memory{Int}}, LLVM.Context, String, Enzyme.TypeTreeTable)),
+            which(Enzyme.typetree_inner, (Type{MemoryRef{Int}}, LLVM.Context, String, Enzyme.TypeTreeTable)),
+        )
+    end
+    before = [count(!isnothing, Base.specializations(m)) for m in cont_ms]
+
+    @test !isempty(tt(Ptr{_NoSpecTT2}))
+    @test !isempty(tt(Vector{_NoSpecTT2}))
+    @test !isempty(tt(_NoSpecTT3))
+    @test !isempty(tt(Vector{_NoSpecTT3}))
+
+    after = [count(!isnothing, Base.specializations(m)) for m in cont_ms]
+    @test after == before
+
+    # `typetree_table` reuses the same table for matching (ctx, dl) and resets on change.
+    ectx = Enzyme.EnzymeContext(Base.get_world_counter())
+    t1 = Enzyme.typetree_table(ectx, ctx, dl)
+    t2 = Enzyme.typetree_table(ectx, ctx, dl)
+    @test t1 === t2
+    t3 = Enzyme.typetree_table(ectx, ctx, dl * "-other")
+    @test t3 !== t1
+end
