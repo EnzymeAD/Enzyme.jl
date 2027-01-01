@@ -396,6 +396,15 @@ end
                     )
                 end
             )...,
+            (C.Interpreter.codeinst_entry, (Core.CodeInstance,)),
+            (
+                C.julia_error,
+                (Cstring, LLVM.API.LLVMValueRef, Enzyme.API.ErrorType, Ptr{Cvoid}, LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef),
+            ),
+            (
+                C.julia_error,
+                (String, LLVM.API.LLVMValueRef, Enzyme.API.ErrorType, Ptr{Cvoid}, LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef, Union{Enzyme.EnzymeContext, Nothing}),
+            ),
         )
         all_precompiled = all(e -> has_valid_code(e[1], e[2]), entries)
 
