@@ -383,6 +383,19 @@ end
             (C.enzyme_custom_diffuse, (LLVM.CallInst, C.GradientUtils, LLVM.Value, Bool, Enzyme.API.CDerivativeMode)),
             (C.enzyme_custom_common_rev, (Bool, LLVM.IRBuilder, LLVM.CallInst, C.GradientUtils, ptr_val, ptr_val, Union{Nothing, LLVM.Value})),
             (C._codeinst_impl, (Core.MethodInstance, UInt)),
+            (Enzyme.typetree, (Type, LLVM.Context, String, Enzyme.TypeTreeTable)),
+            (Enzyme.typetree_inner, (Type, LLVM.Context, String, Enzyme.TypeTreeTable)),
+            (Enzyme.typetree_inner, (Type{<:Union{Ptr, Core.LLVMPtr}}, LLVM.Context, String, Enzyme.TypeTreeTable)),
+            (
+                @static if VERSION < v"1.11-"
+                    ((Enzyme.typetree_inner, (Type{<:Array}, LLVM.Context, String, Enzyme.TypeTreeTable)),)
+                else
+                    (
+                        (Enzyme.typetree_inner, (Type{<:GenericMemory}, LLVM.Context, String, Enzyme.TypeTreeTable)),
+                        (Enzyme.typetree_inner, (Type{<:GenericMemoryRef}, LLVM.Context, String, Enzyme.TypeTreeTable)),
+                    )
+                end
+            )...,
         )
         all_precompiled = all(e -> has_valid_code(e[1], e[2]), entries)
 

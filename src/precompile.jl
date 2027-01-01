@@ -127,6 +127,30 @@ using PrecompileTools: @setup_workload, @compile_workload
             Compiler._codeinst_impl,
             (Core.MethodInstance, UInt),
         )
+        # `typetree` is invoked via `Core._call_in_world_total` in `typetree_in_world`.
+        # Pass concrete type arguments so `precompile` populates each `@nospecialize`
+        # method's single unspecialized entry.
+        precompile(Enzyme.typetree, (Type{Tuple{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable))
+        precompile(Enzyme.typetree_inner, (Type{Tuple{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable))
+        precompile(
+            Enzyme.typetree_inner,
+            (Type{Ptr{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+        )
+        @static if VERSION < v"1.11-"
+            precompile(
+                Enzyme.typetree_inner,
+                (Type{Vector{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+            )
+        else
+            precompile(
+                Enzyme.typetree_inner,
+                (Type{Memory{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+            )
+            precompile(
+                Enzyme.typetree_inner,
+                (Type{MemoryRef{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+            )
+        end
     end
 
     # Everything the workload cached belongs to this process: thunks are held as JIT

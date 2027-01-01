@@ -800,8 +800,9 @@ end
 #  amenable to caching analysis infrastructure
 function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::EnzymeContext)
     dl = mod.datalayout
+    dl_str = string(dl)
     ctx = mod.context
-    seen = TypeTreeTable()
+    seen = Enzyme.typetree_table(enzyme_ctx, ctx, dl_str)
     for f in mod.functions
         if length(f.blocks) != 0
             bb = first(f.blocks)
@@ -925,7 +926,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
                             source_typ
                         end
 
-                        ec = typetree_in_world(world, source_typ, ctx, string(dl), seen)
+                        ec = typetree_in_world(world, source_typ, ctx, dl_str, seen)
                         if byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF
                             ec = copy(ec)
                             merge!(ec, TypeTree(API.DT_Pointer, ctx))
@@ -948,7 +949,7 @@ function memcpy_alloca_to_loadstore(mod::LLVM.Module, world::UInt, enzyme_ctx::E
 
                     elseif codegen_typ == T_prjlvalue
                         src.metadata["enzyme_type"] =
-                            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl, seen), ctx)
+                            to_md(typetree_in_world(world, Ptr{Cvoid}, ctx, dl_str, seen), ctx)
                     end
                     LLVM.lifetime_start!(B, dst0)
                     st = store!(B, src, dst)
