@@ -477,56 +477,101 @@ _zero_unused_elements!(X, ::LowerTriangular) = tril!(X)
 _zero_unused_elements!(X, ::UnitUpperTriangular) = triu!(X, 1)
 _zero_unused_elements!(X, ::UnitLowerTriangular) = tril!(X, -1)
 
+@inline function _any_active(config, x::Annotation)
+    x isa Const && return false
+    EnzymeRules.runtime_activity(config) || return true
+    N = EnzymeRules.width(config)
+    N == 1 && return x.dval !== x.val
+    for i in 1:N
+        x.dval[i] !== x.val && return true
+    end
+    return false
+end
+
+struct _SparseMulTape{TC, TA, TB, Tα}
+    C::TC
+    A::TA
+    B::TB
+    α::Tα
+end
+
+@inline _is_array_backed(::Type{<:Array}) = true
+@inline _is_array_backed(::Type{<:SubArray{<:Any, <:Any, P}}) where {P} = _is_array_backed(P)
+@inline _is_array_backed(::Type{<:Base.ReshapedArray{<:Any, <:Any, P}}) where {P} =
+    _is_array_backed(P)
+@inline _is_array_backed(::Type{<:Base.ReinterpretArray{<:Any, <:Any, <:Any, P}}) where {P} =
+    _is_array_backed(P)
+@inline _is_array_backed(::Type) = false
+
+@inline _sparse_mul_copy_type(::Type{T}) where {T <: Array} = T
+@inline _sparse_mul_copy_type(::Type{T}) where {T <: StridedArray} =
+    _is_array_backed(T) ? Array{eltype(T), ndims(T)} : Any
+@inline _sparse_mul_copy_type(::Type{T}) where {T <: SparseArrays.SparseMatrixCSC} = T
+@inline function _sparse_mul_copy_type(
+        ::Type{SubArray{Tv, 2, P, I, L}}
+    ) where {Tv, P <: SparseArrays.AbstractSparseMatrixCSC, I, L}
+    return _sparse_mul_copy_type(P)
+end
+@inline _sparse_mul_copy_type(::Type) = Any
+
+@inline function _sparse_mul_prod_type(::Type{AT}, ::Type{BT}) where {AT, BT}
+    TA = eltype(AT)
+    TB = eltype(BT)
+    if _is_array_backed(BT) && isconcretetype(TA) && isconcretetype(TB) &&
+            TA <: Number && TB <: Number
+        a0 = zero(TA) * zero(TB)
+        return Array{typeof(a0 + a0), ndims(BT)}
+    end
+    return Any
+end
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(LinearAlgebra.mul!)},
         ::Type{RT},
-        C::Annotation{<:StridedVecOrMat},
-        A::Annotation{<:SparseArrays.SparseMatrixCSCUnion},
-        B::Annotation{<:StridedVecOrMat},
+        C::Annotation{CT},
+        A::Annotation{AT},
+        B::Annotation{BT},
         α::Annotation{<:Number},
-        β::Annotation{<:Number}
-    ) where {RT}
+        β::Annotation{<:Number},
+    ) where {RT, CT <: StridedVecOrMat, AT <: SparseArrays.SparseMatrixCSCUnion, BT <: StridedVecOrMat}
+    any_C = _any_active(config, C)
+    any_A = _any_active(config, A)
+    any_B = _any_active(config, B)
+    α_active = !isa(α, Const)
+    β_active = !isa(β, Const)
 
-    cache_C = !(isa(β, Const)) ? copy(C.val) : nothing
+    cache_C = (any_C && β_active) ? copy(C.val) : nothing
     # Always need to do forward pass otherwise primal may not be correct
     func.val(C.val, A.val, B.val, α.val, β.val)
 
-    primal = if EnzymeRules.needs_primal(config)
-        C.val
-    else
-        nothing
-    end
-
-    shadow = if EnzymeRules.needs_shadow(config)
-        C.dval
-    else
-        nothing
-    end
-
+    primal = EnzymeRules.needs_primal(config) ? C.val : nothing
+    shadow = EnzymeRules.needs_shadow(config) ? C.dval : nothing
 
     # Cache A / B whenever needed by the reverse pass: `overwritten(config)` only tracks
     # the top-level LLVM argument pointer, not mutations to `SparseMatrixCSC.nzval` or an
     # `Array`'s underlying `GenericMemory` (see #3725, #3955).
-    cache_A = (
-            !(typeof(B) <: Const)
-            && !(typeof(C) <: Const)
-        ) ? copy(A.val) : nothing
+    # When B is active we already cache A for dB, so fuse dα with dB instead of running an
+    # extra `A * B` forward matvec.
+    cache_A = (any_C && any_B) ? copy(A.val) : nothing
+    cache_B = (any_C && (any_A || (α_active && any_B))) ? copy(B.val) : nothing
+    cache_α = (any_C && α_active && !any_B) ? A.val * B.val : nothing
 
-    cache_B = (
-            !(typeof(A) <: Const)
-            && !(typeof(C) <: Const)
-        ) ? copy(B.val) : nothing
-
-    if !isa(α, Const)
-        cache_α = A.val * B.val
+    tape = if EnzymeRules.runtime_activity(config)
+        C_may = !isa(C, Const)
+        A_may = !isa(A, Const)
+        B_may = !isa(B, Const)
+        TC = (C_may && β_active) ? Union{Nothing, _sparse_mul_copy_type(CT)} : Nothing
+        TA = (C_may && B_may) ? Union{Nothing, _sparse_mul_copy_type(AT)} : Nothing
+        TB = (C_may && (A_may || (α_active && B_may))) ?
+            Union{Nothing, _sparse_mul_copy_type(BT)} : Nothing
+        Tα = (C_may && α_active) ? Union{Nothing, _sparse_mul_prod_type(AT, BT)} : Nothing
+        _SparseMulTape{TC, TA, TB, Tα}(cache_C, cache_A, cache_B, cache_α)
     else
-        cache_α = nothing
+        _SparseMulTape(cache_C, cache_A, cache_B, cache_α)
     end
 
-    cache = (cache_C, cache_A, cache_B, cache_α)
-
-    return EnzymeRules.AugmentedReturn(primal, shadow, cache)
+    return EnzymeRules.AugmentedReturn(primal, shadow, tape)
 end
 
 # This is required to handle arguments that mix real and complex numbers
@@ -538,6 +583,16 @@ _project(::Type{<:Complex}, x) = x
     return throw(
         DimensionMismatch(
             "incompatible dimensions for sparse mul! adjoint: size(dA)=$(size(dA)), size(dC)=$(size(dC)), size(B)=$(size(B))"
+        )
+    )
+end
+
+@noinline function _throw_sparse_adjoint_dim_mismatch(A, dC, dB, B)
+    return throw(
+        DimensionMismatch(
+            "incompatible dimensions for sparse mul! adjoint: size(A)=$(size(A)), size(dC)=$(size(dC))" *
+                (dB !== nothing ? ", size(dB)=$(size(dB))" : "") *
+                (B !== nothing ? ", size(B)=$(size(B))" : "")
         )
     )
 end
@@ -568,118 +623,142 @@ function _sparse_accumulate_outer!(dA::SparseArrays.SparseMatrixCSCUnion, dC, B,
     return nothing
 end
 
-function _muladdproject!(::Type{<:Number}, dB::AbstractArray, A::AbstractArray, C::AbstractArray, α)
-    return LinearAlgebra.mul!(dB, A, C, α, true)
+# Accumulate `dB[j, ti] += _project(eltype(dB), conj(α) * (A' * dC)[j, ti])` when
+# `dB !== nothing`, and return `conj(dot(dC, A * B)) = sum((A' * dC)[j, ti] * conj(B[j, ti]))`
+# when `B !== nothing` (else `nothing`), in a single allocation-free pass over `A`.
+function _sparse_adjoint_mul_and_dot!(
+        dB::Union{Nothing, AbstractVecOrMat},
+        A::SparseArrays.SparseMatrixCSCUnion,
+        dC::AbstractVecOrMat,
+        α::Number,
+        B::Union{Nothing, AbstractVecOrMat},
+    )
+    if axes(A, 1) != axes(dC, 1) ||
+            (dB !== nothing && (axes(dB, 1) != axes(A, 2) || axes(dB, 2) != axes(dC, 2))) ||
+            (B !== nothing && (axes(B, 1) != axes(A, 2) || axes(B, 2) != axes(dC, 2)))
+        _throw_sparse_adjoint_dim_mismatch(A, dC, dB, B)
+    end
+    skip_dB = dB === nothing || (α isa Bool && !α)
+    a0 = conj(zero(eltype(A))) * zero(eltype(dC))
+    Tcol = typeof(a0 + a0)
+    acc = if B === nothing
+        nothing
+    else
+        b0 = zero(Tcol) * conj(zero(eltype(B)))
+        zero(b0 + b0)
+    end
+    if skip_dB && B === nothing
+        return acc
+    end
+    cols = axes(A, 2)
+    isempty(cols) && return acc
+    rows = SparseArrays.rowvals(A)
+    vals = SparseArrays.nonzeros(A)
+    nz = first(SparseArrays.nzrange(A, first(cols))):last(SparseArrays.nzrange(A, last(cols)))
+    checkbounds(rows, nz)
+    checkbounds(vals, nz)
+    αc = conj(α)
+    @inbounds for ti in axes(dC, 2), j in cols
+        rk = SparseArrays.nzrange(A, j)
+        isempty(rk) && continue
+        col_acc = zero(Tcol)
+        for k in rk
+            col_acc += conj(vals[k]) * dC[rows[k], ti]
+        end
+        if B !== nothing
+            acc += col_acc * conj(B[j, ti])
+        end
+        if !skip_dB
+            contrib = α isa Bool ? col_acc : αc * col_acc
+            dB[j, ti] += _project(eltype(dB), contrib)
+        end
+    end
+    return acc
 end
 
-function _muladdproject!(::Type{<:Complex}, dB::AbstractArray{<:Real}, A::AbstractArray, C::AbstractArray, α::Number)
-    tmp = A * C
-    return dB .+= real.(α .* tmp)
+@inline function _sparse_mul_reverse_lane!(
+        config,
+        C::Annotation,
+        A::Annotation,
+        B::Annotation,
+        α::Annotation,
+        β::Annotation,
+        Cval,
+        Aval,
+        Bval,
+        cache_α,
+        i::Int,
+    )
+    Rα = α isa Const ? Nothing : typeof(α.val)
+    Rβ = β isa Const ? Nothing : typeof(β.val)
+    dC = _active_shadow(config, C, i)
+    if dC === nothing
+        return (
+            α isa Const ? nothing : zero(α.val),
+            β isa Const ? nothing : zero(β.val),
+        )::Tuple{Rα, Rβ}
+    end
+    # Compute dβ before scaling dC below.
+    dβ_i = if β isa Const
+        nothing
+    elseif Cval !== nothing
+        convert(Rβ, _project(Rβ, conj(LinearAlgebra.dot(dC, Cval))))
+    else
+        zero(β.val)
+    end
+    dA = _active_shadow(config, A, i)
+    if dA !== nothing && Bval !== nothing
+        # dA .+= α' * dC * B' on the stored entries of dA so its sparsity pattern is preserved.
+        _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
+    end
+    dB = _active_shadow(config, B, i)
+    dα_i = if !(α isa Const)
+        raw_dα = if cache_α !== nothing
+            # `cache_α` is only populated when `!any_B`, so `dB === nothing` here.
+            conj(LinearAlgebra.dot(dC, cache_α))
+        elseif Aval !== nothing && Bval !== nothing
+            _sparse_adjoint_mul_and_dot!(dB, Aval, dC, α.val, Bval)
+        else
+            zero(α.val)
+        end
+        convert(Rα, _project(Rα, raw_dα))
+    else
+        if dB !== nothing && Aval !== nothing
+            _sparse_adjoint_mul_and_dot!(dB, Aval, dC, α.val, nothing)
+        end
+        nothing
+    end
+    if !(β.val isa Real && isone(β.val))
+        dC .*= _project(eltype(dC), conj(β.val))
+    end
+    return (dα_i, dβ_i)::Tuple{Rα, Rβ}
 end
-
 
 function EnzymeRules.reverse(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(LinearAlgebra.mul!)},
-        ::Type{RT}, cache,
+        ::Type{RT},
+        tape::_SparseMulTape,
         C::Annotation{<:StridedVecOrMat},
         A::Annotation{<:SparseArrays.SparseMatrixCSCUnion},
         B::Annotation{<:StridedVecOrMat},
         α::Annotation{<:Number},
-        β::Annotation{<:Number}
+        β::Annotation{<:Number},
     ) where {RT}
-
-    cache_C, cache_A, cache_B, cache_α = cache
-    Cval = !isnothing(cache_C) ? cache_C : C.val
-    Aval = !isnothing(cache_A) ? cache_A : A.val
-    Bval = !isnothing(cache_B) ? cache_B : B.val
-
-    rta = EnzymeRules.runtime_activity(config)
-    A_is_const = isa(A, Const) || (rta && A.dval === A.val)
-    B_is_const = isa(B, Const) || (rta && B.dval === B.val)
-    C_is_const = isa(C, Const) || (rta && C.dval === C.val)
-
     N = EnzymeRules.width(config)
-    if !C_is_const
-        dCs = C.dval
-        dBs = B_is_const ? dCs : B.dval
-        dα = if !isa(α, Const)
-            if N == 1
-                _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval, cache_α)))
-            else
-                ntuple(Val(N)) do i
-                    Base.@_inline_meta
-                    _project(typeof(α.val), conj(LinearAlgebra.dot(C.dval[i], cache_α)))
-                end
-            end
-        else
-            nothing
-        end
-
-        dβ = if !isa(β, Const)
-            if N == 1
-                _project(typeof(β.val), conj(LinearAlgebra.dot(C.dval, Cval)))
-            else
-                ntuple(Val(N)) do i
-                    Base.@_inline_meta
-                    _project(typeof(β.val), conj(LinearAlgebra.dot(C.dval[i], Cval)))
-                end
-            end
-        else
-            nothing
-        end
-
-        for i in 1:N
-            if !A_is_const
-                # dA .+= α' * dC * B' on the stored entries of dA so its sparsity pattern
-                # is preserved.
-                dA = N == 1 ? A.dval : A.dval[i]
-                dC = N == 1 ? C.dval : C.dval[i]
-                _sparse_accumulate_outer!(dA, dC, Bval, conj(α.val))
-            end
-
-            if !B_is_const
-                #dB .+= α*A'*dC
-                # Get the type of all arguments since we may need to
-                # project down to a smaller type during accumulation
-                if N == 1
-                    Targs = promote_type(eltype(Aval), eltype(dCs), typeof(α.val))
-                    _muladdproject!(Targs, dBs, Aval', dCs, conj(α.val))
-                else
-                    Targs = promote_type(eltype(Aval), eltype(dCs[i]), typeof(α.val))
-                    _muladdproject!(Targs, dBs[i], Aval', dCs[i], conj(α.val))
-                end
-            end
-            #dC = dC*conj(β.val)
-            if N == 1
-                dCs .*= _project(eltype(dCs), conj(β.val))
-            else
-                dCs[i] .*= _project(eltype(dCs[i]), conj(β.val))
-            end
-        end
+    if N == 1
+        dα, dβ = _sparse_mul_reverse_lane!(
+            config, C, A, B, α, β, tape.C, tape.A, tape.B, tape.α, 1
+        )
     else
-        # C is constant so there is no gradient information to compute
-
-        dα = if !isa(α, Const)
-            if N == 1
-                zero(α.val)
-            else
-                ntuple(Returns(zero(α.val)), Val(N))
-            end
-        else
-            nothing
+        res = ntuple(Val(N)) do i
+            Base.@_inline_meta
+            _sparse_mul_reverse_lane!(
+                config, C, A, B, α, β, tape.C, tape.A, tape.B, tape.α, i
+            )
         end
-
-
-        dβ = if !isa(β, Const)
-            if N == 1
-                zero(β.val)
-            else
-                ntuple(Returns(zero(β.val)), Val(N))
-            end
-        else
-            nothing
-        end
+        dα = α isa Const ? nothing : map(first, res)
+        dβ = β isa Const ? nothing : map(last, res)
     end
 
     return (nothing, nothing, nothing, dα, dβ)
