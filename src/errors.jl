@@ -1070,6 +1070,7 @@ function julia_error(
     )::LLVM.API.LLVMValueRef
     bt = nothing
     ir = nothing
+    err_world = enzyme_ctx === nothing ? nothing : enzyme_ctx.world
     if val != C_NULL
         val = LLVM.Value(val)
         if isa(val, LLVM.Instruction)
@@ -1121,7 +1122,7 @@ function julia_error(
                 end
                 print(io, '\n', msg, '\n')
                 if bt !== nothing
-                    Base.show_backtrace(io, bt)
+                    print(io, _safe_show_backtrace(err_world, bt))
                     println(io)
                 end
             end
@@ -1175,10 +1176,10 @@ function julia_error(
             if legal
                 obj0 = obj
                 obj = unbind(obj)
-                println(io, "\nValue of type: ", Core.Typeof(obj))
-                println(io, " of value    : ", obj)
+                println(io, "\nValue of type: ", _safe_string(err_world, Core.Typeof(obj)))
+                println(io, " of value    : ", _safe_string(err_world, obj))
                 if obj0 isa Core.Binding
-                    println(io, " binding     : ", obj0)
+                    println(io, " binding     : ", _safe_string(err_world, obj0))
                 end
                 println(io)
             end
@@ -1192,7 +1193,7 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
         end
@@ -1245,13 +1246,13 @@ function julia_error(
             print(io, '\n', msg, '\n')
             if bt !== nothing
                 print(io, "\nCaused by:")
-                Base.show_backtrace(io, bt)
+                print(io, _safe_show_backtrace(err_world, bt))
                 println(io)
             end
             pscope = parent_scope(val)::LLVM.Function
             mi, rt = enzyme_custom_extract_mi(pscope, false) #=error=#
             if mi !== nothing
-                println(io, "within ", mi)
+                println(io, "within ", _safe_string(err_world, mi))
             end
         end
 
@@ -1523,7 +1524,7 @@ function julia_error(
                                 res = emit_allocobj!(prevbb, Base.RefValue{TT})
                                 T_int8 = LLVM.Int8Type()
                                 T_size_t = convert(LLVM.LLVMType, UInt)
-                                LLVM.memset!(prevbb, bitcast!(prevbb, res, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, sizeof(TT)), 0)
+                                LLVM.memset!(prevbb, bitcast!(prevbb, res, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, Core.sizeof(TT)), 0)
                                 push!(created, res)
                                 return res
                             end
@@ -1539,7 +1540,7 @@ function julia_error(
                                     sres = emit_allocobj!(prevbb, Base.RefValue{TT})
                                     T_int8 = LLVM.Int8Type()
                                     T_size_t = convert(LLVM.LLVMType, UInt)
-                                    LLVM.memset!(prevbb, bitcast!(prevbb, sres, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, sizeof(TT)), 0)
+                                    LLVM.memset!(prevbb, bitcast!(prevbb, sres, LLVM.PointerType(T_int8, 10)), LLVM.ConstantInt(T_int8, 0), LLVM.ConstantInt(T_size_t, Core.sizeof(TT)), 0)
                                     push!(created, sres)
                                     sres
                                 end
@@ -1555,13 +1556,13 @@ function julia_error(
                 end
 
                 badval = if legal2
-                    sv = string(obj) * " of type" * " " * string(TT)
+                    sv = _safe_string(err_world, obj) * " of type" * " " * _safe_string(err_world, TT)
                     if obj0 isa Core.Binding
-                        sv = sv * " binded at " * string(obj0)
+                        sv = sv * " binded at " * _safe_string(err_world, obj0)
                     end
                     sv
                 else
-                    "Unknown object of type" * " " * string(TT)
+                    "Unknown object of type" * " " * _safe_string(err_world, TT)
                 end
                 @assert !illegal
                 illegalVal = cur
@@ -1718,7 +1719,7 @@ function julia_error(
                 end
             end
 
-            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
+            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), @view cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
                 lhs = make_replacement(cur.operands[1], prevbb)
                 if illegal
                     return ncur

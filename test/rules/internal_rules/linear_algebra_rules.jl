@@ -217,31 +217,36 @@ end
 
 @testset "Forward Mode runtime activity" begin
 
-    a = [2.7 3.5; 7.4 9.2]
+    # The inputs have to be positive definite: the potrf rule leaves the shadow
+    # untouched when the factorization fails (`info != 0`).
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
+    b = [3.1 5.6; 5.6 19]
     db = [1.3 6.5; 0.13 0.19]
 
     res = Enzyme.autodiff(Forward, two_blas, Duplicated(a, da), Duplicated(b, db))[1]
     @test res ≈ 2.5600654222812564
 
-    a = [2.7 3.5; 7.4 9.2]
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
+    b = [3.1 5.6; 5.6 19]
     db = [1.3 6.5; 0.13 0.19]
 
     res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, db))[1]
     @test res ≈ 2.5600654222812564
 
-    a = [2.7 3.5; 7.4 9.2]
+    a = [2.7 3.5; 3.5 9.2]
     da = [7.2 5.3; 4.7 2.9]
 
-    b = [3.1 5.6; 13 19]
-    db = [1.3 6.5; 0.13 0.19]
+    b = [3.1 5.6; 5.6 19]
 
-    @test_throws Enzyme.Compiler.EnzymeNoDerivativeError Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))
+    # Runtime activity: a shadow aliasing the primal marks `b` as constant, so only
+    # `a` contributes and `b` is left holding the primal factor.
+    res = Enzyme.autodiff(set_runtime_activity(Forward), two_blas, Duplicated(a, da), Duplicated(b, b))[1]
+    @test res ≈ 7.2 / (2 * sqrt(2.7))
+    @test LowerTriangular(b) ≈ cholesky([3.1 5.6; 5.6 19]).L
 
 end
 
@@ -776,6 +781,21 @@ end
     end
 end
 
+# `T` is a static parameter so that `T(M)` is a static call. A closure capturing
+# `T` from a loop is type unstable on Julia 1.10 and 1.11, and the dynamic call
+# to the constructor then needs runtime activity in forward mode.
+function make_f_ow(::Type{T}, W) where {T}
+    return function f_ow(M, B)
+        Y = fill(ComplexF64(7.0, -3.0), size(B))
+        ldiv!(Y, T(M), B)
+        s = sum(real, W .* Y)
+        # Overwrite both Y and M after ldiv! so both must be cached properly.
+        Y .= ComplexF64(-9.0, 4.0)
+        M .= ComplexF64(5.0, -2.0)
+        return s
+    end
+end
+
 @testset "Complex triangular ldiv! reverse with overwritten inputs and runtime activity" begin
     function fwd_grad(f, M0, B0)
         gM = zeros(ComplexF64, size(M0))
@@ -811,15 +831,7 @@ end
         B0 = sizeB == (3,) ? ComplexF64[1.0 - 0.2im, -0.5 + 0.7im, 0.3 + 0.4im] :
             ComplexF64[1.0 - 0.2im 0.2 + 0.9im; -0.5 + 0.7im -0.8 + 0.1im; 0.3 + 0.4im 0.6 - 0.3im]
         W = conj.(B0) .* 0.5 .+ ComplexF64(0.1, -0.2)
-        function f_ow(M, B)
-            Y = fill(ComplexF64(7.0, -3.0), size(B))
-            ldiv!(Y, T(M), B)
-            s = sum(real, W .* Y)
-            # Overwrite both Y and M after ldiv! so both must be cached properly.
-            Y .= ComplexF64(-9.0, 4.0)
-            M .= ComplexF64(5.0, -2.0)
-            return s
-        end
+        f_ow = make_f_ow(T, W)
         gM_ref, gB_ref = fwd_grad(f_ow, M0, B0)
         dM = zeros(ComplexF64, size(M0))
         dB = zeros(ComplexF64, size(B0))
@@ -844,4 +856,59 @@ end
         @test B_rt == B0
         @test dM_rt ≈ gM_ref atol = 1.0e-10 rtol = 1.0e-10
     end
+end
+
+@testset "Forward dense linear solve" begin
+    A = [2.0 0.5; 0.3 1.5]
+    b = [1.0, 2.0]
+
+    # https://github.com/EnzymeAD/Enzyme.jl/issues/4272
+    f(A, b) = sum(A \ b)
+    dA_rev = zero(A)
+    db_rev = zero(b)
+    autodiff(Reverse, f, Active, Duplicated(copy(A), dA_rev), Duplicated(copy(b), db_rev))
+    @test autodiff(Forward, f, Duplicated(copy(A), ones(2, 2)), Duplicated(copy(b), ones(2)))[1] ≈
+        sum(dA_rev) + sum(db_rev)
+
+    for RT in (Const, Duplicated, DuplicatedNoNeed, BatchDuplicated, BatchDuplicatedNoNeed),
+            TA in (Const, Duplicated, BatchDuplicated),
+            TB in (Const, Duplicated, BatchDuplicated)
+        are_activities_compatible(RT, TA, TB) || continue
+        test_forward(\, RT, (A, TA), (b, TB))
+    end
+
+    # Diagonal, lower triangular, upper triangular and general matrices are each solved differently
+    for T in (Float64, ComplexF64),
+            M in ([2.0 0.0; 0.0 3.0], [2.0 0.0; 0.4 3.0], [2.0 0.5; 0.0 3.0], A),
+            B in (b, [1.0 0.3; 2.0 -0.5])
+        c = T <: Complex ? T(1, 0.3) : one(T)
+        test_forward(\, Duplicated, (c .* M, Duplicated), (c .* B, Duplicated))
+    end
+
+    # The element types of A and B may differ
+    test_forward(\, Duplicated, ((1 + 0.3im) .* A, Duplicated), (b, Duplicated))
+    test_forward(\, Duplicated, (A, Duplicated), ((1 + 0.3im) .* b, Duplicated))
+    test_forward(\, Duplicated, ([2 1; 1 3], Const), (b, Duplicated))
+    test_forward(\, Duplicated, (A, Duplicated), ([1, 2], Const))
+
+    # With runtime activity, a shadow that is the primal marks an inactive argument
+    dA = [0.1 -0.2; 0.3 0.1]
+    db = [0.2, -0.1]
+    rta = set_runtime_activity(Forward)
+    @test autodiff(rta, \, Duplicated(A, A), Duplicated(b, db))[1] ≈ A \ db
+    @test autodiff(rta, \, Duplicated(A, dA), Duplicated(b, b))[1] ≈ -(A \ (dA * (A \ b)))
+    @test autodiff(rta, \, Duplicated(A, A), Duplicated(b, b))[1] == zeros(2)
+    dys = autodiff(rta, \, BatchDuplicated(A, (dA, A)), BatchDuplicated(b, (db, db)))[1]
+    @test dys[1] ≈ A \ (db - dA * (A \ b))
+    @test dys[2] ≈ A \ db
+
+    # A least-squares solve is linear in B. Its derivative with respect to A is not implemented.
+    At = [1.0 2.0; 3.0 4.0; 5.0 7.0]
+    bt = [1.0, 0.0, 2.0]
+    test_forward(\, Duplicated, (At, Const), (bt, Duplicated))
+    test_forward(\, Duplicated, (collect(At'), Const), (b, Duplicated))
+    @test_throws ArgumentError autodiff(Forward, \, Duplicated(copy(At), zero(At)), Duplicated(copy(bt), zero(bt)))
+
+    # `a \ b` for a vector `a` is `pinv(a) * b`, which the rule does not apply to
+    test_forward(\, Duplicated, ([1.0, 2.0], Duplicated), ([3.0, 4.0], Duplicated))
 end

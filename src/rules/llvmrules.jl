@@ -19,6 +19,7 @@ module RuleTrampolines
 
     Base.Experimental.@compiler_options compile = min optimize = 0 infer = false
 
+    import ...Enzyme
     import ...Compiler
     import ..LLVM
     import ..API
@@ -44,7 +45,8 @@ macro register_aug(expr)
                 tapeR::Ptr{LLVM.API.LLVMValueRef},
             )::UInt8
             return UInt8(
-                Compiler.$name(
+                Enzyme.invoke_callback(
+                    Compiler.$name,
                     LLVM.IRBuilder(B),
                     LLVM.CallInst(OrigCI),
                     GradientUtils(gutils),
@@ -73,7 +75,8 @@ macro register_rev(expr)
                 gutils::API.EnzymeGradientUtilsRef,
                 tape::LLVM.API.LLVMValueRef,
             )::Cvoid
-            Compiler.$name(
+            Enzyme.invoke_callback(
+                Compiler.$name,
                 LLVM.IRBuilder(B),
                 LLVM.CallInst(OrigCI),
                 GradientUtils(gutils),
@@ -101,7 +104,8 @@ macro register_fwd(expr)
                 shadowR::Ptr{LLVM.API.LLVMValueRef},
             )::UInt8
             return UInt8(
-                Compiler.$name(
+                Enzyme.invoke_callback(
+                    Compiler.$name,
                     LLVM.IRBuilder(B),
                     LLVM.CallInst(OrigCI),
                     GradientUtils(gutils),
@@ -130,7 +134,8 @@ macro register_diffuse(expr)
                 mode::API.CDerivativeMode,
                 useDefault::Ptr{UInt8},
             )::UInt8
-            res = Compiler.$name(
+            res = Enzyme.invoke_callback(
+                Compiler.$name,
                 LLVM.CallInst(OrigCI),
                 GradientUtils(gutils),
                 LLVM.Value(val),

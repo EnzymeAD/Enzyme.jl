@@ -33,7 +33,8 @@ jobs:
     name: Integration Tests - ${{ matrix.package }} - Julia ${{ matrix.version }}
     runs-on: ${{ matrix.os }}
     # Enzyme does not support Julia 1.14 yet; these jobs show progress and do not block PRs.
-    continue-on-error: ${{ matrix.version == '1.14' }}
+    # They use the 1.14 nightly, which has fixes that 1.14.0-beta2 lacks (JuliaLang/julia#65588).
+    continue-on-error: ${{ matrix.version == '1.14-nightly' }}
     container:
       image: ${{ (contains(matrix.os, 'linux') && 'ghcr.io/enzymead/reactant-docker-images@sha256:cd45d851f5ea544f88d042eafefa53d948c229fffcab6189019324e3b02b505a' ) || '' }}
     env:
@@ -43,10 +44,9 @@ jobs:
       matrix:
         version:
           - '1.10'
-          - '1.11'
           - '1.12'
           - '1.13'
-          - '1.14'
+          - '1.14-nightly'
         os:
           - linux-x86-n4-32
         package:

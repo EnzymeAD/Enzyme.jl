@@ -39,7 +39,12 @@ import Enzyme:
     allocatedinline,
     ismutabletype,
     create_fresh_codeinfo,
-    add_edge!
+    add_edge!,
+    add_method_set_edge!,
+    lookup_world,
+    bound_worlds!,
+    _safe_string,
+    _safe_show_backtrace
 
 using Enzyme
 using ScopedValues: @with
@@ -56,10 +61,11 @@ using LLVM.Interop
 import LLVM: Target, TargetMachine
 import SparseArrays
 using Printf
+import Logging
 
 using Preferences
 
-bitcode_replacement() = parse(Bool, @load_preference("bitcode_replacement", "true"))
+bitcode_replacement() = @load_preference("bitcode_replacement", "true") == "true"
 bitcode_replacement!(val) = @set_preferences!("bitcode_replacement" => string(val))
 
 function llvm_compatible_cpu_name(name::String)
@@ -185,6 +191,42 @@ DefaultCompilerTarget(; kwargs...) =
 # TODO: Audit uses
 function EnzymeTarget()
     return EnzymeTarget(DefaultCompilerTarget())
+end
+
+# Run Enzyme's own CPU compiler jobs in the world captured at the end of `__init__`, so
+# packages loaded later do not invalidate and recompile the precompiled compiler (following
+# GPUCompiler#1177 / CUDA.jl#3703). Only freeze Enzyme's own CPU target+params; jobs
+# wrapping a foreign backend target/params (e.g. CUDA's `PTXCompilerTarget`) stay unfrozen
+# here because that backend may load after Enzyme.
+@static if isdefined(GPUCompiler, :FrozenWorld)
+    const initialization_world = GPUCompiler.FrozenWorld()
+    freeze_compiler!() = (GPUCompiler.freeze!(initialization_world); nothing)
+
+    GPUCompiler.compiler_world(
+        @nospecialize(
+            job::CompilerJob{
+                EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+                EnzymeCompilerParams{PrimalCompilerParams},
+            }
+        )
+    ) = initialization_world
+    GPUCompiler.compiler_world(
+        @nospecialize(
+            job::CompilerJob{
+                EnzymeTarget{GPUCompiler.NativeCompilerTarget},
+                PrimalCompilerParams,
+            }
+        )
+    ) = initialization_world
+
+    @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) =
+        GPUCompiler.invoke_compiler(f, job, args...)
+    @inline invoke_frozen_world(f, args...) =
+        GPUCompiler.invoke_frozen(f, initialization_world, args...)
+else
+    freeze_compiler!() = nothing
+    @inline invoke_compiler_world(f, @nospecialize(job::CompilerJob), args...) = f(job, args...)
+    @inline invoke_frozen_world(f, args...) = f(args...)
 end
 
 # TODO: We shouldn't blanket opt-out
@@ -357,6 +399,12 @@ end
 # other views are specific to a world, so only share inference results within that world
 method_tables(@nospecialize(view::Core.Compiler.MethodTableView)) = (view,)
 
+# Isolate GPUCompiler backend method-table hooks behind a world-preserving typed boundary
+# so loading another GPUCompiler backend (e.g. KernelAbstractions.POCL, CUDA, AMDGPU, Metal)
+# does not invalidate Enzyme's `enzyme_cache_owner`, `get_interpreter`, or `compile_unhooked`.
+@inline _method_table_view(@nospecialize(job::CompilerJob))::Core.Compiler.MethodTableView =
+    Enzyme._invoke_current_world(GPUCompiler.method_table_view, job)::Core.Compiler.MethodTableView
+
 # Whether inference for code that looks methods up in `view` calls derivative-free callees
 # natively (see compiler/native_callees.jl): only code for the host can, which looks methods
 # up in Julia's own method table or in GPUCompiler's global one. Back-ends stack their own
@@ -374,7 +422,7 @@ native_callees_param(params::PrimalCompilerParams) = params.native_callees
 native_callees_param(::AbstractCompilerParams) = true
 native_callees_param(params::EnzymeCompilerParams) = native_callees_param(params.params)
 native_callees_for(@nospecialize(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})) =
-    native_callees_param(job.config.params) && native_callees_for(GPUCompiler.method_table_view(job))
+    native_callees_param(job.config.params) && native_callees_for(_method_table_view(job))
 
 # provide a specific interpreter to use.
 if VERSION >= v"1.11.0-DEV.1552"
@@ -408,7 +456,7 @@ if VERSION >= v"1.11.0-DEV.1552"
     # a hook whose name differs between its majors.
     function enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
         return EnzymeCacheToken(
-            method_tables(GPUCompiler.method_table_view(job)),
+            method_tables(_method_table_view(job))::Tuple,
             job.world,
             job.config.params.mode == API.DEM_ForwardMode,
             job.config.params.mode != API.DEM_ForwardMode,
@@ -427,7 +475,7 @@ if VERSION >= v"1.11.0-DEV.1552"
 
     function GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
         return Interpreter.EnzymeInterpreter(
-            enzyme_cache_owner(job), GPUCompiler.method_table_view(job), job.world,
+            enzyme_cache_owner(job), _method_table_view(job), job.world,
             job.config.params.mode, true; native_callees = native_callees_for(job)
         )
     end
@@ -463,7 +511,7 @@ else
 
     function GPUCompiler.get_interpreter(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
         return Interpreter.EnzymeInterpreter(
-            enzyme_ci_cache(job), GPUCompiler.method_table_view(job), job.world,
+            enzyme_ci_cache(job), _method_table_view(job), job.world,
             job.config.params.mode, true; native_callees = native_callees_for(job)
         )
     end
@@ -483,6 +531,9 @@ const cmplx_known_ops =
     Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.inv) => (:cmplx_inv, 1, nothing),
     typeof(Base.sqrt) => (:cmplx_sqrt, 1, nothing),
+    typeof(Base.sinpi) => (:cmplx_sinpi, 1, nothing),
+    typeof(Base.cospi) => (:cmplx_cospi, 1, nothing),
+    typeof(Base.sincospi) => (:cmplx_sincospi, 1, nothing),
 )
 const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol, DataType}}}}(
     typeof(Base.cbrt) => (:cbrt, 1, nothing),
@@ -529,6 +580,52 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     typeof(Base.fma_emulated) => (:fma, 3, nothing),
 )
 
+# Symbol stem -> (Julia function type, arity) to inject when Enzyme emits calls to `<stem>` / `<stem>f`
+# (e.g. `digamma` / `digammaf` for `tgamma` / `lgamma` derivatives, or `gamma_inc_da` / `gamma_inc_dx`
+# for `gamma_inc` derivatives when SpecialFunctions is loaded).
+const known_fn_implementations = Dict{Symbol, Tuple{DataType, Int}}()
+
+function inject_fn_implementation!(
+        injected::Set{String},
+        name::Symbol,
+        @nospecialize(fnty::Type),
+        arity::Int,
+        mode::API.CDerivativeMode,
+        mod::LLVM.Module,
+        world::UInt,
+        enzyme_ctx::EnzymeContext,
+    )::Nothing
+    for (JT, pf) in ((Float64, ""), (Float32, "f"))
+        fname = String(name) * pf
+        fname in injected && continue
+        haskey(mod.functions, fname) || continue
+        decl = mod.functions[fname]
+        (isempty(decl.blocks) && !isempty(decl.uses)) || continue
+        push!(injected, fname)
+
+        argtypes = if arity == 1
+            Tuple{JT}
+        elseif arity == 2
+            Tuple{JT, JT}
+        else
+            error("Unsupported arity $arity for injected function $name")
+        end
+        funcspec = my_methodinstance(mode == API.DEM_ForwardMode ? Forward : Reverse, fnty, argtypes, world)
+        llvmf = nested_codegen!(mode, mod, funcspec)
+        llvmf_name = llvmf.name
+
+        # Link deferred modules generated by fnsToInject
+        for otherMod in enzyme_ctx.modules_to_link
+            link_split_existing!(mod, otherMod)
+        end
+        empty!(enzyme_ctx.modules_to_link)
+
+        llvmf = mod.functions[llvmf_name]
+        push!(llvmf.function_attributes, StringAttribute("implements", fname))
+    end
+    return nothing
+end
+
 @inline function find_math_method(@nospecialize(func::Type), sparam_vals::Core.SimpleVector)
     if func ∈ keys(known_ops)
         name, arity, toinject = known_ops[func]
@@ -552,6 +649,10 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
                             legal = false
                         end
                     elseif name == :jl_rem2pi
+                    elseif name == :gamma_inc_jl
+                        if !(T == Float64 && sparam_vals[2] == Float64 && sparam_vals[3] <: Integer)
+                            legal = false
+                        end
                     else
                         if !all(==(T), sparam_vals)
                             legal = false
@@ -569,7 +670,7 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
         name, arity, toinject = cmplx_known_ops[func]
         Tys = (Complex{Float32}, Complex{Float64})
         if length(sparam_vals) == arity
-            if name == :cmplx_in || name == :cmplx_jn || name == :cmplx_yn
+            if name == :cmplx_in || name == :cmplx_jn || name == :cmplx_yn || name == :cmplx_kn
                 if (sparam_vals[2] ∈ Tys) && sparam_vals[2].parameters[1] == sparam_vals[1]
                     return name, toinject, sparam_vals[2]
                 end
@@ -675,6 +776,38 @@ include("analyses/activity.jl")
 # User facing interface
 abstract type AbstractThunk{FA, RT, TT, Width} end
 
+"""
+    InlineThunk{Mod, Name, N}
+
+An `InlineABI` thunk compiled for an image. Its LLVM module `Mod` refers to Julia values
+through `@enzyme_aot_val_1` .. slots, in place of addresses of the build process or of the
+`ejl_*` symbol table of the ORC JIT. `enzyme_call` hands the values to `Base.llvmcall`, and
+Julia's AOT compiler serializes and relocates them into the image.
+
+Where `Base.llvmcall` takes the values of its module (`LLVMCALL_GLOBAL_SLOTS`), the thunk
+holds nothing, as outside of an image: `enzyme_call` finds the values by the module (see
+`mark_aot_value_slots!`). Elsewhere the thunk holds the `N` values, and `enzyme_call` passes
+them to `Base.llvmcall` as arguments.
+"""
+struct InlineThunk{Mod, Name, N}
+    values::NTuple{N, Any}
+end
+
+# Construct `InlineThunk{Mod, Name, N}` from a `Tuple` without going through
+# `Base.convert(::Type{<:NTuple{N, Any}}, ::Tuple)` -> `Base.ntuple(::Val{N})`
+# when `N` is not known statically in `_link`.
+@generated function InlineThunk{Mod, Name}(values::T) where {Mod, Name, T <: Tuple}
+    N = fieldcount(T)
+    return :(InlineThunk{Mod, Name, $N}(values))
+end
+
+# The module, the name of the function in it, and the number of Julia values held by the
+# thunk of an `InlineABI`: an `InlineThunk`, or a `Val` of the first two outside of AOT
+# compilation.
+inline_thunk_params(::Type{InlineThunk{Mod, Name, N}}) where {Mod, Name, N} =
+    (Mod::Symbol, Name::Symbol, N::Int)
+inline_thunk_params(::Type{Val{V}}) where {V} = (V[1]::Symbol, V[2]::Symbol, 0)
+
 struct CombinedAdjointThunk{PT, FA, RT, TT, Width, ReturnPrimal} <: AbstractThunk{FA, RT, TT, Width}
     adjoint::PT
 end
@@ -726,7 +859,7 @@ include("jlrt.jl")
 include("errors.jl")
 
 
-AnyArray(Length::Int) = NamedTuple{ntuple(Symbol, Val(Length)), NTuple{Length, Any}}
+AnyArray(Length::Int) = NamedTuple{Enzyme.ntuple_val(Symbol, Val(Length)), NTuple{Length, Any}}
 
 const JuliaEnzymeNameMap = Dict{String, Any}(
     "enz_val_true" => Val(true),
@@ -820,7 +953,7 @@ function mark_compiled!(mod::LLVM.Module, llvmfn::LLVM.Function, mi::Core.Method
     end
 
     if returnRoots
-        attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+        attr = StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0)))
         push!(llvmfn.parameter_attributes[2], attr)
         for u in llvmfn.users
             @assert isa(u, LLVM.CallInst)
@@ -863,111 +996,10 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
         end
     end
 
-    return rewrite_abi_converter_calls!(mod)
+    return rewrite_abi_converter_calls!(mod, enzyme_ctx)
 end
 
-const FRULE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const RRULE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const INACTIVE_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-const ATTRIBUTE_PRESERVING_RULE_CACHE = Dict{Tuple{Type, UInt}, Bool}()
-const READONLY_RULE_CACHE = Dict{Tuple{Type, UInt}, Bool}()
-const NOALIAS_CACHE = Dict{Tuple{Type, UInt, Any}, Bool}()
-
-function cached_has_attribute_preserving_rule(specTypes::Type, world::UInt)
-    key = (specTypes, world)
-    val = get(ATTRIBUTE_PRESERVING_RULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        ATTRIBUTE_PRESERVING_RULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_attribute_preserving_rule_from_sig(specTypes; world)
-    ATTRIBUTE_PRESERVING_RULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_readonly_rule(specTypes::Type, world::UInt)
-    key = (specTypes, world)
-    val = get(READONLY_RULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        READONLY_RULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_readonly_rule_from_sig(specTypes; world)
-    READONLY_RULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_frule(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(FRULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        FRULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_frule_from_sig(specTypes; world, method_table)
-    FRULE_CACHE[key] = res
-    return res
-end
-
-function cached_has_rrule(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(RRULE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        RRULE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.has_rrule_from_sig(specTypes; world, method_table)
-    RRULE_CACHE[key] = res
-    return res
-end
-
-function cached_is_inactive(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(INACTIVE_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        INACTIVE_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.is_inactive_from_sig(specTypes; world, method_table)
-    INACTIVE_CACHE[key] = res
-    return res
-end
-
-function cached_noalias(specTypes::Type, world::UInt, method_table)
-    key = (specTypes, world, method_table)
-    val = get(NOALIAS_CACHE, key, nothing)
-    if val !== nothing
-        return val::Bool
-    end
-    func = specTypes.parameters[1]
-    if func isa Core.Builtin
-        NOALIAS_CACHE[key] = false
-        return false
-    end
-    res = EnzymeRules.noalias_from_sig(specTypes; world, method_table)
-    NOALIAS_CACHE[key] = res
-    return res
-end
+include("rule_deps.jl")
 
 include("compiler/optimize.jl")
 include("compiler/interpreter.jl")
@@ -1072,11 +1104,13 @@ end
 # The bytes of the constant `c`, an array of `i8`.
 function constant_bytes(c::LLVM.Constant)::Union{Vector{UInt8}, Nothing}
     T = c.value_type
-    isa(T, LLVM.ArrayType) && T.element_type == LLVM.Int8Type() || return nothing
-    isa(c, LLVM.ConstantAggregateZero) && return zeros(UInt8, T.length)
+    isa(T, LLVM.ArrayType) || return nothing
+    T.element_type == LLVM.Int8Type() || return nothing
+    len = T.length
+    isa(c, LLVM.ConstantAggregateZero) && return zeros(UInt8, len)
     isa(c, LLVM.ConstantDataArray) || return nothing
-    bytes = Vector{UInt8}(undef, T.length)
-    for i in 1:T.length
+    bytes = Vector{UInt8}(undef, len)
+    for i in 1:len
         b = LLVM.Value(LLVM.API.LLVMGetElementAsConstant(c, i - 1))
         isa(b, LLVM.ConstantInt) || return nothing
         bytes[i] = convert(UInt8, convert(UInt, b))
@@ -1101,15 +1135,18 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
             init.opcode in (LLVM.API.LLVMAddrSpaceCast, LLVM.API.LLVMBitCast)
         init = init.operands[1]
     end
-    isa(init, LLVM.ConstantExpr) && init.opcode == LLVM.API.LLVMGetElementPtr || return nothing
+    isa(init, LLVM.ConstantExpr) || return nothing
+    init.opcode == LLVM.API.LLVMGetElementPtr || return nothing
     ops = init.operands
     length(ops) == 3 || return nothing
     box = ops[1]
-    isa(box, LLVM.GlobalVariable) && isa(ops[3], LLVM.ConstantInt) || return nothing
+    isa(box, LLVM.GlobalVariable) || return nothing
+    idx_val = ops[3]
+    isa(idx_val, LLVM.ConstantInt) || return nothing
     boxinit = box.initializer
     isa(boxinit, LLVM.ConstantStruct) || return nothing
     fields = boxinit.operands
-    payload_idx = convert(Int, ops[3])
+    payload_idx = convert(Int, idx_val)
     payload_idx >= 1 && payload_idx < length(fields) || return nothing
     header = fields[payload_idx]
     isa(header, LLVM.ConstantInt) || return nothing
@@ -1134,11 +1171,14 @@ function materialized_box_value(ctx::EnzymeContext, gv::LLVM.GlobalVariable)::Un
     end
     T === nothing && return nothing
     T = something(T)
-    isa(T, DataType) && isbitstype(T) || return nothing
-    bytes = constant_bytes(fields[payload_idx + 1])
+    isa(T, DataType) || return nothing
+    isbitstype(T) || return nothing
+    payload = fields[payload_idx + 1]
+    isa(payload, LLVM.Constant) || return nothing
+    bytes = constant_bytes(payload)
     bytes === nothing && return nothing
-    length(bytes) == sizeof(T) || return nothing
-    return Some{Any}(reinterpret(T, bytes)[1])
+    length(bytes) == Core.sizeof(T) || return nothing
+    return Some{Any}(Base.inferencebarrier(reinterpret)(T, bytes)[1])
 end
 
 """
@@ -1156,7 +1196,7 @@ non-kernel primal job Enzyme holds and let host addresses into a persisted kerne
 function bakes_julia_values(@nospecialize(job::CompilerJob))::Bool
     @static if HAS_GPUCOMPILER_2
         kernel_job = CompilerJob(job; config = CompilerConfig(job.config; kernel = true))
-        return GPUCompiler.relocation_lowering(kernel_job) === :bake
+        return Enzyme._invoke_current_world(GPUCompiler.relocation_lowering, kernel_job)::Symbol === :bake
     else
         return true
     end
@@ -1443,18 +1483,35 @@ end
     end
 end
 
-# Whether the constant `c` is, or is a constant expression over, the global `g`.
-function refers_to(@nospecialize(c::LLVM.Value), g::LLVM.GlobalVariable)::Bool
+# Whether the constant `c` is the constant `g`, or is built from it: a constant expression over
+# `g`, or an aggregate that has `g` in an element.
+function refers_to(@nospecialize(c::LLVM.Value), g::LLVM.Value)::Bool
     c == g && return true
-    isa(c, LLVM.ConstantExpr) || return false
-    return any(Base.Fix2(refers_to, g), c.operands)
+    (isa(c, LLVM.ConstantExpr) || isa(c, LLVM.ConstantAggregate)) || return false
+    for op in c.operands
+        refers_to(op, g) && return true
+    end
+    return false
 end
 
 # Rebuild the constant `c` as instructions emitted by `B`, with `val` in place of `g`.
-function rebuild_without!(B::LLVM.IRBuilder, @nospecialize(c::LLVM.Value), g::LLVM.GlobalVariable, val::LLVM.Value)::LLVM.Value
+function rebuild_without!(B::LLVM.IRBuilder, @nospecialize(c::LLVM.Value), g::LLVM.Value, val::LLVM.Value)::LLVM.Value
     c == g && return val
     refers_to(c, g) || return c
     ops = LLVM.Value[rebuild_without!(B, op, g, val) for op in c.operands]
+    if isa(c, LLVM.ConstantAggregate)
+        # The elements that are still constants go in first: LLVM folds them into one constant.
+        agg::LLVM.Value = LLVM.UndefValue(c.value_type)
+        for constant in (true, false), (i, elem) in enumerate(ops)
+            isa(elem, LLVM.Constant) == constant || continue
+            agg = if isa(c, LLVM.ConstantVector)
+                insert_element!(B, agg, elem, ConstantInt(LLVM.Int32Type(), i - 1))
+            else
+                insert_value!(B, agg, elem, i - 1)
+            end
+        end
+        return agg
+    end
     op = c.opcode
     if op in (LLVM.API.LLVMBitCast, LLVM.API.LLVMAddrSpaceCast, LLVM.API.LLVMPtrToInt, LLVM.API.LLVMIntToPtr)
         return LLVM.Value(LLVM.API.LLVMBuildCast(B, op, ops[1], c.value_type, ""))
@@ -1467,7 +1524,75 @@ function rebuild_without!(B::LLVM.IRBuilder, @nospecialize(c::LLVM.Value), g::LL
     elseif op == LLVM.API.LLVMICmp
         return icmp!(B, LLVM.API.LLVMGetICmpPredicate(c), ops[1], ops[2])
     end
-    error("Enzyme internal error: cannot rebuild the constant expression $(string(c)) over $(g.name) as instructions")
+    error("Enzyme internal error: cannot rebuild the constant expression $(string(c)) over $(string(g)) as instructions")
+end
+
+# The instructions that use the constant `g`, directly or through the constants built from it.
+function instruction_users(g::LLVM.Value)::Vector{LLVM.Instruction}
+    users = LLVM.Instruction[]
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[g]
+    while !isempty(todo)
+        v = pop!(todo)
+        for u in v.uses
+            user = u.user
+            user in seen && continue
+            push!(seen, user)
+            if isa(user, LLVM.Instruction)
+                push!(users, user)
+            elseif isa(user, LLVM.ConstantExpr) || isa(user, LLVM.ConstantAggregate)
+                push!(todo, user)
+            else
+                error(lazy"Enzyme internal error: cannot relocate $(string(g)), used by $(string(user))")
+            end
+        end
+    end
+    return users
+end
+
+# Load the word that the slot global `slot` holds, move it by `offset` bytes, and cast it to `T`.
+function load_slot!(B::LLVM.IRBuilder, slot::LLVM.GlobalVariable, offset::Int, T::LLVM.LLVMType)::LLVM.Value
+    word = load!(B, slot.global_value_type, slot)
+    if offset != 0
+        T_i8 = LLVM.Int8Type()
+        word = pointercast!(B, word, LLVM.PointerType(T_i8))
+        word = gep!(B, T_i8, word, LLVM.Value[ConstantInt(offset)])
+    end
+    return pointercast!(B, word, T)
+end
+
+# In the instructions `users`, replace the constant `needle` with the word that the slot global
+# `slot` holds, moved by `offset` bytes and cast to the type of `needle`.
+function load_slot_in_users!(users::Vector{LLVM.Instruction}, needle::LLVM.Value, slot::LLVM.GlobalVariable, offset::Int = 0)
+    @dispose B = IRBuilder() begin
+        for inst in users
+            phi = isa(inst, LLVM.PHIInst)
+            rebuilt = Dict{Tuple{LLVM.BasicBlock, LLVM.Value}, LLVM.Value}()
+            for (i, op) in enumerate(inst.operands)
+                refers_to(op, needle) || continue
+                # A phi needs the value at the end of the incoming block, and the same value
+                # each time that block comes in.
+                block = phi ? inst.incoming[i][2] : inst.parent
+                key = (block, op)
+                if !haskey(rebuilt, key)
+                    position!(B, LLVM.before(phi ? block.terminator : inst))
+                    rebuilt[key] = rebuild_without!(B, op, needle, load_slot!(B, slot, offset, needle.value_type))
+                end
+                inst.operands[i] = rebuilt[key]
+            end
+        end
+    end
+    return nothing
+end
+
+# Replace the global or function declaration `g` with the word that the slot global `slot`
+# holds, in every instruction that uses it, and erase `g`.
+function replace_global_with_slot!(g::Union{LLVM.GlobalVariable, LLVM.Function}, slot::LLVM.GlobalVariable)
+    load_slot_in_users!(instruction_users(g), g, slot)
+    # What still uses `g` are constants that nothing uses any more.
+    replace_uses!(g, LLVM.UndefValue(g.value_type))
+    LLVM.erase!(g)
+    return nothing
 end
 
 """
@@ -1501,54 +1626,66 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
         found === nothing && continue
         val = something(found)
 
-        # The instructions using `g`, directly or through constant expressions.
-        users = Set{LLVM.Instruction}()
-        todo = LLVM.Value[g]
-        while !isempty(todo)
-            v = pop!(todo)
-            for u in v.uses
-                user = u.user
-                if isa(user, LLVM.Instruction)
-                    push!(users, user)
-                elseif isa(user, LLVM.ConstantExpr)
-                    push!(todo, user)
-                else
-                    error("Enzyme internal error: cannot relocate $name, used by $(string(user))")
-                end
-            end
-        end
+        users = instruction_users(g)
         isempty(users) && continue
 
         slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_" * namespace
-        slot = if haskey(mod.globals, slot_name)
-            mod.globals[slot_name]
-        else
-            GlobalVariable(mod, T_slot, slot_name)
-        end
+        slot = get_or_declare_slot!(mod, slot_name, T_slot)
         GPUCompiler.add_relocation!(relocs, GPUCompiler.SlotSite, slot_name, 0, GPUCompiler.JuliaValueRef(val))
 
-        @dispose B = IRBuilder() begin
-            for inst in users
-                for (i, op) in enumerate(inst.operands)
-                    refers_to(op, g) || continue
-                    # A phi needs the value at the end of the incoming block.
-                    at = if isa(inst, LLVM.PHIInst)
-                        inst.incoming[i][2].terminator
-                    else
-                        inst
-                    end
-                    position!(B, LLVM.before(at))
-                    word = load!(B, T_slot, slot)
-                    loaded = addrspacecast!(B, word, g.value_type)
-                    inst.operands[i] = rebuild_without!(B, op, g, loaded)
-                end
-            end
-        end
-        # What still uses `g` are constant expressions nothing uses any more.
+        load_slot_in_users!(users, g, slot)
+        # What still uses `g` are constants that nothing uses any more.
         replace_uses!(g, LLVM.UndefValue(g.value_type))
         LLVM.erase!(g)
     end
     return nothing
+end
+
+function get_or_declare_slot!(mod::LLVM.Module, name::String, T_slot::LLVM.LLVMType)::LLVM.GlobalVariable
+    return haskey(mod.globals, name) ? mod.globals[name] : LLVM.GlobalVariable(mod, T_slot, name)
+end
+
+# Whether an image is being generated and Julia's code generator gives Enzyme code that can
+# go into one: from Julia 1.11 on it refers to a Julia value through a slot, where it wrote
+# the address of the value into the code before (see `GPUCompiler.supports_relocatable_ir`).
+function generating_relocatable_output()::Bool
+    generating_output() || return false
+    @static if HAS_GPUCOMPILER_2
+        return GPUCompiler.supports_relocatable_ir()
+    else
+        return false
+    end
+end
+
+# Whether a system image is being generated, which includes the output of `juliac`, and not a
+# package image, with code that can go into it (see `generating_relocatable_output`). Julia
+# defers every `__init__` to the start of the image there: only from Julia 1.12 on does LLVM.jl
+# bring up its libraries without its `__init__`, when they are first used.
+generating_sysimage()::Bool =
+    isdefined(Base, :OncePerProcess) && generating_relocatable_output() && Base.JLOptions().incremental == 0
+
+include("compiler/aot.jl")
+
+@static if HAS_GPUCOMPILER_2
+    const UnresolvedLLVMResult = Tuple{
+        LLVM.Module,
+        @NamedTuple{
+            entry::LLVM.Function,
+            compiled::Dict{Any, Any},
+            relocations::GPUCompiler.Relocations,
+        }
+    }
+    function _emit_unresolved_llvm_impl(@nospecialize(job::CompilerJob))::UnresolvedLLVMResult
+        ir, meta = GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        return (
+            ir::LLVM.Module,
+            (;
+                entry = meta.entry::LLVM.Function,
+                compiled = meta.compiled::Dict{Any, Any},
+                relocations = meta.relocations::GPUCompiler.Relocations,
+            ),
+        )
+    end
 end
 
 """
@@ -1562,7 +1699,10 @@ GPUCompiler 1.x always resolves; [`make_slots_symbolic!`](@ref) undoes it.
 """
 function emit_unresolved_llvm(@nospecialize(job::CompilerJob))
     @static if HAS_GPUCOMPILER_2
-        return GPUCompiler.emit_llvm(job; resolve_relocations = false)
+        return Enzyme._invoke_current_world(
+            _emit_unresolved_llvm_impl,
+            job,
+        )::UnresolvedLLVMResult
     else
         return GPUCompiler.emit_llvm(job)
     end
@@ -1578,6 +1718,7 @@ and whoever resolves the records must see them too.
 """
 function record_symbolic_slots!(mod::LLVM.Module, relocs, ctx::EnzymeContext)
     @static if HAS_GPUCOMPILER_2
+        relocs = relocs::GPUCompiler.Relocations
         named = Set{String}(rec.name for rec in relocs.records)
         for gv in mod.globals
             haskey(gv.metadata, "julia.constgv") || continue
@@ -1718,7 +1859,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
     end
 
 
-    sparam_vals = mi.specTypes.parameters[2:end] # mi.sparam_vals
+    sparam_vals = (mi.specTypes.parameters::Core.SimpleVector)[2:end] # mi.sparam_vals
     if func == typeof(Base.eps) ||
             func == typeof(Base.nextfloat) ||
             func == typeof(Base.prevfloat)
@@ -1850,7 +1991,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         )
         return
     end
-    if EnzymeRules.is_inactive_from_sig(specTypes; world, method_table)
+    if cached_is_inactive(specTypes, world, method_table)
         push!(edges, mi)
         handleCustom(
             state,
@@ -1867,7 +2008,7 @@ function handle_compiled(state::HandlerState, edges::Vector, run_enzyme::Bool, m
         )
         return
     end
-    if EnzymeRules.is_inactive_noinl_from_sig(specTypes; world, method_table)
+    if cached_is_inactive_noinl(specTypes, world, method_table)
         push!(edges, mi)
         handleCustom(
             state,
@@ -2055,7 +2196,12 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
             continue
         end
         mi, RT = enzyme_custom_extract_mi(f, false)
-        if mi === nothing
+        specTypes = if mi !== nothing
+            mi.specTypes
+        elseif RT !== nothing && haskey(f.function_attributes, "enzymejl_sigt")
+            sigt_attr = f.function_attributes["enzymejl_sigt"]::LLVM.StringAttribute
+            Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, parse(UInt, sigt_attr.value)))
+        else
             continue
         end
 
@@ -2074,14 +2220,14 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
         # Unsupported calling conv
         # also wouldn't have any type info for this [would for earlier args though]
-        if Base.isvarargtype(mi.specTypes.parameters[end])
+        if Base.isvarargtype(specTypes.parameters[end])
             continue
         end
 
         world = enzyme_world()
 
         jlargs = classify_arguments(
-            mi.specTypes,
+            specTypes,
             ftype,
             sret !== nothing,
             returnRoots !== nothing,
@@ -2095,9 +2241,9 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
         push!(f.function_attributes, StringAttribute("enzyme_ta_norecur"))
 
-        if !no_type_setting(mi.specTypes; world)[1]
+        if !no_type_setting(specTypes; world)[1]
             for arg in jlargs
-                if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+                if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
                     continue
                 end
                 push!(
@@ -2112,7 +2258,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                         f.parameter_attributes[arg.codegen.i],
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(arg.typ),
+                            _safe_string(world, arg.typ),
                         ),
                     )
                 end
@@ -2131,7 +2277,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
 
                 rest = copy(typetree_in_world(world, arg.typ, ctx, dl, seen))
 
-                if byref == GPUCompiler.BITS_REF || byref == GPUCompiler.MUT_REF
+                if byref === GPUCompiler.BITS_REF || byref === GPUCompiler.MUT_REF
                     # adjust first path to size of type since if arg.typ is {[-1]:Int}, that doesn't mean the broader
                     # object passing this in by ref isnt a {[-1]:Pointer, [-1,-1]:Int}
                     # aka the next field after this in the bigger object isn't guaranteed to also be the same.
@@ -2140,12 +2286,12 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                         # data half only, whose buffer since Julia 1.13.1 omits the
                         # trailing tracked slots (`split_value_size`). Bound the type
                         # tree by that buffer, not by the full layout.
-                        sz = if byref == GPUCompiler.BITS_REF && inline_roots_type(arg.typ) != 0
+                        sz = if byref === GPUCompiler.BITS_REF && inline_roots_type(arg.typ) != 0
                             @dispose layout = LLVM.DataLayout(dl) begin
                                 split_value_size(layout, convert(LLVMType, arg.typ))
                             end
                         else
-                            sizeof(arg.typ)
+                            Core.sizeof(arg.typ)
                         end
                         shift!(rest, dl, 0, sz, 0)
                     end
@@ -2161,7 +2307,7 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
             end
         end
 
-        if !no_type_setting(mi.specTypes; world)[2]
+        if !no_type_setting(specTypes; world)[2]
             if sret !== nothing
                 idx = 0
                 if !in(0, parmsRemoved)
@@ -2240,11 +2386,10 @@ function set_module_types!(interp, mod::LLVM.Module, primalf::Union{Nothing, LLV
                 if fattr.kind == "enzymejl_mi"
                     ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
                     mi = Base.unsafe_pointer_to_objref(ptr)
+                elseif fattr.kind == "enzymejl_rt"
+                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+                    RT = Base.unsafe_pointer_to_objref(ptr)
                 end
-            end
-            if fattr.kind == "enzymejl_rt"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                RT = Base.unsafe_pointer_to_objref(ptr)
             end
         end
         if mi !== nothing && RT !== nothing
@@ -2264,7 +2409,7 @@ function nested_codegen!(
         mod::LLVM.Module,
         funcspec::Core.MethodInstance,
         alwaysinline::Bool = false,
-    )
+    )::LLVM.Function
     enzyme_ctx = enzyme_context()
     world = enzyme_ctx.world
     cache_key = funcspec
@@ -2291,7 +2436,8 @@ function nested_codegen!(
     job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
 
     GPUCompiler.prepare_job!(job)
-    otherMod, meta = emit_unresolved_llvm(job)
+    otherMod_any, meta = emit_unresolved_llvm(job)
+    otherMod = otherMod_any::LLVM.Module
     record_julia_values!(enzyme_ctx, job, meta)
     # Before the Julia values become symbolic: it reads the stubs' slots.
     bind_native_callees!(otherMod, world)
@@ -2300,7 +2446,7 @@ function nested_codegen!(
     interp = GPUCompiler.get_interpreter(job)
     prepare_llvm(interp, otherMod, job, meta, enzyme_ctx)
 
-    entry = meta.entry.name
+    entry = (meta.entry::LLVM.Function).name::String
 
     for f in otherMod.functions
         permit_inlining!(f)
@@ -2338,7 +2484,7 @@ function nested_codegen!(
     if DumpPostNestedOpt[]
         API.EnzymeDumpModuleRef(otherMod.ref)
     end
-    lfn = otherMod.functions[entry]
+    lfn = otherMod.functions[entry]::LLVM.Function
 
     # The declaration below is bound to this definition by name when the modules are linked.
     # Since julia#60031, Julia's counters are local to the module, so Julia's name can also be
@@ -2348,15 +2494,31 @@ function nested_codegen!(
     # GPUCompiler 1.x only supports Julia versions where Julia's names are unique in the
     # session.
     @static if HAS_GPUCOMPILER_2
-        entry = entry * "_" * GPUCompiler.relocation_namespace(job)
+        base_entry = entry * "_" * GPUCompiler.relocation_namespace(job)
+        entry = base_entry
+        if haskey(mod.functions, entry)
+            idx = 1
+            entry = "$(base_entry).$(idx)"
+            while haskey(mod.functions, entry) || haskey(otherMod.functions, entry)
+                idx += 1
+                entry = "$(base_entry).$(idx)"
+            end
+        end
         LLVM.name!(lfn, entry)
     end
-    # The entry is all that `mod` refers to. Everything else the module defines keeps the names
-    # Julia gave it, which other modules reuse (e.g. the slot `ccall_jl_n_threads_per_pool_0`
-    # of a `ccall`), so make it local to the module. The Julia values it refers to by name are
-    # declarations (see `make_slots_symbolic!`), and stay external.
+    # The entry is all that `mod` refers to, along with any cached thunks imported into
+    # `otherMod` (whose declarations in other modules bind to these definitions at link time
+    # and are later internalized by `internalize_imported_thunks!`). Everything else the
+    # module defines keeps the names Julia gave it, which other modules reuse (e.g. the slot
+    # `ccall_jl_n_threads_per_pool_0` of a `ccall`), so make it local to the module. The
+    # Julia values it refers to by name are declarations (see `make_slots_symbolic!`), and
+    # stay external.
+    imported_thunks = values(enzyme_ctx.imported_thunks)
     for gv in Iterators.flatten((otherMod.functions, otherMod.globals))
         (gv == lfn || isdeclaration(gv)) && continue
+        if gv isa LLVM.Function && !isempty(imported_thunks) && LLVM.name(gv) in imported_thunks
+            continue
+        end
         if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
             gv.linkage = LLVM.API.LLVMInternalLinkage
         end
@@ -2435,48 +2597,47 @@ function julia_sanitize(
         B::LLVM.API.LLVMBuilderRef,
         mask::LLVM.API.LLVMValueRef,
     )::LLVM.API.LLVMValueRef
+    CheckNan[] || return val
     orig = LLVM.Value(orig)
     val = LLVM.Value(val)
     B = LLVM.IRBuilder(B)
-    if CheckNan[]
-        current_bb = B.insert_block
-        fn = current_bb.parent
-        mod = fn.parent
-        ty = val.value_type
-        vt = LLVM.VoidType()
-        FT = LLVM.FunctionType(vt, [ty, LLVM.PointerType(LLVM.Int8Type())])
+    current_bb = B.insert_block
+    fn = current_bb.parent
+    mod = fn.parent
+    ty = val.value_type
+    vt = LLVM.VoidType()
+    FT = LLVM.FunctionType(vt, [ty, LLVM.PointerType(LLVM.Int8Type())])
 
-        stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
-        if orig !== nothing && isa(orig, LLVM.Instruction)
-            bt = GPUCompiler.backtrace(orig)
-            stringv *= sprint(Base.Fix2(Base.show_backtrace, bt))
-        end
-
-        fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
-        if isempty(fn.blocks)
-            let builder = IRBuilder()
-                entry = BasicBlock(fn, "entry")
-                good = BasicBlock(fn, "good")
-                bad = BasicBlock(fn, "bad")
-                position!(builder, LLVM.at_end(entry))
-                inp, sval = collect(fn.parameters)
-                cmp = fcmp!(builder, LLVM.RealPredicate.UNO, inp, inp)
-
-                br!(builder, cmp, bad, good)
-
-                position!(builder, LLVM.at_end(good))
-                ret!(builder)
-
-                position!(builder, LLVM.at_end(bad))
-
-                emit_error(builder, nothing, sval, EnzymeNoDerivativeError{Nothing, Nothing})
-                unreachable!(builder)
-                dispose(builder)
-            end
-        end
-        # val =
-        call!(B, FT, fn, LLVM.Value[val, globalstring_ptr!(B, stringv)])
+    stringv = "Enzyme: Found nan while computing derivative of " * string(orig)
+    if orig !== nothing && isa(orig, LLVM.Instruction)
+        bt = GPUCompiler.backtrace(orig)
+        stringv *= _safe_show_backtrace(enzyme_world_if_active(), bt)
     end
+
+    fn, _ = get_function!(mod, "julia.sanitize." * string(ty), FT)
+    if isempty(fn.blocks)
+        let builder = IRBuilder()
+            entry = BasicBlock(fn, "entry")
+            good = BasicBlock(fn, "good")
+            bad = BasicBlock(fn, "bad")
+            position!(builder, LLVM.at_end(entry))
+            inp, sval = collect(fn.parameters)
+            cmp = fcmp!(builder, LLVM.RealPredicate.UNO, inp, inp)
+
+            br!(builder, cmp, bad, good)
+
+            position!(builder, LLVM.at_end(good))
+            ret!(builder)
+
+            position!(builder, LLVM.at_end(bad))
+
+            emit_error(builder, nothing, sval, EnzymeNoDerivativeError{Nothing, Nothing})
+            unreachable!(builder)
+            dispose(builder)
+        end
+    end
+    # val =
+    call!(B, FT, fn, LLVM.Value[val, globalstring_ptr!(B, stringv)])
     return val.ref
 end
 
@@ -2582,7 +2743,7 @@ function julia_undef_value_for_type(
         end
         return ConstantStruct(ty, vals).ref
     end
-    throw(AssertionError("Unknown type to val: $(Ty)"))
+    throw(AssertionError("Unknown type to val: " * string(ty)))
 end
 
 # If count is nothing, it represents that we have an allocation of one of `Ty`. If it is a tuple LLVM values, it represents {the total size in bytes, the aligned size of each element}
@@ -2635,7 +2796,7 @@ function create_recursive_stores(B::LLVM.IRBuilder, @nospecialize(Ty::DataType),
         end
 
         if fieldcount(Ty) == 0
-            error("Error handling recursive stores for $Ty which has a fieldcount of 0")
+            error(lazy"Error handling recursive stores for $Ty which has a fieldcount of 0")
         end
 
         T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
@@ -2990,7 +3151,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
                     if ty.element_type isa LLVM.PointerType && ty.element_type.addrspace == 10
                         Any
                     else
-                        throw(AssertionError("jlty=$jlty ty=$ty"))
+                        throw(AssertionError(lazy"jlty=$jlty ty=$(string(ty))"))
                     end
                 end
                 npath = copy(path)
@@ -3011,7 +3172,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
         if isa(ty, LLVM.StructType)
             i = 1
             if !(jlty isa DataType)
-                throw(AssertionError("Could not handle non datatype $jlty in zero_single_allocation $ty"))
+                throw(AssertionError(lazy"Could not handle non datatype $jlty in zero_single_allocation $(string(ty))"))
             end
             desc = Base.DataTypeFieldDesc(jlty)
             for ii in 1:fieldcount(jlty)
@@ -3032,7 +3193,7 @@ function zero_single_allocation(builder::LLVM.IRBuilder, @nospecialize(jlType::D
                 end
             end
             if i != Int(length(ty.elements)) + 1
-                throw(AssertionError("Number of non-ghost elements of julia type $jlty ($i) did not match number number of elements of llvmtype $(string(ty)) ($(length(ty.elements))) "))
+                throw(AssertionError(lazy"Number of non-ghost elements of julia type $jlty ($i) did not match number number of elements of llvmtype $(string(ty)) ($(length(ty.elements))) "))
             end
             continue
         end
@@ -3064,7 +3225,7 @@ function zero_allocation(
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
     T_prjlvalue_UT = LLVM.PointerType(T_jlvalue)
 
-    name = "zeroType." * string(jlType)
+    name = "zeroType." * String(nameof(jlType)) * "." * string(objectid(jlType))
     if atomic
         name = name * ".atomic"
     end
@@ -3149,24 +3310,25 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
         T_pint8 = LLVM.PointerType(T_int8)
         T_ppint8 = LLVM.PointerType(T_pint8)
 
-        esizeof(X) = X == Any ? sizeof(Int) : sizeof(X)
+        esizeof(@nospecialize(X::DataType))::Int = X === Any ? Core.sizeof(Int) : Core.sizeof(X)::Int
 
         TT = Compiler.tape_type(LLVMType)
-        if esizeof(TT) != convert(Int, AlignedSize)
+        aligned_size = convert(Int, AlignedSize::LLVM.ConstantInt)
+        if esizeof(TT) != aligned_size
             GPUCompiler.@safe_error "Enzyme aligned size and Julia size disagree" AlignedSize =
-                convert(Int, AlignedSize) esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
+                aligned_size esizeof(TT) fieldtypes(TT) LLVMType = strip(string(LLVMType))
             emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
             return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
         end
-        @assert esizeof(TT) == convert(Int, AlignedSize)
+        @assert esizeof(TT) == aligned_size
         if Count isa LLVM.ConstantInt
             N = convert(Int, Count)
 
-            ETT = N == 1 ? TT : NTuple{N, TT}
-            if sizeof(ETT) != N * convert(Int, AlignedSize)
-                GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT sizeof(
+            ETT = (N == 1 ? TT : NTuple{N, TT})::DataType
+            if Core.sizeof(ETT)::Int != N * aligned_size
+                GPUCompiler.@safe_error "Size of Enzyme tape is incorrect. Please report this issue" ETT Core.sizeof(
                     ETT,
-                ) TargetSize = N * convert(Int, AlignedSize) LLVMType
+                ) TargetSize = N * aligned_size LLVMType
                 emit_error(B, nothing, "Enzyme: Tape allocation failed.") # TODO: Pick appropriate orig
 
                 return LLVM.API.LLVMValueRef(LLVM.UndefValue(LLVMType).ref)
@@ -3232,7 +3394,7 @@ function julia_allocator(B::LLVM.IRBuilder, @nospecialize(LLVMType::LLVM.LLVMTyp
 
     push!(obj.return_attributes, EnumAttribute(:noalias))
     push!(obj.return_attributes, EnumAttribute(:nonnull))
-    if isa(Count, LLVM.ConstantInt)
+    if isa(Count, LLVM.ConstantInt) && isa(AlignedSize, LLVM.ConstantInt)
         val = convert(UInt, AlignedSize)
         val *= convert(UInt, Count)
         push!(obj.return_attributes, EnumAttribute(:dereferenceable, val))
@@ -3272,7 +3434,7 @@ function emit_inacterror(B::LLVM.API.LLVMBuilderRef, V::LLVM.API.LLVMValueRef, o
     mod = fn.parent
 
     bt = GPUCompiler.backtrace(orig)
-    bts = sprint(Base.Fix2(Base.show_backtrace, bt))
+    bts = _safe_show_backtrace(enzyme_world_if_active(), bt)
     fmt = globalstring_ptr!(B, "%s:\nBacktrace\n" * bts)
 
     funcT = LLVM.FunctionType(
@@ -3303,6 +3465,8 @@ end
 for (k, v) in (
         ("enz_runtime_newtask_fwd", Enzyme.Compiler.runtime_newtask_fwd),
         ("enz_runtime_newtask_augfwd", Enzyme.Compiler.runtime_newtask_augfwd),
+        ("enz_typed_threading_run", Enzyme.Compiler.typed_threading_run),
+        ("enz_typed_threading_run_static", Enzyme.Compiler.typed_threading_run_static),
         ("enz_runtime_generic_fwd", Enzyme.Compiler.runtime_generic_fwd),
         ("enz_runtime_generic_augfwd", Enzyme.Compiler.runtime_generic_augfwd),
         ("enz_runtime_generic_rev", Enzyme.Compiler.runtime_generic_rev),
@@ -3313,6 +3477,7 @@ for (k, v) in (
         ("enz_runtime_newstruct_rev", Enzyme.Compiler.runtime_newstruct_rev),
         ("enz_runtime_tuple_augfwd", Enzyme.Compiler.runtime_tuple_augfwd),
         ("enz_runtime_tuple_rev", Enzyme.Compiler.runtime_tuple_rev),
+        ("enz_fwd_inactive_field", Enzyme.Compiler.fwd_inactive_field),
         ("enz_runtime_jl_getfield_aug", Enzyme.Compiler.rt_jl_getfield_aug),
         ("enz_runtime_jl_getfield_rev", Enzyme.Compiler.rt_jl_getfield_rev),
         ("enz_runtime_idx_jl_getfield_aug", Enzyme.Compiler.idx_jl_getfield_aug),
@@ -3326,12 +3491,68 @@ for (k, v) in (
     JuliaEnzymeNameMap[k] = v
 end
 
-function __init__()
-    API.memmove_warning!(false)
-    API.typeWarning!(false)
-    API.EnzymeNonPower2Cache!(false)
+##
+# Compiler initialization
+##
+
+# The handlers enzyme-core calls back into, the rule registrations and the ORC JIT are set up
+# on the first compilation (`ensure_compiler_init!`) and not in an `__init__`: `__init__`
+# methods are roots of a program that `juliac` trims, and the handlers reach the compiler.
+# See `Enzyme.ProcessOnce`.
+
+"""
+    run_deferred_inits!()
+
+Initialize `Enzyme_jll` while a system image is generated (`--output-o
+--output-incremental=no`, which includes `juliac`). Julia defers every `__init__` to the
+start of the generated image there, but Enzyme compiles the derivatives while the image is
+generated, and needs `libEnzyme` for that. (`LLVM.jl` brings up its libraries when they are
+first used.)
+
+The `__init__` runs again where the image starts, on a machine that may have its artifacts
+in another place: leave nothing of this one behind.
+"""
+function run_deferred_inits!()
+    generating_sysimage() || return nothing
+    isdefined(Enzyme_jll, :__init__) || return nothing
+    # The `juliac` build script empties `DEPOT_PATH` before it compiles the image, so that
+    # the depots of the build machine are not serialized, and `Enzyme_jll` locates its
+    # libraries through depot artifacts: restore the depots while it initializes.
+    restore_depots = isempty(DEPOT_PATH)
+    restore_depots && Base.init_depot_path()
+    try
+        # `__init__` keeps a `lib*_path` that is set, which is how a preference overrides
+        # the artifact. Put back what was there, so that the `__init__` of the image looks
+        # for the artifact again.
+        prev_paths = Tuple{Symbol, Any}[]
+        for lib in (:libEnzyme, :libEnzymeBCLoad)
+            path = Symbol(lib, :_path)
+            isdefined(Enzyme_jll, path) && push!(prev_paths, (path, getglobal(Enzyme_jll, path)))
+        end
+        Enzyme_jll.__init__()
+        for (path, prev) in prev_paths
+            setglobal!(Enzyme_jll, path, prev)
+        end
+        # `__init__` appends the directories of its libraries to these.
+        if isdefined(Enzyme_jll, :LIBPATH_list)
+            empty!(getglobal(Enzyme_jll, :LIBPATH_list)::Vector{String})
+        end
+        if isdefined(Enzyme_jll, :LIBPATH)
+            (getglobal(Enzyme_jll, :LIBPATH)::Ref{String})[] = ""
+        end
+    finally
+        restore_depots && empty!(DEPOT_PATH)
+    end
+    return nothing
+end
+
+@noinline function init_compiler!()
+    run_deferred_inits!()
+    API.ensure_init!()
+    FFI.ensure_init!()
+    JIT.init!()
     API.EnzymeSetHandler(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_error,
             LLVM.API.LLVMValueRef,
             (
@@ -3345,7 +3566,7 @@ function __init__()
         )
     )
     API.EnzymeSetSanitizeDerivatives(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_sanitize,
             LLVM.API.LLVMValueRef,
             (
@@ -3357,21 +3578,21 @@ function __init__()
         )
     )
     API.EnzymeSetRuntimeInactiveError(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             emit_inacterror,
             Cvoid,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetDefaultTapeType(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_default_tape_type,
             LLVM.API.LLVMTypeRef,
             (LLVM.API.LLVMContextRef,)
         )
     )
     API.EnzymeSetCustomAllocator(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_allocator,
             LLVM.API.LLVMValueRef,
             (
@@ -3385,14 +3606,14 @@ function __init__()
         )
     )
     API.EnzymeSetCustomDeallocator(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_deallocator,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetPostCacheStore(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_post_cache_store,
             Ptr{LLVM.API.LLVMValueRef},
             (LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef, Ptr{UInt64})
@@ -3400,36 +3621,49 @@ function __init__()
     )
 
     API.EnzymeSetCustomZero(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             zero_allocation,
             Cvoid,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMTypeRef, LLVM.API.LLVMValueRef, UInt8)
         )
     )
     API.EnzymeSetFixupReturn(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             fixup_return,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMBuilderRef, LLVM.API.LLVMValueRef)
         )
     )
     API.EnzymeSetUndefinedValueForType(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             julia_undef_value_for_type,
             LLVM.API.LLVMValueRef,
             (LLVM.API.LLVMModuleRef, LLVM.API.LLVMTypeRef, UInt8)
         )
     )
     API.EnzymeSetShadowAllocRewrite(
-        @cfunction(
+        Enzyme.@callback_cfunction(
             shadow_alloc_rewrite,
             Cvoid,
             (LLVM.API.LLVMValueRef, API.EnzymeGradientUtilsRef, LLVM.API.LLVMValueRef, UInt64, LLVM.API.LLVMValueRef, UInt8)
         )
     )
     register_alloc_rules()
-    return register_llvm_rules()
+    register_llvm_rules()
+    return nothing
 end
+
+const _compiler_init_once = Enzyme.ProcessOnce(init_compiler!)
+
+"""
+    ensure_compiler_init!()
+
+Initialize the compiler in this process if that has not been done yet (see `init_compiler!`):
+register the handlers and rules with enzyme-core and set up the JIT, after what the
+`__init__` of `API` and `FFI` sets up, in case they did not run. Called at the entry points of
+compilation. Cheap when already initialized.
+"""
+@inline ensure_compiler_init!() = _compiler_init_once()
 
 # FIXME: Use params.parent in more places where we rely on the behavior of the underlying
 function GPUCompiler.nest_params(params::AbstractEnzymeCompilerParams, parent::AbstractCompilerParams)
@@ -3463,9 +3697,9 @@ function unwrap_enzyme_job(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:Enzy
     return CompilerJob(job.source, primal_config, job.world)
 end
 GPUCompiler.method_table(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
-    GPUCompiler.method_table(unwrap_enzyme_job(job))
+    Enzyme._invoke_current_world(GPUCompiler.method_table, unwrap_enzyme_job(job))::Union{Nothing, Core.MethodTable}
 GPUCompiler.method_table_view(@nospecialize(job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams})) =
-    GPUCompiler.method_table_view(unwrap_enzyme_job(job))
+    _method_table_view(unwrap_enzyme_job(job))
 
 struct UnknownTapeType end
 
@@ -3564,7 +3798,8 @@ function enzyme!(
     ctx = mod.context
     dl = string(mod.datalayout)
 
-    tt = [TT.parameters[2:end]...]
+    tt_params = TT.parameters::Core.SimpleVector
+    tt = [tt_params[2:end]...]
 
     args_activity = API.CDIFFE_TYPE[]
     uncacheable_args = Bool[]
@@ -3572,7 +3807,7 @@ function enzyme!(
     args_known_values = API.IntList[]
 
 
-    @assert length(modifiedBetween) == length(TT.parameters)
+    @assert length(modifiedBetween) == length(tt_params)
 
     swiftself = has_swiftself(primalf)
     if swiftself
@@ -3586,15 +3821,11 @@ function enzyme!(
 
     seen_roots = 0
 
-    for (i, T) in enumerate(TT.parameters)
+    for (i, T) in enumerate(tt_params)
         source_typ = eltype(T)
         if isghostty(source_typ) || Core.Compiler.isconstType(source_typ)
             if !(T <: Const)
-                error(
-                    "Type of ghost or constant type " *
-                        string(T) *
-                        " is marked as differentiable.",
-                )
+                error(lazy"Type of ghost or constant type $T is marked as differentiable.")
             end
             continue
         end
@@ -3663,14 +3894,12 @@ function enzyme!(
         end
     end
     if length(uncacheable_args) != length(collect(primalf.parameters))
-        msg = sprint() do io
-            println(io, "length(uncacheable_args) != length(collect(parameters(primalf))) ")
-            println(io, "TT=", TT)
-            println(io, "modifiedBetween=", modifiedBetween)
-            println(io, "uncacheable_args=", uncacheable_args)
-            println(io, "primal", string(primalf))
-        end
-        throw(AssertionError(msg))
+        primal_str = string(primalf)
+        throw(
+            AssertionError(
+                lazy"length(uncacheable_args) != length(collect(parameters(primalf))) \nTT=$TT\nmodifiedBetween=$modifiedBetween\nuncacheable_args=$uncacheable_args\nprimal$primal_str\n",
+            ),
+        )
     end
     @assert length(args_typeInfo) == length(collect(primalf.parameters))
 
@@ -4057,7 +4286,7 @@ function create_abi_wrapper(
                 push!(ActiveRetTypes, Nothing)
             end
         else
-            error("calling convention should be annotated, got $T")
+            error(lazy"calling convention should be annotated, got $T")
         end
     end
 
@@ -4085,7 +4314,7 @@ function create_abi_wrapper(
                 if !allocatedinline(actualRetType)
                     throw(
                         AssertionError(
-                            "Base.allocatedinline(actualRetType) returns false: actualRetType = $(actualRetType), rettype = $(rettype)",
+                            lazy"Base.allocatedinline(actualRetType) returns false: actualRetType = $actualRetType, rettype = $rettype",
                         ),
                     )
                 end
@@ -4334,15 +4563,11 @@ function create_abi_wrapper(
             if isboxed
                 @assert arg_roots == 0
                 if is_split
-                    msg = sprint() do io
-                        println(
-                            io,
-                            "Unimplemented: Had active input arg needing a box in split mode",
-                        )
-                        println(io, T, " at index ", i)
-                        println(io, TT)
-                    end
-                    throw(AssertionError(msg))
+                    throw(
+                        AssertionError(
+                            lazy"Unimplemented: Had active input arg needing a box in split mode\n$T at index $i\n$TT\n",
+                        ),
+                    )
                 end
                 @assert !is_split
                 # TODO replace with better enzyme_zero
@@ -4540,12 +4765,14 @@ function create_abi_wrapper(
                 end
                 if i == 2 && actualRetType != literal_rt
                     if Base.isconcretetype(literal_rt) && !Base.isconcretetype(actualRetType)
-                        eval = addrspacecast!(builder, eval, LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Derived))
-                        lvalty = convert(LLVM.LLVMType, literal_rt)
-                        eval = bitcast!(builder, eval, LLVM.PointerType(lvalty, Derived))
-                        eval = load!(builder, lvalty, eval)
+                        if !GPUCompiler.deserves_argbox(literal_rt)
+                            eval = addrspacecast!(builder, eval, LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Derived))
+                            lvalty = convert(LLVM.LLVMType, literal_rt)
+                            eval = bitcast!(builder, eval, LLVM.PointerType(lvalty, Derived))
+                            eval = load!(builder, lvalty, eval)
+                        end
                     else
-                        emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(actualRetType)\n Inferred return type: $(literal_rt)\n rettype=$(rettype)\n Mode=$Mode\n TT=$TT")
+                        emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(_safe_string(world, actualRetType))\n Inferred return type: $(_safe_string(world, literal_rt))\n rettype=$(_safe_string(world, rettype))\n Mode=$Mode\n TT=$(_safe_string(world, TT))")
                     end
                 end
                 if i == 3
@@ -4591,24 +4818,26 @@ function create_abi_wrapper(
                         eval = ival
                     elseif actualRetType != literal_rt
                         if Base.isconcretetype(literal_rt) && !Base.isconcretetype(actualRetType)
-                            lvalty = convert(LLVM.LLVMType, literal_rt)
-                            ival = UndefValue(
-                                LLVM.LLVMType(API.EnzymeGetShadowType(width, lvalty)),
-                            )
-                            for idx in 1:width
-                                pv =
-                                    (width == 1) ? eval : extract_value!(builder, eval, idx - 1)
-                                eval = addrspacecast!(builder, eval, LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Derived))
-                                eval = bitcast!(builder, eval, LLVM.PointerType(lvalty, Derived))
-                                eval = load!(builder, lvalty, eval)
+                            if !GPUCompiler.deserves_argbox(literal_rt)
+                                lvalty = convert(LLVM.LLVMType, literal_rt)
+                                ival = UndefValue(
+                                    LLVM.LLVMType(API.EnzymeGetShadowType(width, lvalty)),
+                                )
+                                for idx in 1:width
+                                    pv =
+                                        (width == 1) ? eval : extract_value!(builder, eval, idx - 1)
+                                    pv = addrspacecast!(builder, pv, LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]), Derived))
+                                    pv = bitcast!(builder, pv, LLVM.PointerType(lvalty, Derived))
+                                    pv = load!(builder, lvalty, pv)
 
-                                ival =
-                                    (width == 1) ? eval :
-                                    insert_value!(builder, ival, eval, idx - 1)
+                                    ival =
+                                        (width == 1) ? pv :
+                                        insert_value!(builder, ival, pv, idx - 1)
+                                end
+                                eval = ival
                             end
-                            eval = ival
                         else
-                            emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(actualRetType)\n Inferred return type: $(literal_rt)\n rettype=$(rettype)\n Mode=$Mode\n TT=$TT")
+                            emit_error(builder, nothing, "Unexpected type inference from LLVM codegen. \nActual return type from GPUCompiler: $(_safe_string(world, actualRetType))\n Inferred return type: $(_safe_string(world, literal_rt))\n rettype=$(_safe_string(world, rettype))\n Mode=$Mode\n TT=$(_safe_string(world, TT))")
                         end
                     end
                 end
@@ -4811,12 +5040,13 @@ function create_abi_wrapper(
                 end
             end
         end
-        for (i, T) in enumerate(TT.parameters[2:end])
+        for (i, T) in enumerate((TT.parameters::Core.SimpleVector)[2:end])
             if T <: Active
                 T′ = eltype(T)
                 isboxed = GPUCompiler.deserves_argbox(T′)
                 if !isboxed
                     eval = extract_value!(builder, val, returnNum)
+                    tname = T′ isa DataType ? String(nameof(T′)) : ""
                     ptr = inbounds_gep!(
                         builder,
                         jltype,
@@ -4826,13 +5056,13 @@ function create_abi_wrapper(
                             LLVM.ConstantInt(LLVM.IntType(32), 0),
                             LLVM.ConstantInt(LLVM.IntType(32), activeNum),
                         ],
-                        "revcombined_wrap_sret_gep_active_$(i)_$(T′)"
+                        "revcombined_wrap_sret_gep_active_$(i)_$(tname)"
                     )
                     extract_struct_into!(
                         builder,
                         ptr,
                         eval,
-                        "revcombined_wrap_sret_extract_active_$(i)_$(T′)"
+                        "revcombined_wrap_sret_extract_active_$(i)_$(tname)"
                     )
                     returnNum += 1
                 end
@@ -4861,7 +5091,7 @@ function create_abi_wrapper(
             println(
                 io,
                 "TT=",
-                TT
+                _safe_string(world, TT),
             )
             println(io, "Broken create_abi_wrapper function")
         end
@@ -4875,7 +5105,10 @@ function fixup_metadata!(f::LLVM.Function)
     for param in f.parameters
         if isa(param.value_type, LLVM.PointerType)
             # collect all uses of the pointer
-            worklist = Vector{LLVM.Instruction}(collect(param.users))
+            worklist = LLVM.Instruction[]
+            for u in param.users
+                push!(worklist, u::LLVM.Instruction)
+            end
             while !isempty(worklist)
                 value = popfirst!(worklist)
 
@@ -4892,7 +5125,9 @@ function fixup_metadata!(f::LLVM.Function)
                 if isa(value, LLVM.BitCastInst) ||
                         isa(value, LLVM.GetElementPtrInst) ||
                         isa(value, LLVM.AddrSpaceCastInst)
-                    append!(worklist, collect(value.users))
+                    for u in value.users
+                        push!(worklist, u::LLVM.Instruction)
+                    end
                 end
 
                 # IMPORTANT NOTE: if we ever want to inline functions at the LLVM level,
@@ -5574,7 +5809,7 @@ function lower_convention(
     args = copy(prargs)
     filter!(args) do arg
         Base.@_inline_meta
-        arg.cc != GPUCompiler.GHOST && arg.cc != RemovedParam
+        arg.cc !== GPUCompiler.GHOST && arg.cc !== RemovedParam
     end
 
 
@@ -5600,12 +5835,13 @@ function lower_convention(
         if TT === nothing
             return false
         end
-        if idx > length(TT.parameters)
-            throw(AssertionError("TT=$TT, args=$args idx=$idx"))
+        params = (Base.unwrap_unionall(TT)::DataType).parameters::Core.SimpleVector
+        if idx > length(params)
+            throw(AssertionError(lazy"TT=$TT, args=$args idx=$idx"))
         end
         return (
-            TT.parameters[idx] <: MixedDuplicated ||
-                TT.parameters[idx] <: BatchMixedDuplicated
+            params[idx] <: MixedDuplicated ||
+                params[idx] <: BatchMixedDuplicated
         ) &&
             run_enzyme
     end
@@ -5619,7 +5855,7 @@ function lower_convention(
             @assert !GPUCompiler.deserves_argbox(arg.rooted_typ)
 
             # There only can exist a rooting if the original argument was a bits_ref
-            @assert arg.rooted_cc == GPUCompiler.BITS_REF
+            @assert arg.rooted_cc === GPUCompiler.BITS_REF
 
             # If the original arg exists and was lowered to be a bits_ref, we will destroy
             # the extra rooted arg and recombine with the bits_ref
@@ -5643,7 +5879,7 @@ function lower_convention(
             push!(boxedArgs, arg.arg_i)
             push!(wrapper_types, typ)
             push!(wrapper_attrs, LLVM.Attribute[])
-        elseif arg.cc != GPUCompiler.BITS_REF
+        elseif arg.cc !== GPUCompiler.BITS_REF
             if is_mixed(arg.arg_jl_i)
                 push!(boxedArgs, arg.arg_i)
                 push!(raisedArgs, arg.arg_i)
@@ -5677,7 +5913,7 @@ function lower_convention(
         return entry_f, returnRoots, boxedArgs, loweredArgs, removedRoots, actualRetType
     end
 
-    wrapper_fn = entry_f.name
+    wrapper_fn = String(entry_f.name)
     entry_f.name = safe_name(wrapper_fn * ".inner")
     wrapper_ft = LLVM.FunctionType(RT, wrapper_types)
     wrapper_f = LLVM.Function(mod, entry_f.name, wrapper_ft)
@@ -5847,7 +6083,7 @@ function lower_convention(
             if arg.arg_i in removedRoots
                 wrapparm = wrapper_f.parameters[wrapper_idx - 1]
                 root_ty = convert(LLVMType, arg.typ)
-                ptr = create_rooted_array(builder, root_ty, parm.name * ".innerparm")
+                ptr = create_rooted_array(builder, root_ty, String(parm.name) * ".innerparm")
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
                     ptr.metadata["enzyme_inactive"] = inactive_md(INACTIVE_FROM_ACTIVITY)
                 end
@@ -5879,7 +6115,7 @@ function lower_convention(
                 if !isa(ty, LLVM.PointerType)
                     throw(
                         AssertionError(
-                            "ty is not a LLVM.PointerType: entry_f = $(entry_f), args = $(args), parm = $(parm), ty = $(ty)",
+                            "ty is not a LLVM.PointerType: entry_f = $(string(entry_f)), args = $(_safe_string(world, args)), parm = $(string(parm)), ty = $(string(ty))",
                         ),
                     )
                 end
@@ -5899,7 +6135,7 @@ function lower_convention(
                 if Base.isconcretetype(arg.typ)
                     ptr.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(arg.typ))))])
                     if EmitTypeNames[]
-                        ptr.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(arg.typ))])
+                        ptr.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(world, arg.typ))])
                     end
                 end
                 if TT !== nothing && TT.parameters[arg.arg_jl_i] <: Const
@@ -6100,7 +6336,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(actualRetType),
+                            _safe_string(world, actualRetType),
                         ),
                     )
                 end
@@ -6135,7 +6371,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(actualRetType),
+                            _safe_string(world, actualRetType),
                         ),
                     )
                 end
@@ -6179,7 +6415,7 @@ function lower_convention(
                         wrapper_f.return_attributes,
                         StringAttribute(
                             "enzymejl_parmtype_str",
-                            string(expected_RT),
+                            _safe_string(world, expected_RT),
                         ),
                     )
                 end
@@ -6204,7 +6440,7 @@ function lower_convention(
 
                 position!(builder, LLVM.at_end(failure))
 
-                emit_error(builder, nothing, "Expected return type of primal to be " * string(expected_RT) * " but did not find a value of that type")
+                emit_error(builder, nothing, "Expected return type of primal to be " * _safe_string(world, expected_RT) * " but did not find a value of that type")
                 unreachable!(builder)
             else
                 llactualRetType = get_return_info(actualRetType)[1]
@@ -6388,7 +6624,7 @@ function lower_convention(
                         legal = false
                         break
                     end
-                    for op in u.operands[2:end]
+                    for op in @view u.operands[2:end]
                         if !isa(op, LLVM.ConstantInt)
                             legal = false
                             break
@@ -6516,11 +6752,54 @@ function link_split_existing!(mod::LLVM.Module, newmod::LLVM.Module)
     return nothing
 end
 
+# The log state of a logger that writes to `Core.stderr`, which does not switch tasks
+# (see `GPUCompiler.@safe_warn`). Custom loggers are bypassed, except for the verbosity of
+# the global logger. That is queried in the latest world, as loggers are usually defined
+# after the compiler, which may run in an older world.
+function safe_logstate()
+    io = IOContext(Core.stderr, :color => get(stderr, :color, false)::Bool)
+    min_level = Base.invokelatest(Logging.min_enabled_level, Logging.global_logger())::Logging.LogLevel
+    return Base.CoreLogging.LogState(Logging.ConsoleLogger(io, min_level))
+end
+
 function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeTarget})
+    ensure_compiler_init!()
     # Every compilation runs under its own context; a nested compilation gets
     # its own and hands the outer one back when it returns.
-    mod, meta = @with ENZYME_CONTEXT => EnzymeContext(job.world) begin
-        compile_unhooked_impl(output, job)
+    # The job of an `autodiff_deferred` call is made when the call is first compiled, and
+    # the call's code stays valid in later worlds as long as its edges hold. Those do not
+    # cover the activity results this compilation will use, which are not known when the
+    # job is made. The code compiled here is linked into the compilation in progress, so
+    # compile it in that one's world, and hand it the dependencies (below).
+    if isassigned(ENZYME_CONTEXT) && ENZYME_CONTEXT[].world > job.world
+        job = CompilerJob(job.source, job.config, ENZYME_CONTEXT[].world)
+    end
+    enzyme_ctx = EnzymeContext(job.world)
+    # LLVM.jl logs the warnings that Enzyme reports as LLVM diagnostics with `@warn`, from
+    # the diagnostic handler that LLVM calls. Writing to `stderr` may switch tasks, which
+    # is not allowed in the generated functions this runs in, so log to `Core.stderr`
+    # for the duration of the compilation, like `@safe_warn` does for a single message.
+    logstate = safe_logstate()
+    mod, meta = @static if VERSION < v"1.11-"
+        task = current_task()
+        previous_logstate = task.logstate
+        try
+            task.logstate = logstate
+            @with ENZYME_CONTEXT => enzyme_ctx begin
+                compile_unhooked_impl(output, job)
+            end
+        finally
+            task.logstate = previous_logstate
+        end
+    else
+        @with ENZYME_CONTEXT => enzyme_ctx Base.CoreLogging.CURRENT_LOGSTATE => logstate begin
+            compile_unhooked_impl(output, job)
+        end
+    end
+    # The code a compilation in progress builds contains this one's, and is only as current
+    # as the activity results this one used.
+    if isassigned(ENZYME_CONTEXT)
+        union!(ENZYME_CONTEXT[].activity_deps, enzyme_ctx.activity_deps)
     end
     # A host derivative compiled on behalf of another job is linked into that job's module:
     # the module of the compilation in progress, for `autodiff_deferred` in the function it
@@ -6608,7 +6887,7 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
         end
         return nothing
     end
-    if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr
+    if byref === GPUCompiler.BITS_VALUE && jTy <: Ptr
         ET = eltype(jTy)
         if Base.isconcretetype(ET)
             sz_et = allocatedinline(ET) ? Base.aligned_sizeof(ET) : actual_size(ET)
@@ -6632,15 +6911,15 @@ function memtransfer_entries(world::UInt, @nospecialize(ptr::LLVM.Value), nbytes
     end
     # `get_offsets` describes these as the reference they are when stored in a field,
     # not the memory of the object itself.
-    if byref != GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
+    if byref !== GPUCompiler.BITS_VALUE && is_reference_typetree(jTy)
         return nothing
     end
     size = Compiler.datatype_layoutsize(jTy)
     @assert offset >= 0
     # With BITS_VALUE, `ptr` is itself the value of type `jTy`, not a pointer to one.
-    if byref != GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
+    if byref !== GPUCompiler.BITS_VALUE && offset < size && nbytes !== nothing && size - offset >= nbytes
         return fullmd_entries(world, jTy, offset, nbytes)
-    elseif byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
+    elseif byref === GPUCompiler.BITS_VALUE && jTy <: Ptr && eltype(jTy) == Any
         # Todo generalize this
         return fullmd_entries(world, jTy, 0, sizeof(Ptr{Cvoid}))
     end
@@ -6666,7 +6945,7 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
         for u in v.uses
             user = u.user
             if isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.BitCastInst) ||
-                    (isa(user, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), user.operands[2:end]))
+                    (isa(user, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), @view user.operands[2:end]))
                 push!(todo, user)
                 continue
             end
@@ -6710,11 +6989,31 @@ function alloca_memtransfer_entries(world::UInt, alloca::LLVM.AllocaInst, offset
     return entries
 end
 
+function strip_to_base_ptr(val::LLVM.Value)
+    while isa(val, LLVM.BitCastInst) ||
+            isa(val, LLVM.AddrSpaceCastInst) ||
+            isa(val, LLVM.GetElementPtrInst)
+        val = val.operands[1]
+    end
+    return val
+end
+
+function _has_sret_write_attr(attrs)::Bool
+    for attr in collect(attrs)
+        if is_sret_attr(attr) ||
+                is_string_attr(attr, "enzymejl_returnRoots") ||
+                is_string_attr(attr, "enzymejl_sret_union_bytes")
+            return true
+        end
+    end
+    return false
+end
+
 function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     @assert output == :llvm
 
+    job = job::CompilerJob{<:EnzymeTarget, <:EnzymeCompilerParams}
     config = job.config
-
     params = config.params
 
     enzyme_ctx = enzyme_context()
@@ -6726,10 +7025,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     abiwrap = params.abiwrap
     primal = job.source
     modifiedBetween = params.modifiedBetween
-    if length(modifiedBetween) != length(TT.parameters)
+    tt_params = TT.parameters::Core.SimpleVector
+    if length(modifiedBetween) != length(tt_params)
         throw(
             AssertionError(
-                "length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(TT.parameters))] at TT=$TT",
+                lazy"length(modifiedBetween) [aka $(length(modifiedBetween))] != length(TT.parameters) [aka $(length(tt_params))] at TT=$TT",
             ),
         )
     end
@@ -6740,7 +7040,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     primal_target = (job.config.target::EnzymeTarget).target
-    primal_params = (job.config.params::EnzymeCompilerParams).params
+    primal_params = params.params
     if primal_target isa GPUCompiler.NativeCompilerTarget
         if !(primal_params isa PrimalCompilerParams)
             # XXX: This means mode is not propagated and rules are not applied for GPU code.
@@ -6763,8 +7063,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         entry_abi = :specfunc,
     )
     primal_job = CompilerJob(primal, primal_config, job.world)
+    enzyme_ctx.primal_job = primal_job
     @safe_debug "Emit LLVM with" primal_job
-    GPUCompiler.prepare_job!(primal_job)
+    Enzyme._invoke_current_world(GPUCompiler.prepare_job!, primal_job)
     mod, meta = emit_unresolved_llvm(primal_job)
     # `emit_llvm` is not concretely inferred, so without this assertion every
     # subsequent use of `mod` (e.g. `LLVM.context(mod)`) is a dynamic dispatch
@@ -6776,7 +7077,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     make_slots_symbolic!(mod, enzyme_ctx)
     edges = enzyme_ctx.edges
 
-    primal_interp = GPUCompiler.get_interpreter(primal_job)
+    primal_interp = if primal_job isa CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}
+        GPUCompiler.get_interpreter(primal_job)
+    else
+        Enzyme._invoke_current_world(GPUCompiler.get_interpreter, primal_job)::Core.Compiler.AbstractInterpreter
+    end
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
         permit_inlining!(f)
@@ -6820,6 +7125,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         "symv",
         "symm",
         "trmv",
+        "trsv",
         "syrk",
         "trmm",
         "trsm",
@@ -6836,6 +7142,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         "symv",
         "symm",
         "trmv",
+        "trsv",
         "syrk",
         "trmm",
         "trsm",
@@ -6843,17 +7150,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     )
     ForwardModeTypes = ("s", "d", "c", "z")
     ReverseModeTypes = ("s", "d")
-    # Tablegen BLAS does not support forward mode yet
-    if !(mode == API.DEM_ForwardMode && params.runtimeActivity)
-        for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-            for func in (
-                    mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                        ReverseModeDerivatives
-                )
-                for prefix in ("", "cblas_")
-                    for ending in ("", "_", "64_", "_64_")
-                        push!(disableFallback, prefix * ty * func * ending)
-                    end
+    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
+        for func in (
+                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
+                    ReverseModeDerivatives
+            )
+            for prefix in ("", "cblas_")
+                for ending in ("", "_", "64_", "_64_")
+                    push!(disableFallback, prefix * ty * func * ending)
                 end
             end
         end
@@ -6951,13 +7255,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 collect(wrapper_f.parameters),
             )
 
-            sretkind = :sret
             for idx in 1:length(collect(llvmfn.parameters))
                 for attr in collect(llvmfn.parameter_attributes[idx])
                     # Enzyme reads `enzymejl_sret_union_bytes` from the call site: it tells
                     # activity analysis that the callee writes the union buffer, also if
                     # the callee has a rule and is `enzyme_LocalReadOnlyOrThrow`.
-                    if attr.kind == sretkind || attr.kind == "enzymejl_sret_union_bytes"
+                    if is_sret_attr(attr) || is_string_attr(attr, "enzymejl_sret_union_bytes")
                         push!(res.argument_attributes[idx], attr)
                     end
                 end
@@ -6966,7 +7269,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             _, _, returnRoots0 = get_return_info(rt)
             returnRoots = returnRoots0 !== nothing
             if returnRoots
-                attr = StringAttribute("enzymejl_returnRoots", string(length(eltype(returnRoots0).parameters[1])))
+                attr = StringAttribute("enzymejl_returnRoots", string(return_roots_count(returnRoots0)))
                 push!(wrapper_f.parameter_attributes[2], attr)
                 push!(res.argument_attributes[2], attr)
             end
@@ -7057,7 +7360,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     optimize!(mod, target_machine, enzyme_ctx, target_info)
 
     if process_module
-        GPUCompiler.optimize_module!(primal_job, mod)
+        Enzyme._invoke_current_world(GPUCompiler.optimize_module!, primal_job, mod)
     end
 
     # The Julia pipeline above folds a phi of loaded roots into a load through a
@@ -7084,8 +7387,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     DL = mod.datalayout
     dl = string(DL)
     ctx = mod.context
-
-    sretkind = :sret
 
     for f in mod.functions
         _, RT = enzyme_custom_extract_mi(f, false)
@@ -7135,11 +7436,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                         # parameters (e.g., when its type differs from the call's)
                         if llvmfn isa LLVM.Function && i <= length(llvmfn.parameters)
                             for attr in collect(llvmfn.parameter_attributes[i])
-                                if attr.kind == sretkind
+                                if is_sret_attr(attr)
                                     hassret = true
                                     break
                                 end
-                                if attr.kind == "enzymejl_returnRoots"
+                                if is_string_attr(attr, "enzymejl_returnRoots")
                                     hassret = true
                                     is_returnroots = true
                                     break
@@ -7172,7 +7473,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                         if LLVM.storage_size(DL, lRT) == LLVM.storage_size(DL, at)
                             inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(RT))))])
                             if EmitTypeNames[]
-                                inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(RT))])
+                                inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(job.world, RT))])
                             end
                         end
                     end
@@ -7193,7 +7494,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             if RT !== nothing
                 inst.metadata["enzymejl_allocart"] = MDNode(LLVM.Metadata[MDString(string(convert(UInt, unsafe_to_pointer(RT))))])
                 if EmitTypeNames[]
-                    inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(string(RT))])
+                    inst.metadata["enzymejl_allocart_name"] = MDNode(LLVM.Metadata[MDString(_safe_string(job.world, RT))])
                 end
                 push!(retype_allocas, f)
             end
@@ -7211,14 +7512,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             if legal
                 if codegen_typ isa LLVM.PointerType || codegen_typ isa LLVM.IntegerType
                 else
-                    if byref != GPUCompiler.BITS_VALUE
-                        throw(AssertionError("Expected cc to be bits_value, found $byref, ty=$source_typ, cg_typ=$codegen_typ, inst=$(string(inst))\n\n$(string(fn))\n\n$fn\n\n$(string(inst.parent.parent))"))
+                    if byref !== GPUCompiler.BITS_VALUE
+                        throw(AssertionError(lazy"Expected cc to be bits_value, found $byref, ty=$source_typ, cg_typ=$(string(codegen_typ)), inst=$(string(inst))\n\n$(string(fn))\n\n$(string(fn))\n\n$(string(inst.parent.parent))"))
                     end
                     source_typ
                 end
 
                 ec = typetree_in_world(job.world, source_typ, ctx, dl, seen)
-                if byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF
+                if byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF
                     ec = copy(ec)
                     merge!(ec, TypeTree(API.DT_Pointer, ctx))
                     only!(ec, -1)
@@ -7233,11 +7534,11 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                 else
                     inst.metadata["enzyme_type"] = to_md(ec, ctx)
                     if EmitTypeNames[]
-                        inst.metadata["enzymejl_source_type_$(source_typ)"] = MDNode(LLVM.Metadata[])
+                        inst.metadata["enzymejl_source_type_$(_safe_string(job.world, source_typ))"] = MDNode(LLVM.Metadata[])
                     end
                     inst.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                     if isa(inst, LLVM.LoadInst)
-                        mark_load_dereferenceable!(inst, source_typ, byref)
+                        mark_load_dereferenceable!(inst, source_typ, byref, enzyme_ctx)
                     end
 
                     @static if VERSION < v"1.11-"
@@ -7329,6 +7630,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         Ty = eltype(FT)
         reg = active_reg(Ty, job.world)
         if reg == DupState || reg == MixedState
+            API.EnzymeDetectReadonlyOrThrow(mod)
+            sret_allocas = LLVM.AllocaInst[]
             swiftself = has_swiftself(primalf)
             todo = LLVM.Value[primalf.parameters[1 + swiftself]]
             done = Set{LLVM.Value}()
@@ -7361,19 +7664,16 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     end
 
                     if isa(user, LLVM.StoreInst)
-                        # we are capturing the variable
-                        if user.operands[1] == cur
-                            base = user.operands[2]
-                            while isa(base, LLVM.BitCastInst) ||
-                                    isa(base, LLVM.AddrSpaceCastInst) ||
-                                    isa(base, LLVM.GetElementPtrInst)
-                                base = base.operands[1]
-                            end
-                            if isa(base, LLVM.AllocaInst)
-                                push!(doneInst, user)
+                        base = strip_to_base_ptr(user.operands[2])
+                        # Storing into a local stack slot does not mutate caller-owned
+                        # `func` memory; if the stored value comes from `func`, track the
+                        # slot so later loads/calls through it are still checked.
+                        if isa(base, LLVM.AllocaInst)
+                            push!(doneInst, user)
+                            if user.operands[1] == cur
                                 push!(todo, base)
-                                continue
                             end
+                            continue
                         end
                         # we are storing into the variable
                         if user.operands[2] == cur
@@ -7395,6 +7695,24 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 if cur != user.operands[1]
                                     continue
                                 end
+                                if isa(strip_to_base_ptr(user.operands[1]), LLVM.AllocaInst)
+                                    push!(doneInst, user)
+                                    continue
+                                end
+                            elseif intr == LLVM.Intrinsic("llvm.memcpy") ||
+                                    intr == LLVM.Intrinsic("llvm.memmove")
+                                base = strip_to_base_ptr(user.operands[1])
+                                if isa(base, LLVM.AllocaInst)
+                                    push!(doneInst, user)
+                                    if user.operands[2] == cur
+                                        push!(todo, base)
+                                    end
+                                    continue
+                                end
+                            elseif intr == LLVM.Intrinsic("llvm.lifetime.start") ||
+                                    intr == LLVM.Intrinsic("llvm.lifetime.end")
+                                push!(doneInst, user)
+                                continue
                             end
 
                             nm = called.name
@@ -7413,7 +7731,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                     nm == "julia.gc_alloc_memory"
                                 continue
                             end
-                            if is_readonly(called)
+                            if is_readonly(called) ||
+                                    haskey(called.function_attributes, "enzyme_ReadOnlyOrThrow") ||
+                                    haskey(user.function_attributes, "enzyme_ReadOnlyOrThrow")
+                                push!(doneInst, user)
                                 slegal, foundv, byref = abs_typeof(user, enzyme_ctx)
                                 if slegal
                                     reg2 = active_reg(foundv, job.world)
@@ -7423,6 +7744,44 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                                 end
                                 push!(todo, user)
                                 continue
+                            end
+                            if haskey(called.function_attributes, "enzyme_LocalReadOnlyOrThrow") ||
+                                    haskey(user.function_attributes, "enzyme_LocalReadOnlyOrThrow")
+                                empty!(sret_allocas)
+                                local_ro_safe = true
+                                for (idx, op) in enumerate(user.arguments)
+                                    is_sret_arg = _has_sret_write_attr(user.argument_attributes[idx]) ||
+                                        (idx <= length(called.parameters) && _has_sret_write_attr(called.parameter_attributes[idx]))
+                                    is_sret_arg || continue
+                                    base = strip_to_base_ptr(op)
+                                    if isa(base, LLVM.AllocaInst)
+                                        push!(sret_allocas, base)
+                                    elseif isa(base, LLVM.Argument)
+                                        caller = base.parent
+                                        pidx = findfirst(==(base), collect(caller.parameters))
+                                        if pidx === nothing || !_has_sret_write_attr(caller.parameter_attributes[pidx])
+                                            local_ro_safe = false
+                                            break
+                                        end
+                                    else
+                                        local_ro_safe = false
+                                        break
+                                    end
+                                end
+                                if local_ro_safe
+                                    push!(doneInst, user)
+                                    for base in sret_allocas
+                                        slegal, foundv, byref = abs_typeof(base, enzyme_ctx)
+                                        if !slegal || !(active_reg(foundv, job.world) in (ActiveState, AnyState))
+                                            push!(todo, base)
+                                        end
+                                    end
+                                    slegal, foundv, byref = abs_typeof(user, enzyme_ctx)
+                                    if !slegal || !(active_reg(foundv, job.world) in (ActiveState, AnyState))
+                                        push!(todo, user)
+                                    end
+                                    continue
+                                end
                             end
                             if !isempty(called.blocks) &&
                                     length(collect(called.uses)) == 1
@@ -7518,7 +7877,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                             cf = tmp.called_operand
                             if isa(cf, LLVM.Function)
                                 nm = cf.name
-                                if nm == "gpu_signal_exception" ||
+                                if nm == "gpu_exception_site" ||
+                                        nm == "gpu_signal_exception" ||
                                         nm == "gpu_report_exception" ||
                                         nm == "ijl_throw" ||
                                         nm == "jl_throw"
@@ -7572,27 +7932,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         mark_gpu_intrinsics!(primal_target, mod)
     end
 
+    injected = Set{String}()
     for (name, fnty) in state.fnsToInject
-        for (T, JT, pf) in
-            ((LLVM.DoubleType(), Float64, ""), (LLVM.FloatType(), Float32, "f"))
-            fname = String(name) * pf
-            if haskey(mod.functions, fname)
-                funcspec = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, fnty, Tuple{JT}, job.world)
-                llvmf = nested_codegen!(mode, mod, funcspec)
-
-                llvmf = llvmf.name
-
-                # Link deferred modules generated by fnsToInject
-                for otherMod in enzyme_ctx.modules_to_link
-                    link_split_existing!(mod, otherMod)
-                end
-                empty!(enzyme_ctx.modules_to_link)
-
-                llvmf = mod.functions[llvmf]
-
-                push!(llvmf.function_attributes, StringAttribute("implements", fname))
-            end
-        end
+        inject_fn_implementation!(injected, name, fnty, 1, mode, mod, job.world, enzyme_ctx)
+    end
+    for (name, (fnty, arity)) in known_fn_implementations
+        inject_fn_implementation!(injected, name, fnty, arity, mode, mod, job.world, enzyme_ctx)
     end
 
     API.EnzymeReplaceFunctionImplementation(mod)
@@ -7714,7 +8059,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         nothing
     end
-    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations)
+    return mod, (; adjointf, augmented_primalf, entry, compiled = meta.compiled, TapeType, edges, value_table, relocations, activity_deps = enzyme_ctx.activity_deps)
 end
 
 # Compiler result
@@ -7723,6 +8068,9 @@ struct CompileResult{AT, PT}
     primal::PT
     TapeType::Type
     edges::Vector{Any}
+    # The hook calls the activity results of the compilation depend on, for
+    # `add_activity_edges!`: they also tell the worlds the result holds in.
+    activity_deps::Vector{Any}
 end
 
 @inline (thunk::PrimalErrorThunk{PT, FA, RT, TT, Width, ReturnPrimal})(
@@ -7850,7 +8198,7 @@ include("typeutils/recursive_add.jl")
         )
     else
         error(
-            "Active return values with automatic pullback (differential return value) deduction only supported for floating-like values and not type $T. If mutable memory, please use Duplicated. Otherwise, you can explicitly specify a pullback by using split mode, e.g. autodiff_thunk(ReverseSplitWithPrimal, ...)",
+            lazy"Active return values with automatic pullback (differential return value) deduction only supported for floating-like values and not type $T. If mutable memory, please use Duplicated. Otherwise, you can explicitly specify a pullback by using split mode, e.g. autodiff_thunk(ReverseSplitWithPrimal, ...)",
         )
     end
 end
@@ -7860,17 +8208,21 @@ end
 const DumpLLVMCall = Ref(false)
 
 @generated function enzyme_call(
-        ::Val{RawCall},
+        ::Val{_RawCall},
         fptr::PT,
         ::Type{CC},
-        ::Val{width},
-        ::Val{returnPrimal},
+        ::Val{_width},
+        ::Val{_returnPrimal},
         tt::Type{T},
         rt::Type{RT},
         fn,
         ::Type{TapeType},
         args::Vararg{Any, N},
-    ) where {RawCall, PT, T, RT, TapeType, N, CC, width, returnPrimal}
+    ) where {_RawCall, PT, T, RT, TapeType, N, CC, _width, _returnPrimal}
+    RawCall = _RawCall::Bool
+    width = _width::Int
+    returnPrimal = _returnPrimal::Bool
+    args = args::Tuple
     FA = fn_type(CC)
     F = eltype(FA)
     is_forward =
@@ -7879,10 +8231,10 @@ const DumpLLVMCall = Ref(false)
     is_split = CC <: AdjointThunk || CC <: AugmentedForwardThunk
     needs_tape = CC <: AdjointThunk
 
-    argtt = tt.parameters[1]
-    rettype = rt.parameters[1]
-    argtypes = DataType[argtt.parameters...]
-    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:N]
+    argtt = (tt.parameters::Core.SimpleVector)[1]
+    rettype = (rt.parameters::Core.SimpleVector)[1]
+    argtypes = DataType[(argtt.parameters::Core.SimpleVector)...]
+    argexprs = Union{Expr, Symbol}[:(args[$i]) for i in 1:(N::Int)]
 
     if false && CC <: PrimalErrorThunk
         primargs = [
@@ -7947,7 +8299,9 @@ const DumpLLVMCall = Ref(false)
         # only a genuinely mismatched call is rejected.
         mismatched = false
         narrowable = true
-        for (expected, found) in zip(argtys, (fn, args...))
+        for i in 1:length(argtys)
+            expected = argtys[i]
+            found = i == 1 ? fn : args[i - 1]
             if !(found <: expected)
                 mismatched = true
                 if !(expected <: found)
@@ -7983,7 +8337,7 @@ const DumpLLVMCall = Ref(false)
                 eltype(rettype) === DataType
         )
         rrt = eltype(rettype)
-        error("Return type `$rrt` not marked Const, but is ghost or const type.")
+        error(lazy"Return type `$rrt` not marked Const, but is ghost or const type.")
     end
 
     needs_rooting = false
@@ -8145,7 +8499,7 @@ const DumpLLVMCall = Ref(false)
             end
             push!(ccexprs, argexpr)
         else
-            error("calling convention should be annotated, got $T")
+            error(lazy"calling convention should be annotated, got $T")
         end
     end
 
@@ -8187,6 +8541,12 @@ const DumpLLVMCall = Ref(false)
         i += 1
     end
 
+    # The library symbols an AOT thunk calls through slots, as `cglobal` takes them.
+    aot_symbols = Tuple{Symbol, String}[]
+    # The Julia values of an AOT thunk that Julia binds to its slots (see `bound_aot_values!`).
+    aot_globals = nothing
+
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8245,11 +8605,7 @@ const DumpLLVMCall = Ref(false)
                 push!(sret_types, Nothing)
             elseif rettype <: Const
             else
-                msg = sprint() do io
-                    println(io, "rettype=", rettype)
-                    println(io, "CC=", CC)
-                end
-                throw(AssertionError(msg))
+                throw(AssertionError(lazy"rettype=$rettype\nCC=$CC\n"))
             end
         end
 
@@ -8270,7 +8626,7 @@ const DumpLLVMCall = Ref(false)
         T_void = convert(LLVMType, Nothing)
 
         combinedReturn =
-            (CC <: PrimalErrorThunk && eltype(rettype) == Union{}) ? Union{} :
+            (CC <: PrimalErrorThunk && eltype(rettype) === Union{}) ? Union{} :
             Tuple{sret_types...}
         if any(
                 any_jltypes(convert(LLVM.LLVMType, T; allow_boxed = true)) for T in sret_types
@@ -8290,9 +8646,27 @@ const DumpLLVMCall = Ref(false)
 
         # With `InlineABI` the code of the thunk is linked in below, and Julia inlines it into
         # the caller. That code needs a pgcstack, so take the one of the caller as an argument.
-        inline_abi = isghosttype(PT) || Core.Compiler.isconstType(PT)
+        inline_abi = PT <: InlineThunk || isghosttype(PT) || Core.Compiler.isconstType(PT)
+        # The slots of an AOT thunk (see `prepare_aot_inline_values!`) that are filled from a
+        # trailing argument each: the Julia values that the thunk holds, then its library
+        # symbols.
+        aot_slot_names = String[]
         if inline_abi
             pushfirst!(llvmtys, convert(LLVMType, Ptr{Cvoid}))
+            submod_sym, subname_sym, n_aot_vals = inline_thunk_params(PT)::Tuple{Symbol, Symbol, Int}
+            # TODO, consider optimization
+            # However, julia will optimize after this, so no need
+            submod = parse(LLVM.Module, String(submod_sym))
+            for k in 1:n_aot_vals
+                push!(llvmtys, T_prjlvalue)
+                push!(aot_slot_names, aot_value_slot_name(k))
+            end
+            aot_globals = bound_aot_values!(submod, submod_sym, subname_sym)
+            for (slot_name, fname, lib) in aot_symbol_slots(submod)
+                push!(llvmtys, convert(LLVMType, Ptr{Cvoid}))
+                push!(aot_slot_names, slot_name)
+                push!(aot_symbols, (fname, lib))
+            end
         else
             pushfirst!(llvmtys, convert(LLVMType, PT))
         end
@@ -8314,9 +8688,13 @@ const DumpLLVMCall = Ref(false)
             position!(builder, LLVM.at_end(entry))
             callparams = collect(LLVM.Value, llvm_f.parameters)
 
+            aot_slot_args = LLVM.Value[]
             if inline_abi
                 # The pgcstack, which `use_gcstack_arg!` hands to the code of the thunk.
                 pgcstack = popfirst!(callparams)
+                first_aot = length(callparams) - length(aot_slot_names) + 1
+                append!(aot_slot_args, @view callparams[first_aot:end])
+                resize!(callparams, first_aot - 1)
             else
                 lfn = popfirst!(callparams)
             end
@@ -8345,7 +8723,7 @@ const DumpLLVMCall = Ref(false)
             if needs_tape && !(isghostty(TapeType) || Core.Compiler.isconstType(TapeType))
                 tape = callparams[end]
                 if TapeType <: EnzymeTapeToLoad
-                    llty = Compiler.from_tape_type(eltype(TapeType))
+                    llty = Compiler.from_tape_type(eltype(TapeType))::LLVM.LLVMType
 
                     arg_roots = inline_roots_type(llty)
                     if needs_rooting && arg_roots != 0
@@ -8362,13 +8740,19 @@ const DumpLLVMCall = Ref(false)
                     callparams[end] = tape
 
                 else
-                    llty = Compiler.from_tape_type(TapeType)
+                    llty = Compiler.from_tape_type(TapeType)::LLVM.LLVMType
                     arg_roots = inline_roots_type(llty)
                     if needs_rooting && arg_roots != 0
                         tape = callparams[end - 1]
                     end
                     if tape.value_type != llty
-                        throw(AssertionError("Mismatched Tape type, expected $(string(tape.value_type)) found $(string(llty)) from $TapeType arg_roots=$arg_roots"))
+                        vt_str = string(tape.value_type)
+                        llty_str = string(llty)
+                        throw(
+                            AssertionError(
+                                lazy"Mismatched Tape type, expected $vt_str found $llty_str from $TapeType arg_roots=$arg_roots",
+                            ),
+                        )
                     end
                 end
             end
@@ -8380,11 +8764,7 @@ const DumpLLVMCall = Ref(false)
                 )
                 lfn = inttoptr!(builder, lfn, LLVM.PointerType(FT))
             else
-                val_inner(::Type{Val{V}}) where {V} = V
-                submod, subname = val_inner(PT)
-                # TODO, consider optimization
-                # However, julia will optimize after this, so no need
-                submod = parse(LLVM.Module, String(submod))
+                subname_str = String(subname_sym)
                 # Julia's llvmcall links this module as is into every caller, so any external
                 # definition in it (e.g. the `ccalllib_*` library handle cache that Julia's
                 # codegen emits for a `ccall`) would be defined once per caller, and the JIT
@@ -8392,13 +8772,13 @@ const DumpLLVMCall = Ref(false)
                 # definitions can be local to the caller.
                 for gv in Iterators.flatten((submod.globals, submod.functions))
                     LLVM.isdeclaration(gv) && continue
-                    gv.name == String(subname) && continue
+                    gv.name == subname_str && continue
                     if !(gv.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage))
                         gv.linkage = LLVM.API.LLVMInternalLinkage
                     end
                 end
                 LLVM.link!(mod, submod)
-                lfn = mod.functions[String(subname)]
+                lfn = mod.functions[subname_str]
                 # Only this function calls the thunk, so the inliner can drop it afterwards.
                 lfn.linkage = LLVM.Linkage.Internal
                 FT = lfn.function_type
@@ -8429,6 +8809,7 @@ const DumpLLVMCall = Ref(false)
             # Without `InlineABI` this function needs no pgcstack, since the thunk gets its own.
             if inline_abi
                 use_gcstack_arg!(llvm_f, pgcstack)
+                bind_aot_slots!(mod, llvm_f, aot_slot_names, aot_slot_args)
             end
 
             Enzyme.Compiler.JIT.prepare!(mod)
@@ -8436,7 +8817,7 @@ const DumpLLVMCall = Ref(false)
                 API.EnzymeDumpModuleRef(mod.ref)
             end
 
-            ir = string(mod)
+            ir = convert(Vector{UInt8}, mod)
             fn = llvm_f.name
             (ir, fn, combinedReturn)
         end
@@ -8448,7 +8829,7 @@ const DumpLLVMCall = Ref(false)
     @assert length(types) == length(ccexprs)
 
 
-    if !(isghosttype(PT) || Core.Compiler.isconstType(PT))
+    if !(PT <: InlineThunk || isghosttype(PT) || Core.Compiler.isconstType(PT))
         return quote
             Base.@_inline_meta
             Base.llvmcall(
@@ -8460,14 +8841,29 @@ const DumpLLVMCall = Ref(false)
             )
         end
     else
+        # The values that an AOT thunk holds and its library symbols, which fill its slots.
+        # Julia fills the slots of the values that it is given along with the module.
+        _, _, n_aot_vals = inline_thunk_params(PT)::Tuple{Symbol, Symbol, Int}
+        slot_types = DataType[]
+        slot_exprs = Expr[]
+        for k in 1:n_aot_vals
+            push!(slot_types, Any)
+            push!(slot_exprs, :(Core.getfield(fptr.values, $k)))
+        end
+        llvmcall_mod = aot_globals === nothing ? :(($ir, $fn)) : :(($ir, $fn, $(QuoteNode(aot_globals))))
+        for (fname, lib) in aot_symbols
+            push!(slot_types, Ptr{Cvoid})
+            push!(slot_exprs, Expr(:call, :cglobal, isempty(lib) ? QuoteNode(fname) : Expr(:tuple, QuoteNode(fname), lib)))
+        end
         return quote
             Base.@_inline_meta
             Base.llvmcall(
-                ($ir, $fn),
+                $llvmcall_mod,
                 $combinedReturn,
-                Tuple{Ptr{Cvoid}, $(types...)},
+                Tuple{Ptr{Cvoid}, $(types...), $(slot_types...)},
                 current_pgcstack(),
                 $(ccexprs...),
+                $(slot_exprs...),
             )
         end
     end
@@ -8477,13 +8873,31 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String)
+function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any}, aot_values::Union{Nothing, Vector{Any}} = nothing)
     if job.config.params.ABI <: InlineABI
+        # Where Julia binds the values of an AOT thunk to its code, `enzyme_call` finds them by
+        # the module, which says which they are, and the thunk holds none.
+        if aot_values !== nothing && LLVMCALL_GLOBAL_SLOTS
+            mark_aot_value_slots!(mod, aot_values)
+        end
+        mod_sym = Symbol(mod)
+        adj_sym = Symbol(adjoint_name)
+        prim_sym = Symbol(primal_name)
+        if aot_values === nothing
+            return CompileResult(Val((mod_sym, adj_sym)), Val((mod_sym, prim_sym)), TapeType, edges, activity_deps)
+        end
+        vals = if LLVMCALL_GLOBAL_SLOTS
+            @lock aot_module_values_lock aot_module_values[mod_sym] = aot_values
+            ()
+        else
+            Tuple(aot_values)
+        end
         return CompileResult(
-            Val((Symbol(mod), Symbol(adjoint_name))),
-            Val((Symbol(mod), Symbol(primal_name))),
+            InlineThunk{mod_sym, adj_sym}(vals)::InlineThunk,
+            InlineThunk{mod_sym, prim_sym}(vals)::InlineThunk,
             TapeType,
-            edges
+            edges,
+            activity_deps
         )
     end
 
@@ -8515,20 +8929,22 @@ function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module
         end
     end
 
-    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges)
+    return CompileResult(adjoint_ptr, primal_ptr, TapeType, edges, activity_deps)
 end
 
 const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}, Union{Nothing, Vector{Any}}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
-    mod, meta = compile(:llvm, job)
-    adjointf, augmented_primalf = meta.adjointf, meta.augmented_primalf
+    mod_any, meta = compile(:llvm, job)
+    mod = mod_any::LLVM.Module
+    adjointf = meta.adjointf::LLVM.Function
+    augmented_primalf = meta.augmented_primalf::Union{LLVM.Function, Nothing}
     modern_write_barriers!(mod)
-    value_table = meta.value_table
+    value_table = meta.value_table::JuliaValueTable
 
 
     adjoint_name = adjointf.name
@@ -8540,6 +8956,10 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     end
 
     run!(ReinsertGCMarkerPass(), mod)
+
+    # An `InlineABI` thunk compiled while generating an image can end up in the image.
+    aot_inline = job.config.params.ABI <: InlineABI && generating_relocatable_output()
+    aot_values = nothing
 
     # Run post optimization pipeline
     prepost = if postopt
@@ -8564,8 +8984,13 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         end
         # The bitcode keeps its slots symbolic for a differentiation that imports it, which
         # takes `value_table` along; the code that runs gets the addresses, before it is
-        # optimized.
-        link_julia_values!(mod, meta)
+        # optimized. The code of an image gets them where it runs instead, through the
+        # arguments of its `Base.llvmcall`.
+        if aot_inline
+            aot_values = prepare_aot_inline_values!(mod, meta)
+        else
+            link_julia_values!(mod, meta)
+        end
         if job.config.params.ABI <: FFIABI || job.config.params.ABI <: NonGenABI
             if DumpPrePostOpt[]
                 API.EnzymeDumpModuleRef(mod.ref)
@@ -8581,13 +9006,27 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         end
         mstr
     else
-        link_julia_values!(mod, meta)
+        # The caller links `mod` into the module that it compiles, and takes `value_table`
+        # along (see `threadsfor_common`). That module can end up in an image: its Julia values
+        # then stay symbolic until it is done, those of `mod` among them.
+        generating_relocatable_output() || link_julia_values!(mod, meta)
         ""
     end
     # The module string above keeps the rule declarations symbolic for nested
     # differentiation; the compiled module binds them to their addresses.
     restore_native_invokes!(mod)
-    return (mod, meta.edges, adjoint_name, primal_name, meta.TapeType, prepost, value_table)
+    aot_inline && check_aot_inline_module(mod)
+    return (
+        mod,
+        meta.edges::Vector{Any},
+        adjoint_name,
+        primal_name,
+        meta.TapeType::Type,
+        prepost,
+        value_table,
+        flatten_activity_deps(meta.activity_deps::Base.IdSet{Any}),
+        aot_values,
+    )
 end
 
 const cache = Dict{UInt, CompileResult}()
@@ -8609,6 +9048,20 @@ end
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
 
+function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
+    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps, aot_values = _thunk(job)
+    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps, aot_values)
+    # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
+    LLVM.dispose(mod)
+    if obj.adjoint isa Ptr{Nothing}
+        autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
+    end
+    if obj.primal isa Ptr{Nothing} && primal_name isa String
+        autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
+    end
+    return obj
+end
+
 const cache_lock = ReentrantLock()
 @inline function cached_compilation(@nospecialize(job::CompilerJob))::CompileResult
     key = hash(job)
@@ -8618,16 +9071,7 @@ const cache_lock = ReentrantLock()
     return try
         obj = get(cache, key, nothing)
         if obj === nothing
-            mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table = _thunk(job)
-            obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost)
-            # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
-            LLVM.dispose(mod)
-            if obj.adjoint isa Ptr{Nothing}
-                autodiff_cache[obj.adjoint] = CachedThunk(adjoint_name, prepost, value_table)
-            end
-            if obj.primal isa Ptr{Nothing} && primal_name isa String
-                autodiff_cache[obj.primal] = CachedThunk(primal_name, prepost, value_table)
-            end
+            obj = invoke_compiler_world(_compile_and_link, job)::CompileResult
             cache[key] = obj
         end
         obj
@@ -8654,8 +9098,8 @@ This is meant for the end of precompilation and not for a live session. It hands
 thunks the JIT compiled and unroots the objects their code refers to by address, so a thunk
 still held anywhere is left pointing at objects that may now be collected.
 
-Caches filled by `__init__` rather than by compiling are left alone: they are rebuilt per
-session and so never reach an image.
+What `init_compiler!` and the `__init__` of `FFI` set up (the JIT, the symbol tables of `FFI`)
+is left alone: each process sets it up again, whatever an image carries.
 """
 function clear_caches!()
     # Thunks, held as the addresses the JIT gave them, and the objects rooted because those
@@ -8664,24 +9108,16 @@ function clear_caches!()
     empty!(autodiff_cache)
     empty!(Enzyme.tape_cache)
     empty!(Enzyme.captured_constants)
+    # The values of the modules compiled for an image, which this session alone looks up.
+    @lock aot_module_values_lock empty!(aot_module_values)
 
-    # Which rules apply, memoized against the world the methods were read in.
-    empty!(FRULE_CACHE)
-    empty!(RRULE_CACHE)
-    empty!(INACTIVE_CACHE)
-    empty!(ATTRIBUTE_PRESERVING_RULE_CACHE)
-    empty!(READONLY_RULE_CACHE)
-    empty!(NOALIAS_CACHE)
+    # Which rules apply, with the worlds of this session the answers hold in.
+    clear_rule_caches!()
     empty!(Interpreter.SigCache)
-    Interpreter.LastFwdWorld[] = Base.IdSet{Type}()
-    Interpreter.LastRevWorld[] = Base.IdSet{Type}()
-    Interpreter.LastInaWorld[] = Base.IdSet{Type}()
+    Base.@lock Interpreter.InterpreterLock empty!(Interpreter.LastRuleWorlds)
 
-    # Activity, and the world its `inactive_type` methods were last checked in. Left set, it
-    # tells a later session its own worlds need no check.
-    empty!(ActivityCache)
-    empty!(ActivityMethodCache)
-    ActivityWorldCache[] = 0
+    # Activity results, with the worlds of this session they hold in.
+    @lock ActivityCacheLock empty!(ActivityCache)
 
     # The library handles `ejlstr$` and `ejlptr$` symbols were resolved through.
     empty!(JIT.hnd_string_map)
@@ -8694,6 +9130,9 @@ function clear_caches!()
         empty!(GLOBAL_REV_CACHE.dict)
         empty!(GLOBAL_FWD_NATIVE_CACHE.dict)
         empty!(GLOBAL_REV_NATIVE_CACHE.dict)
+    end
+    @static if VERSION < v"1.12-"
+        @lock MayAllocateLock empty!(MayAllocateCache)
     end
     return nothing
 end
@@ -8729,6 +9168,27 @@ shadow-return ABI in `create_abi_wrapper` and `enzyme_call` asserts.
     end
 end
 
+"""
+    aot_abi(ABI) -> Type{<:ABI}
+
+The ABI a thunk requested with `ABI` is compiled under in this process.
+
+`FFIABI` calls the derivative through the address the JIT gave it, which is baked into the
+code of the caller. When generating an image, that address is dead where the image is loaded:
+in the binary of a system image (`--output-o --output-incremental=no`, including `juliac`
+with or without `--trim`), and in each process that loads the package image of a package
+that differentiates while it precompiles. `InlineABI` links the derivative into the caller's
+`Base.llvmcall` IR instead, so the AOT compiler emits it alongside the caller; it stands in
+for `FFIABI` while an image is generated, if the code can go into one (see
+`generating_relocatable_output`). Other ABIs are kept as requested.
+"""
+@inline function aot_abi(@nospecialize(ABI::Type))
+    if ABI <: FFIABI && generating_relocatable_output()
+        return InlineABI
+    end
+    return ABI
+end
+
 @inline function thunkbase(
         mi::Core.MethodInstance,
         World::Union{UInt, Nothing},
@@ -8744,8 +9204,11 @@ end
         ErrIfFuncWritten::Bool,
         RuntimeActivity::Bool,
         StrongZero::Bool,
-        edges::Union{Nothing, Vector{Any}}
+        edges::Union{Nothing, Vector{Any}},
+        activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
+    ensure_compiler_init!()
+    ABI = aot_abi(ABI)
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
@@ -8764,9 +9227,7 @@ end
         StrongZero
     ) #=abiwrap=#
     tmp_job = if World isa Nothing
-        jb = Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
-        check_activity_cache_invalidations(jb.world)
-        jb
+        Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false))
     else
         Compiler.CompilerJob(mi, CompilerConfig(target, params; kernel = false), World)
     end
@@ -8785,9 +9246,18 @@ end
         A
     end
 
-    if run_enzyme && !(A2 <: Const) && (World isa Nothing ? guaranteed_const(rrt) : guaranteed_const_nongen(rrt, World))
-        estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
-        return error(estr)
+    rrt_const = if !run_enzyme || A2 <: Const
+        false
+    elseif World isa Nothing
+        guaranteed_const(rrt)
+    else
+        # Not inside a compilation: the caller takes the edges of the answer.
+        rrt_activity = activity_result(rrt, World, 0x00)
+        activity_deps === nothing || union!(activity_deps, rrt_activity.deps)
+        rrt_activity.state == AnyState
+    end
+    if rrt_const
+        return error(lazy"Return type `$rrt` not marked Const, but type is guaranteed to be constant")
     end
 
     rt2 = if !run_enzyme
@@ -8835,6 +9305,7 @@ end
             push!(edges, e)
         end
     end
+    activity_deps === nothing || union!(activity_deps, compile_result.activity_deps)
     if !run_enzyme
         ErrT = PrimalErrorThunk{typeof(compile_result.adjoint), FA, rt2, TT, width, ReturnPrimal}
         if Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
@@ -8844,11 +9315,12 @@ end
         end
     elseif Mode == API.DEM_ReverseModePrimal || Mode == API.DEM_ReverseModeGradient
         TapeType = compile_result.TapeType
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         AugT = AugmentedForwardThunk{
             typeof(compile_result.primal),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
             TapeType,
@@ -8857,27 +9329,29 @@ end
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             TapeType,
         }
         return (AugT(compile_result.primal), AdjT(compile_result.adjoint))
     elseif Mode == API.DEM_ReverseModeCombined
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         CAdjT = CombinedAdjointThunk{
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
         }
         return CAdjT(compile_result.adjoint)
     elseif Mode == API.DEM_ForwardMode
+        argTT = Tuple{(params.TT.parameters::Core.SimpleVector)[2:end]...}
         FMT = ForwardModeThunk{
             typeof(compile_result.adjoint),
             FA,
             rt2,
-            Tuple{params.TT.parameters[2:end]...},
+            argTT,
             width,
             ReturnPrimal,
         }
@@ -8915,6 +9389,7 @@ end
         RuntimeActivity,
         StrongZero,
     }
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8966,11 +9441,11 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
 
     mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
 
-    check_activity_cache_invalidations(world)
-
     edges = Any[]
     add_edge!(edges, mi)
+    activity_deps = Base.IdSet{Any}()
 
+    ensure_compiler_init!()
     ts_ctx = JuliaContext()
     ctx = context(ts_ctx)
     activate(ctx)
@@ -8990,7 +9465,8 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             ErrIfFuncWritten,
             RuntimeActivity,
             StrongZero,
-            edges
+            edges,
+            activity_deps
         )
     finally
         deactivate(ctx)
@@ -9000,7 +9476,63 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
     code = Any[Core.Compiler.ReturnNode(result)]
     ci = create_fresh_codeinfo(thunk, source, world, slotnames, code)
 
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+    add_activity_edges!(edges, activity_deps, world, min_world, max_world)
+    ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
+    return ci
+end
 
+"""
+    bound_by_method_set!(sig, world, min_world, max_world)
+
+Narrow the worlds to those the set of methods matching `sig` in `world` holds in.
+"""
+function bound_by_method_set!(
+        @nospecialize(sig::Type), world::UInt,
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    min_world[] = max(min_world[], lo[])
+    max_world[] = min(max_world[], hi[])
+    return nothing
+end
+
+"""
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+
+Add the edges of code Enzyme compiled in `Mode` in `world`, and narrow the worlds to those
+the rule lookups hold in. The edges invalidate the code when a rule is added later; the
+bounds keep code compiled in an older world out of the worlds a rule was added or deleted
+in since.
+"""
+function add_compilation_edges!(
+        edges::Vector{Any}, Mode::API.CDerivativeMode, world::UInt,
+        min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt}
+    )
+    i = length(edges) + 1
+    add_compilation_edges!(edges, Mode)
+    while i <= length(edges)
+        # `add_edge!` pushes the signature and the method table, in an order that depends
+        # on the Julia version.
+        a = edges[i]
+        bound_by_method_set!((a isa Type ? a : edges[i + 1])::Type, world, min_world, max_world)
+        i += 2
+    end
+    return edges
+end
+
+"""
+    add_compilation_edges!(edges, Mode)
+
+Add the edges of code Enzyme compiled in `Mode`: the signatures of the rules. A method
+added to any of them changes what the compilation produces, so it has to invalidate code
+built from the compilation. The activity hooks are not among them: the code depends on
+the hook calls of the activity results its compilation used (`add_activity_edges!`).
+"""
+function add_compilation_edges!(edges::Vector{Any}, Mode::API.CDerivativeMode)
     if Mode == API.DEM_ForwardMode
         fwd_sig = Tuple{typeof(EnzymeRules.forward), <:EnzymeRules.FwdConfig, <:Enzyme.EnzymeCore.Annotation, Type{<:Enzyme.EnzymeCore.Annotation}, Vararg{Enzyme.EnzymeCore.Annotation}}
         add_edge!(edges, fwd_sig)
@@ -9018,13 +9550,10 @@ function thunk_generator(world::UInt, source::Union{Method, LineNumberNode}, @no
             Tuple{typeof(EnzymeRules.inactive_arg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.inactive_kwarg), Vararg{Any}},
             Tuple{typeof(EnzymeRules.noalias), Vararg{Any}},
-            Tuple{typeof(EnzymeRules.inactive_type), Type},
         )
         add_edge!(edges, gen_sig)
     end
-
-    ci.edges = edges
-    return ci
+    return edges
 end
 
 # The generated wrapper `thunk` is defined in src/late_generated.jl; see the note there.
@@ -9056,6 +9585,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
 
     mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
 
+    activity_deps = Base.IdSet{Any}()
+
     target = EnzymeTarget()
     rt2 = if A isa UnionAll
         rrt = primal_return_type_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world, mi)
@@ -9065,7 +9596,9 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
             rrt = Nothing
         end
 
-        if !(A <: Const) && guaranteed_const_nongen(rrt, world)
+        rrt_activity = activity_result(rrt, world, 0x00)
+        union!(activity_deps, rrt_activity.deps)
+        if !(A <: Const) && rrt_activity.state == AnyState
             estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
             return quote
                 error($estr)
@@ -9104,7 +9637,15 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     code = Any[Core.Compiler.ReturnNode(reinterpret(UInt, id))]
     ci = create_fresh_codeinfo(deferred_id_codegen, source, world, slotnames, code)
 
-    ci.edges = Any[mi]
+    # The job compiles later, with the compilation it is linked into, against the rules
+    # that hold here. The activity results that compilation uses are not known here: it
+    # runs in the world of the one it is linked into, and hands that one their dependencies
+    # (`compile_unhooked`).
+    edges = Any[mi]
+    add_compilation_edges!(edges, Mode, world, min_world, max_world)
+    add_activity_edges!(edges, activity_deps, world, min_world, max_world)
+    ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
 
     return ci
 end

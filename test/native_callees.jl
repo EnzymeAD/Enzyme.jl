@@ -82,6 +82,34 @@ function EnzymeRules.forward(config, ::Const{typeof(nc_kw_ruled)}, ::Type{<:Cons
 end
 nc_kw_user(x) = x * nc_kw(2; iters = 3)
 
+# A cheap derivative-free callee in a loop, whose arguments and result `jl_invoke` would
+# box: `length` of a `StepRange` is not inlined.
+function nc_length_loop(x::Vector{Float64}, r::StepRange{Int, Int})
+    acc = 0.0
+    for i in eachindex(x)
+        acc += x[i]^2 * length(r)
+    end
+    return acc
+end
+nc_length_loop_grad!(dx, x, r) = (autodiff(Reverse, nc_length_loop, Active, Duplicated(x, dx), Const(r)); nothing)
+
+# As `nc_branch`, for a callee that `jl_invoke` does not box anything for.
+@noinline function nc_sorted(idx::Vector{Int})
+    for i in 2:length(idx)
+        idx[i - 1] > idx[i] && return false
+    end
+    return true
+end
+nc_branch2(x, idx) = nc_sorted(idx) ? sum(x) : 2 * sum(x)
+
+# Allocates only on the path that throws.
+@noinline nc_throws(n::Int) = n < 0 ? throw(ArgumentError(string("negative: ", n))) : n + 1
+
+# Inferred with a vector type `eltype` throws for before Julia 1.14, which inference asks
+# the activity of (see `has_free_eltype`).
+@noinline nc_bounded(idx::Vector) = length(idx) > 3
+const NCBounded = Vector{T} where {Int32 <: T <: Union{Int32, Int64}}
+
 kwcall_methodinstance(f, nt, args...) =
     Enzyme.my_methodinstance(nothing, typeof(Core.kwcall), Tuple{nt, typeof(f), args...})
 
@@ -109,7 +137,9 @@ end
         nt = NamedTuple{(:iters,), Tuple{Int}}
         mi_kw = kwcall_methodinstance(nc_kw, nt, Int)
         mi_kw_ruled = kwcall_methodinstance(nc_kw_ruled, nt, Int)
-        @test Enzyme.Compiler.native_entry(interp, mi_kw) !== nothing
+        # Before Julia 1.12 the call would box the arguments and the result, and `nc_kw`
+        # does not allocate (see `may_allocate`). Nor does `nc_structure2`, but `nc_structure`.
+        @test (Enzyme.Compiler.native_entry(interp, mi_kw) !== nothing) == (VERSION >= v"1.12-")
         # A keyword call of a function with a rule is never derivative-free. On Julia 1.12
         # and later it is called natively as one with a rule, which the handlers apply.
         @test Enzyme.Compiler.native_edge(interp, mi_kw_ruled) === nothing
@@ -122,11 +152,44 @@ end
         @test autodiff(Reverse, nc_kw_user, Active, Active(2.0))[1][1] ≈ nc_kw(2; iters = 3)
 
         mi2 = Enzyme.my_methodinstance(nothing, typeof(nc_structure2), Tuple{Vector{Int}})
-        @test Enzyme.Compiler.native_entry(interp, mi2) !== nothing
+        @test (Enzyme.Compiler.native_entry(interp, mi2) !== nothing) == (VERSION >= v"1.12-")
         x = [1.0, 2.0, 3.0]
         dx = zero(x)
         autodiff(Reverse, nc_loss2, Active, Duplicated(x, dx))
         @test dx ≈ 2 .* x
+
+        mi1 = Enzyme.my_methodinstance(nothing, typeof(nc_structure), Tuple{Int})
+        @test Enzyme.Compiler.native_entry(interp, mi1) !== nothing
+        mi_throws = Enzyme.my_methodinstance(nothing, typeof(nc_throws), Tuple{Int})
+        @test (Enzyme.Compiler.native_entry(interp, mi_throws) !== nothing) == (VERSION >= v"1.12-")
+
+        mi_length = Enzyme.my_methodinstance(nothing, typeof(length), Tuple{StepRange{Int, Int}})
+        @static if VERSION < v"1.12-"
+            @test Enzyme.Compiler.native_entry(interp, mi_length) === nothing
+            for T in (Int, StepRange{Int, Int}, Tuple{Int}, Union{Nothing, Int}, NCStructure)
+                @test Enzyme.Compiler.invoke_boxes(T)
+            end
+            for T in (Bool, Nothing, Union{}, Any, Vector{Int}, Type{Int}, Symbol, typeof(length))
+                @test !Enzyme.Compiler.invoke_boxes(T)
+            end
+        end
+        x = ones(1024)
+        dx = zero(x)
+        nc_length_loop_grad!(dx, x, 1:2:1023)
+        @test dx == fill(1024.0, 1024)
+        @test (@allocated nc_length_loop_grad!(dx, x, 1:2:1023)) == 0
+
+        mi_sorted = Enzyme.my_methodinstance(nothing, typeof(nc_sorted), Tuple{Vector{Int}})
+        @test Enzyme.Compiler.native_entry(interp, mi_sorted) !== nothing
+        for (idx, d) in (([1, 2, 3], 1.0), ([2, 1, 3], 2.0))
+            x = ones(144)
+            dx = zero(x)
+            autodiff(Reverse, nc_branch2, Active, Duplicated(x, dx), Const(idx))
+            @test dx == fill(d, 144)
+        end
+
+        mi_bounded = Enzyme.my_methodinstance(nothing, typeof(nc_bounded), Tuple{NCBounded})
+        @test Enzyme.Compiler.native_entry(interp, mi_bounded) === nothing
 
         mi_zero = Enzyme.my_methodinstance(nothing, typeof(Enzyme.zerosetfn), Tuple{Vector{Float64}, Int})
         GPUCompiler = Enzyme.Compiler.GPUCompiler
@@ -145,8 +208,8 @@ end
             native_cache = Enzyme.Compiler.enzyme_ci_cache(mode, true)
             cache = Enzyme.Compiler.enzyme_ci_cache(mode, false)
             @test native_cache !== cache
-            mi_loss = Enzyme.my_methodinstance(nothing, typeof(nc_loss), Tuple{Vector{Float64}})
-            mi_callee = Enzyme.my_methodinstance(nothing, typeof(nc_structure), Tuple{Int})
+            mi_loss = Enzyme.my_methodinstance(nothing, typeof(nc_branch2), Tuple{Vector{Float64}, Vector{Int}})
+            mi_callee = Enzyme.my_methodinstance(nothing, typeof(nc_sorted), Tuple{Vector{Int}})
             @test CC.get(CC.WorldView(native_cache, world, world), mi_loss, nothing) !== nothing
             @test CC.get(CC.WorldView(native_cache, world, world), mi_callee, nothing) === nothing
             interp = Enzyme.Compiler.Interpreter.EnzymeInterpreter(cache, nothing, world, mode, true; native_callees = false)

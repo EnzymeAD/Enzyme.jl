@@ -33,7 +33,7 @@ function julia_activity_rule(f::LLVM.Function, method_table)
     kwarg_inactive = false
 
     if isKWCallSignature(mi.specTypes)
-        if EnzymeRules.is_inactive_kwarg_from_sig(Interpreter.simplify_kw(mi.specTypes); world, method_table)
+        if cached_is_inactive_kwarg(Interpreter.simplify_kw(mi.specTypes), world, method_table)
             kwarg_inactive = true
         end
     end
@@ -42,7 +42,7 @@ function julia_activity_rule(f::LLVM.Function, method_table)
     return if !Enzyme.Compiler.no_type_setting(mi.specTypes; world)[1]
         any_active = false
         for arg in jlargs
-            if arg.cc == GPUCompiler.GHOST || arg.cc == RemovedParam
+            if arg.cc === GPUCompiler.GHOST || arg.cc === RemovedParam
                 continue
             end
 

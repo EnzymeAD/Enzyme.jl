@@ -9,6 +9,38 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ## Unreleased
 
+### Changed
+
+- On Julia 1.13.6 and later 1.13 releases, a derivative that Julia compiles into an image (a package image, or a program compiled by `juliac`) no longer stores the Julia values it refers to into globals each time it is called: Julia binds them to the code when it compiles it, and the thunk of the derivative no longer holds them. A program compiled with `--trim` is smaller, since its image no longer holds the LLVM IR of its derivatives. A thunk from `autodiff_thunk` that a package creates while it precompiles has to be called there as well: called first by a process that loads the package image, it throws an error that says so.
+- Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
+
+### Fixed
+
+- Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
+
+
+## v0.13.224 - 2026-12-16
+
+### Added
+
+- Native derivatives for BLAS `trmv`, `trmm` and `trsm` in forward mode (real and complex) and for `trsm` in reverse mode (real), from Enzyme_jll. Enzyme no longer replaces these calls with the fallback implementation, which gave warnings and failed in forward mode, for example for `BLAS.trmm!`, `Matrix(::Cholesky)`, `UpperTriangular(u) * x` and `c / UpperTriangular(u)` [#4262].
+
+### Changed
+
+- The minimum version of Enzyme_jll is 0.0.317. This adds derivatives for `trsv`, `potrs` and blocked `potrf`, and fixes the "Illegal replace ficticious phi" error on Julia 1.10 and 1.11 [#4257], [#4285].
+
+### Fixed
+
+- Since Enzyme_jll 0.0.315: reverse-mode `getfield` with a field name known only at run time gave "type Nothing has no field" when no field can be active. Enzyme no longer emits the reverse call in this case. Also, the gradient of an active field read from an object that is overwritten later was silently lost [#4266], [#4283].
+- An `orIn` assertion failure in type analysis for containers of abstract integer types, for example `Vector{Integer}`. Only primitive `Integer` and `Enum` types now get the integer type, and Enzyme looks at the fields of other subtypes, for example `BigInt` [#4280].
+- With a package loaded after Enzyme, for example CUDA, the activity analysis called `eltype` in the world that Enzyme was loaded in. `CuPtr{Nothing}` was then not constant, and `remake_zero!` replaced the device pointer of a `CuArray` [#3806], [#4265].
+- Julia 1.14: "Symbols not found: [ llvm.enzyme.lifetime_start ]" when a function calls a non-inlined function that returns a struct with GC roots through an sret [#4267].
+- The reverse rule for `ldiv!` with a triangular matrix cached `Y` before the primal call and checked the wrong argument for overwrites, and ignored runtime activity [#4270].
+- The forward rule for `ldiv!` with a `Cholesky` factorization ignored runtime activity and used the `uplo` of the shadow instead of the primal [#4268]. It also threw a `MethodError` for the default return activity (`DuplicatedNoNeed`) [#4264].
+- A spurious `EnzymeRuntimeActivityError` for `Core.apply_type` through dynamic dispatch, for example from splatting. `Core.TypeofVararg` and `TypeVar` are now inactive [#4247].
+- A segmentation fault in the GC for a `Core.SimpleVector` whose allocation is differentiated: Enzyme wrote `nothing` into its length field. On Julia 1.13.4 and later its length was also left uninitialized [#4246].
+- `make_zero` of a `Core.SimpleVector` returned a one-element `svec`, which gave an `AssertionError` for splatted `SimpleVector`s, for example in `hasmethod` [#4244], [#4245].
+
 
 ## v0.13.223 - 2026-12-14
 
@@ -94,6 +126,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 [#3344]: https://github.com/EnzymeAD/Enzyme.jl/issues/3344
 [#3765]: https://github.com/EnzymeAD/Enzyme.jl/issues/3765
+[#3806]: https://github.com/EnzymeAD/Enzyme.jl/issues/3806
 [#4048]: https://github.com/EnzymeAD/Enzyme.jl/issues/4048
 [#4050]: https://github.com/EnzymeAD/Enzyme.jl/issues/4050
 [#4069]: https://github.com/EnzymeAD/Enzyme.jl/issues/4069
@@ -118,6 +151,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4144]: https://github.com/EnzymeAD/Enzyme.jl/issues/4144
 [#4150]: https://github.com/EnzymeAD/Enzyme.jl/issues/4150
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
+[#4154]: https://github.com/EnzymeAD/Enzyme.jl/issues/4154
 [#4156]: https://github.com/EnzymeAD/Enzyme.jl/issues/4156
 [#4157]: https://github.com/EnzymeAD/Enzyme.jl/issues/4157
 [#4164]: https://github.com/EnzymeAD/Enzyme.jl/issues/4164
@@ -146,3 +180,19 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4232]: https://github.com/EnzymeAD/Enzyme.jl/issues/4232
 [#4233]: https://github.com/EnzymeAD/Enzyme.jl/issues/4233
 [#4234]: https://github.com/EnzymeAD/Enzyme.jl/issues/4234
+[#4244]: https://github.com/EnzymeAD/Enzyme.jl/issues/4244
+[#4245]: https://github.com/EnzymeAD/Enzyme.jl/issues/4245
+[#4246]: https://github.com/EnzymeAD/Enzyme.jl/issues/4246
+[#4247]: https://github.com/EnzymeAD/Enzyme.jl/issues/4247
+[#4257]: https://github.com/EnzymeAD/Enzyme.jl/issues/4257
+[#4262]: https://github.com/EnzymeAD/Enzyme.jl/issues/4262
+[#4264]: https://github.com/EnzymeAD/Enzyme.jl/issues/4264
+[#4265]: https://github.com/EnzymeAD/Enzyme.jl/issues/4265
+[#4266]: https://github.com/EnzymeAD/Enzyme.jl/issues/4266
+[#4267]: https://github.com/EnzymeAD/Enzyme.jl/issues/4267
+[#4268]: https://github.com/EnzymeAD/Enzyme.jl/issues/4268
+[#4270]: https://github.com/EnzymeAD/Enzyme.jl/issues/4270
+[#4280]: https://github.com/EnzymeAD/Enzyme.jl/issues/4280
+[#4283]: https://github.com/EnzymeAD/Enzyme.jl/issues/4283
+[#4285]: https://github.com/EnzymeAD/Enzyme.jl/issues/4285
+[#4292]: https://github.com/EnzymeAD/Enzyme.jl/issues/4292

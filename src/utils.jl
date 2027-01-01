@@ -142,7 +142,7 @@ function setup_global(
 
     if k === nothing
         # The value goes in the table of the compilation the module belongs to.
-        enzyme_ctx === nothing && throw(AssertionError("Inserting the Julia value $val needs the context of the compilation"))
+        enzyme_ctx === nothing && throw(AssertionError(lazy"Inserting the Julia value $val needs the context of the compilation"))
         k = insert_julia_value!(enzyme_ctx, val)
     end
 
@@ -225,7 +225,7 @@ export unsafe_to_llvm, unsafe_nothing_to_llvm
 
 function makeInstanceOf(B::LLVM.IRBuilder, @nospecialize(T::Type))
     if !Core.Compiler.isconstType(T)
-        throw(AssertionError("Tried to make instance of non constant type $T"))
+        throw(AssertionError(lazy"Tried to make instance of non constant type $T"))
     end
     @assert T <: Type
     return unsafe_to_llvm(B, T.parameters[1])
@@ -351,7 +351,7 @@ function create_fresh_codeinfo(fn, source, world, slotnames, code)
     end
 
     ci.code = code
-    ci.ssaflags = UInt8[0x00 for i in 1:length(code)]   # Julia's native compilation pipeline (and its verifier) expects `ssaflags` to be the same length as `code`
+    ci.ssaflags = zeros(eltype(fieldtype(Core.CodeInfo, :ssaflags)), length(code))   # Julia's native compilation pipeline (and its verifier) expects `ssaflags` to be the same length as `code`
     @static if isdefined(Core, :DebugInfo)
     else
         for _ in 1:length(code)
@@ -379,6 +379,71 @@ end
 function add_edge!(edges::Vector{Any}, mi::Core.MethodInstance)
     push!(edges, mi)
     return edges
+end
+
+"""
+    add_method_set_edge!(edges, sig, world, min_world, max_world)
+
+Add the edge for code that depends on the set of methods that match `sig` in `world`: a
+method defined later that matches `sig` invalidates the code.
+
+An edge only catches methods defined after the code is cached. When `world` is not the
+newest one, the set may already have changed in a later world, so `min_world` and
+`max_world` are narrowed to the worlds the set holds in; the caller bounds the code it
+returns with them (see [`bound_worlds!`](@ref)).
+
+Since Julia 1.12 the edge also lists the methods, which is what Julia verifies against the
+loaded methods when a package image loads (it does not verify an edge on a bare signature).
+"""
+function add_method_set_edge!(edges::Vector{Any}, @nospecialize(sig::Type), world::UInt, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    matches = Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    min_world[] = max(min_world[], lo[])
+    max_world[] = min(max_world[], hi[])
+    add_edge!(edges, sig)
+    @static if VERSION >= v"1.12-"
+        if matches isa Vector
+            push!(edges, length(matches))
+            push!(edges, sig)
+            for match in matches
+                push!(edges, (match::Core.MethodMatch).method)
+            end
+        end
+    end
+    return edges
+end
+
+"""
+    bound_worlds!(ci, min_world, max_world)
+
+Narrow the worlds the generated code `ci` is valid in to `min_world:max_world`, the worlds
+the lookups it was built from hold in (see [`add_method_set_edge!`](@ref)).
+"""
+function bound_worlds!(ci::Core.CodeInfo, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    ci.min_world = max(ci.min_world, min_world[])
+    ci.max_world = min(ci.max_world, max_world[])
+    return ci
+end
+
+"""
+    lower_generated_body(mod, stub, world, source, ex)
+
+Lower the expression `ex` a generator built into the `Core.CodeInfo` the generator
+returns, so that the generator can set the `CodeInfo`'s edges. The `stub` names the slots
+(`Core.GeneratedFunctionStub(identity, slotnames, Core.svec())`); `ex` must not refer to
+static parameters, the generator interpolates their values instead.
+
+Since Julia 1.12 the stub lowers the expression itself. Before, the runtime lowered the
+expression after the generator returned, which is too late to set edges.
+"""
+function lower_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ex))
+    @static if VERSION >= v"1.12-"
+        return stub(world, source, ex)::Core.CodeInfo
+    else
+        lam = stub(world, source, ex)
+        return ccall(:jl_expand_and_resolve, Any, (Any, Any, Any), lam, mod, Core.svec())::Core.CodeInfo
+    end
 end
 
 @inline function my_methodinstance(@nospecialize(method_table::Union{Core.Compiler.MethodTableView, Nothing}), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, min_world::Union{Nothing, Base.RefValue{UInt}} = nothing, max_world::Union{Nothing, Base.RefValue{UInt}} = nothing)::Union{Core.MethodInstance, Nothing}
@@ -510,7 +575,7 @@ export my_methodinstance
             sum = 0
             idx = 1
             while idx < i
-                sum += sizeof(tys[idx])
+                sum += Core.sizeof(tys[idx])
                 idx += 1
             end
             return sum
@@ -557,6 +622,31 @@ export typed_fieldtype
 export typed_fieldcount
 export typed_fieldoffset
 
+# Format cold diagnostic strings in an explicit `world` (or the caller's TLS world when
+# `world === nothing`) so cold error/debug paths neither record static backedges on
+# `Base.show(::IO, ::Type)` / `Base.show_backtrace` nor escape the compilation world.
+# Uses `Core._call_in_world_total` inside `@generated` pure contexts where
+# `Base.invoke_in_world` does not switch worlds.
+@inline function _call_in_world(world::UInt, f, args...)
+    return if ccall(:jl_is_in_pure_context, Bool, ())
+        Core._call_in_world_total(world, f, args...)
+    else
+        Base.invoke_in_world(world, f, args...)
+    end
+end
+# Invoke `f(args...)` in the caller's current TLS world without recording a static
+# backedge from the caller to `f`. Unlike `_call_in_world`, this never switches
+# worlds, so `Base.invoke_in_world` is valid in generated-function pure contexts too.
+@inline _invoke_current_world(f, args...) =
+    Base.invoke_in_world(ccall(:jl_get_tls_world_age, UInt, ()), f, args...)
+
+@inline _resolve_world(world::UInt)::UInt = world
+@inline _resolve_world(::Nothing)::UInt = ccall(:jl_get_tls_world_age, UInt, ())
+@noinline _safe_string(world::Union{UInt, Nothing}, @nospecialize(x))::String =
+    _call_in_world(_resolve_world(world), string, x)::String
+@noinline _safe_show_backtrace(world::Union{UInt, Nothing}, @nospecialize(bt))::String =
+    _call_in_world(_resolve_world(world), sprint, Base.Fix2(Base.show_backtrace, bt))::String
+
 # returns the inner type of an sret/enzyme_sret/enzyme_sret_v
 function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruction} = nothing, throw_error = true)::Union{Nothing, LLVM.LLVMType}
 
@@ -569,15 +659,16 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     enzymejl_parmtype = nothing
 
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == sretkind
+        if attr isa LLVM.TypeAttribute && attr.kind == sretkind
             res = attr.value
             if !LLVM.isopaque(vt)
                 @assert vt.element_type == res
             end
             return res::LLVM.LLVMType
         end
+
+        attr isa LLVM.StringAttribute || continue
+        ekind = attr.kind
 
         if ekind == "enzymejl_sret_union_bytes"
             nbytes = parse(Int, attr.value)
@@ -625,7 +716,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
         end
     end
 
-    if enzymejl_parmtype_ref == GPUCompiler.BITS_REF && enzymejl_parmtype !== nothing
+    if enzymejl_parmtype_ref === GPUCompiler.BITS_REF && enzymejl_parmtype !== nothing
         res = convert(LLVM.LLVMType, enzymejl_parmtype)
         if !LLVM.isopaque(vt)
             @assert vt.element_type == res
@@ -644,7 +735,7 @@ function sret_ty(fn::LLVM.Function, idx::Int, btval::Union{Nothing, LLVM.Instruc
     ) #=error=#
     world = enzyme_world_if_active()
 
-    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$enzymejl_parmtype enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
+    msg = "Function requesting sret type was not an sret\n\nidx=$idx\nenzymejl_parmtype=$(_safe_string(world, enzymejl_parmtype)) enzymejl_parmtype_ref=$enzymejl_parmtype_ref\n"
     ir = string(fn)
     bt = nothing
     if btval !== nothing
@@ -661,9 +752,8 @@ export sret_ty
 
 function get_rooted_typ(fn::LLVM.Function, idx::Int)::LLVM.LLVMType
     for attr in collect(fn.parameter_attributes[idx])
-        ekind = attr.kind
-
-        if ekind == "enzymejl_rooted_typ"
+        attr isa LLVM.StringAttribute || continue
+        if attr.kind == "enzymejl_rooted_typ"
             ptr = reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
             return Base.unsafe_pointer_to_objref(ptr)
         end

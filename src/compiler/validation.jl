@@ -4,13 +4,16 @@ using Libdl
 
 module FFI
     using LLVM
+    import ...ProcessOnce, ...has_codegen
     module BLASSupport
         # TODO: LAPACK handling
         using LinearAlgebra
         using ObjectFile
         using Libdl
-        function __init__()
-            return global blas_handle = Libdl.dlopen(BLAS.libblastrampoline)
+        const blas_handle = Ref{Ptr{Cvoid}}(C_NULL)
+        function init!()
+            blas_handle[] = Libdl.dlopen(BLAS.libblastrampoline)
+            return nothing
         end
         function get_blas_symbols()
             symbols = BLAS.get_config().exported_symbols
@@ -21,13 +24,15 @@ module FFI
         end
 
         function lookup_blas_symbol(name::String)
-            return Libdl.dlsym(blas_handle::Ptr{Cvoid}, name; throw_error = false)
+            return Libdl.dlsym(blas_handle[], name; throw_error = false)
         end
     end
 
     const ptr_map = Dict{Ptr{Cvoid}, String}()
 
-    function __init__()
+    function init!()
+        BLASSupport.init!()
+        empty!(ptr_map)
         known_names = (
             "jl_alloc_array_1d",
             "jl_alloc_array_2d",
@@ -132,7 +137,18 @@ module FFI
                 ptr_map[ptr] = sym
             end
         end
-        return
+        return nothing
+    end
+
+    const init = ProcessOnce(init!)
+
+    # `__init__` does not run while a system image is generated: the compiler fills the
+    # tables on its first use then (`Compiler.ensure_compiler_init!`).
+    @inline ensure_init!() = init()
+
+    function __init__()
+        has_codegen() && init()
+        return nothing
     end
 
     function memoize!(ptr::Ptr{Cvoid}, fn::String)::String
@@ -312,10 +328,22 @@ end
 
 function check_ir(interp, @nospecialize(job::CompilerJob), mod::LLVM.Module, enzyme_ctx::EnzymeContext)
     errors = check_ir!(interp, job, IRError[], mod, enzyme_ctx)
-    unique!(errors)
-    return if !isempty(errors)
+    if !isempty(errors)
+        # Avoid `unique!(errors)`: `IRError` is non-concrete, so `Base.unique!` infers
+        # its seen set as `Set{<:IRError}` and pulls abstract `Set` iteration edges.
+        seen = Set{IRError}()
+        n = 0
+        for err in errors
+            if !(err in seen)
+                push!(seen, err)
+                n += 1
+                errors[n] = err
+            end
+        end
+        resize!(errors, n)
         throw(InvalidIRError(job, errors))
     end
+    return
 end
 
 """
@@ -837,7 +865,19 @@ function lazy_lookup_callee_type(inst::LLVM.Instruction)
     return nothing
 end
 
-function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})
+@noinline function _resolve_flib_path(@nospecialize(flib))::Union{String, Nothing}
+    try
+        return Libdl.dlpath(flib)
+    catch
+        try
+            return Libdl.dlpath(Libdl.dlopen(flib))
+        catch
+            return nothing
+        end
+    end
+end
+
+function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, imported::Set{String})::Tuple{Bool, Union{Nothing, LLVM.Function}}
     found = false
     inmod = nothing
 
@@ -845,14 +885,14 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
         data = open(flib, "r") do io
             lib = only(readmeta(io))
             sections = Sections(lib)
-            llvmbc = nothing
+            llvmbc::Union{Nothing, Vector{UInt8}} = nothing
             for s in sections
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), s)
                 end
                 sn = section_name(s)
                 if sn == ".llvmbc" || sn == "__LLVM,__bundle"
-                    llvmbc = read(s)
+                    llvmbc = read(s)::Vector{UInt8}
                     break
                 end
             end
@@ -867,9 +907,9 @@ function try_import_llvmbc(mod::LLVM.Module, flib::String, fname::String, import
                 if DebugLTO[]
                     ccall(:jl_, Cvoid, (Any,), e2)
                 end
-                cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
                 # TODO MethodError: no method matching redir_out(::Cmd, ::ObjectFile.ELF.ELFSectionRef{ObjectFile.ELF.ELFHandle{IOStream}})
                 @static if false
+                    cmd = `$(LLVMDowngrader_jll.llvm_as()) --bitcode-version=7.0 -o -`
                     data2 = open(flib, "r") do io
                         lib = only(readmeta(io))
                         sections = Sections(lib)
@@ -1035,9 +1075,20 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
     bt = backtrace(inst)
     dest = inst.called_operand
 
-    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands) && all(Base.Fix1(==, dest.operands[1]), dest.operands)
-        dest = dest.operands[1]
-        inst.called_operand = dest
+    if isa(dest, LLVM.PHIInst) && !isempty(dest.operands)
+        ops = dest.operands
+        first_op = ops[1]
+        all_same = true
+        for i in 2:length(ops)
+            if ops[i] != first_op
+                all_same = false
+                break
+            end
+        end
+        if all_same
+            dest = first_op
+            inst.called_operand = dest
+        end
     end
     if isa(dest, LLVM.ConstantExpr) && dest.opcode == LLVM.Opcode.IntToPtr && isa(dest.operands[1], LLVM.ConstantExpr) && dest.operands[1].opcode == LLVM.Opcode.PtrToInt
         dest = dest.operands[1].operands[1]
@@ -1239,21 +1290,13 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             flib_path = if isa(flib, String)
                 flib
             else
-                try
-                    Libdl.dlpath(flib)
-                catch err
-                    try
-                        Libdl.dlpath(Libdl.dlopen(flib))
-                    catch err2
-                        nothing
-                    end
-                end
+                Base.inferencebarrier(_resolve_flib_path)(flib)::Union{String, Nothing}
             end
 
             found, replaceWith = if isa(flib_path, String)
                 f2, rw = try_import_llvmbc(mod, flib_path, fname, imported)
                 if f2
-                    (true, rw)
+                    (true, rw::LLVM.Value)
                 else
                     # The library ships no bitcode for `fname`. Mirror the PLT (`jlplt_*_got`)
                     # path: emit a named declaration carrying `enzyme_math` so Enzyme recognizes
@@ -1268,7 +1311,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                         end
                         push!(newf.function_attributes, StringAttribute("enzyme_math", fname))
                         push!(newf.function_attributes, StringAttribute(PRESERVEPRIMAL_ATTR_KIND, "*"))
-                        (true, newf)
+                        (true, newf::LLVM.Value)
                     else
                         (false, nothing)
                     end
@@ -1277,7 +1320,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                 (false, nothing)
             end
 
-            if found
+            if found && replaceWith !== nothing
 
                 for u in inst.uses
                     st = u.user
@@ -1337,7 +1380,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                     nothing
                 end
 
-                if res != nothing
+                if res !== nothing
                     replaceWith =
                         LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Int)), reinterpret(UInt, res))
                     for u in inst.uses
@@ -1414,7 +1457,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                     if legal && (GT <: Vector || GT <: Tuple)
                         if legal2
                             tys = Union{Type, Core.TypeofVararg}[funclib, Vararg{Any}]
-                            if funclib == typeof(Core.apply_type) ||
+                            if funclib === typeof(Core.apply_type) ||
                                     is_inactive(tys, world, method_table)
                                 inactive = LLVM.StringAttribute("enzyme_inactive", "")
                                 push!(inst.function_attributes, inactive)
@@ -1423,7 +1466,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                                 no_escaping_alloc =
                                     LLVM.StringAttribute("enzyme_no_escaping_allocation")
                                 push!(inst.function_attributes, no_escaping_alloc)
-                            elseif funclib == typeof(Base.tuple) &&
+                            elseif funclib === typeof(Base.tuple) &&
                                     length(inst.operands) == 4 + 1 + 1 &&
                                     Base.isconcretetype(GT) &&
                                     Enzyme.Compiler.guaranteed_const_nongen(GT, world)
@@ -1441,25 +1484,26 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-                offset, start = generic_method_offsets[dest.name]
+                gmo_offset, gmo_start = generic_method_offsets[dest.name]
                 # Add 1 to account for function being first arg
-                legal, flibty, byref = abs_typeof(inst.operands[offset + 1], enzyme_ctx)
+                legal, flibty, byref = abs_typeof(inst.operands[gmo_offset + 1], enzyme_ctx)
                 if legal
                     tys = Union{Type, Core.TypeofVararg}[flibty]
-                    for op in @view inst.arguments[(start + 1):end]
+                    for op in @view inst.arguments[(gmo_start + 1):end]
                         legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                         if !legal
                             typ = Any
                         end
                         push!(tys, typ)
                     end
-                    legal, flib = absint(inst.operands[offset + 1], enzyme_ctx)
+                    legal, flib = absint(inst.operands[gmo_offset + 1], enzyme_ctx)
                     flib = unbind(flib)
                     if legal && isa(flib, Core.MethodInstance)
-                        if !Base.isvarargtype(flib.specTypes.parameters[end])
-                            @assert length(tys) == length(flib.specTypes.parameters)
+                        spec_params = (Base.unwrap_unionall(flib.specTypes)::DataType).parameters::Core.SimpleVector
+                        if !Base.isvarargtype(spec_params[end])
+                            @assert length(tys) == length(spec_params)
                         end
-                        tys = flib.specTypes.parameters
+                        tys = spec_params
                     end
                     native = native_edge(interp, flib)
                     if native !== nothing || is_inactive(tys, world, method_table)
@@ -1498,22 +1542,23 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
             end
 
             # look it up in the Julia JIT cache
-            frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)
+            frames = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr, 0)::Core.SimpleVector
 
             if length(frames) >= 1
-                fn, file, line, linfo, fromC, inlined = last(frames)
-
-                fn = string(fn)
+                frame = frames[end]::Core.SimpleVector
+                fn = String(frame[1]::Symbol)
+                file = String(frame[2]::Symbol)
+                fromC = frame[5]::Bool
 
                 if fromC
 
                     found, replaceWith = if length(fn) > 0
-                        try_import_llvmbc(mod, string(file), fn, imported)
+                        try_import_llvmbc(mod, file, fn, imported)
                     else
                         false, nothing
                     end
 
-                    lfn = nothing
+                    lfn::Union{Nothing, LLVM.Value} = nothing
                     if found
                         lfn = replaceWith
                     else
@@ -1525,7 +1570,7 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                         # provably belong to a different address. Curated `FFI.ptr_map`
                         # names are trusted as-is.
                         if length(fn) > 0 && !haskey(FFI.ptr_map, ptr) &&
-                                resolve_symbol_name(fn, string(file), ptr) == :mismatch
+                                resolve_symbol_name(fn, file, ptr) == :mismatch
                             fn = ""
                         end
 
@@ -1561,38 +1606,39 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
         end
         dest = dest.operands[1]
         if isa(dest, LLVM.Function) && in(dest.name, keys(generic_method_offsets))
-            offset, start = generic_method_offsets[dest.name]
+            gmo_offset, gmo_start = generic_method_offsets[dest.name]
 
-            legal, flibty, byref = abs_typeof(inst.operands[offset], enzyme_ctx)
+            legal, flibty, byref = abs_typeof(inst.operands[gmo_offset], enzyme_ctx)
             if legal
                 tys = Union{Type, Core.TypeofVararg}[flibty]
-                for op in @view inst.arguments[start:end]
+                for op in @view inst.arguments[gmo_start:end]
                     legal, typ, byref2 = abs_typeof(op, enzyme_ctx, true)
                     if !legal
                         typ = Any
                     end
                     push!(tys, typ)
                 end
-                legal, flib = absint(inst.operands[offset + 1], enzyme_ctx)
+                legal, flib = absint(inst.operands[gmo_offset + 1], enzyme_ctx)
                 flib = unbind(flib)
                 if legal && isa(flib, Core.MethodInstance)
-                    if !Base.isvarargtype(flib.specTypes.parameters[end])
-                        if length(tys) != length(flib.specTypes.parameters)
-                            msg = sprint() do io::IO
-                                println(
-                                    io,
-                                    "Enzyme internal error (length(tys) != length(flib.specTypes.parameters))",
+                    spec_params = (Base.unwrap_unionall(flib.specTypes)::DataType).parameters::Core.SimpleVector
+                    if !Base.isvarargtype(spec_params[end])
+                        if length(tys) != length(spec_params)
+                            inst_str = string(inst)
+                            throw(
+                                AssertionError(
+                                    lazy"""Enzyme internal error (length(tys) != length(flib.specTypes.parameters))
+                                    tys=$tys
+                                    flib=$flib
+                                    inst=$inst_str
+                                    offset=$gmo_offset
+                                    start=$gmo_start
+                                    """
                                 )
-                                println(io, "tys=", tys)
-                                println(io, "flib=", flib)
-                                println(io, "inst=", inst)
-                                println(io, "offset=", offset)
-                                println(io, "start=", start)
-                            end
-                            throw(AssertionError(msg))
+                            )
                         end
                     end
-                    tys = flib.specTypes.parameters
+                    tys = spec_params
                 end
                 native = native_edge(interp, flib)
                 if native !== nothing || is_inactive(tys, world, method_table)
@@ -1678,7 +1724,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                 @assert legal
                 if !guaranteed_nonactive(Ty, world)
                     NTy = Base.RefValue{Ty}
-                    @assert sizeof(Ty) == sizeof(NTy)
+                    @assert Core.sizeof(Ty) == Core.sizeof(NTy)
                     cur.operands[3] = unsafe_to_llvm(LLVM.IRBuilder(cur), NTy)
                 end
                 continue
@@ -1712,7 +1758,7 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         aoff2 = aoff
                         @assert convert(Int, acur.operands[2]) == 0
                         match = true
-                        for val in (convert(Int, op) for op in acur.operands[3:end])
+                        for val in (convert(Int, op) for op in @view acur.operands[3:end])
                             @assert length(aoff) > 0
                             if val == aoff2[1]
                                 aoff2 = (aoff2[2:end]...,)
@@ -1729,15 +1775,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
                         continue
                     end
 
-                    msg = sprint() do io::IO
-                        println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[1])")
-                        println(io, string(enzymefn))
-                        println(io, "BAD")
-                        println(io, "acur=", acur)
-                        println(io, "aoff=", aoff)
-                        println(io, "prev=", prev)
-                    end
-                    throw(AssertionError(msg))
+                    throw(
+                        AssertionError(
+                            lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[1])\n$(string(enzymefn))\nBAD\nacur=$(string(acur))\naoff=$aoff\nprev=$(string(prev))",
+                        ),
+                    )
                 end
                 continue
             elseif isa(al, LLVM.GlobalVariable)
@@ -1776,13 +1818,11 @@ function rewrite_union_returns_as_ref(enzymefn::LLVM.Function, off::Int64, world
             end
         end
 
-        msg = sprint() do io::IO
-            println(io, "Enzyme Internal Error (rewrite_union_returns_as_ref[2])")
-            println(io, string(enzymefn))
-            println(io, "cur=", string(cur))
-            println(io, "off=", off)
-        end
-        throw(AssertionError(msg))
+        throw(
+            AssertionError(
+                lazy"Enzyme Internal Error (rewrite_union_returns_as_ref[2])\n$(string(enzymefn))\ncur=$(string(cur))\noff=$off",
+            ),
+        )
     end
     return
 end

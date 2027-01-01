@@ -174,9 +174,9 @@ Otherwise, just return the shadows.
 """
 @inline function forward_rule_return_type(C::Type{<:FwdConfig}, RT::Type{<:Annotation})
     RealRt = eltype(RT)
-    needsPrimal = EnzymeRules.needs_primal(C)
-    needsShadow = EnzymeRules.needs_shadow(C)
-    width = EnzymeRules.width(C)
+    needsPrimal = EnzymeRules.needs_primal(C)::Bool
+    needsShadow = EnzymeRules.needs_shadow(C)::Bool
+    width = EnzymeRules.width(C)::Int
     return if !needsShadow
         if needsPrimal
             return RealRt
@@ -306,18 +306,21 @@ If a cache type is not provided a unionall will be returned
 """
 @inline function augmented_rule_return_type(C::Type{<:RevConfig}, RT::Type{<:Annotation})
     RealRt = eltype(RT)
+    needsPrimal = EnzymeRules.needs_primal(C)::Bool
+    needsShadow = EnzymeRules.needs_shadow(C)::Bool
+    width = EnzymeRules.width(C)::Int
 
-    PrimalType = if EnzymeRules.needs_primal(C)
+    PrimalType = if needsPrimal
         RealRt
     else
         Nothing
     end
 
-    ShadowType = if EnzymeRules.needs_shadow(C)
-        if EnzymeRules.width(C) == 1
+    ShadowType = if needsShadow
+        if width == 1
             RealRt
         else
-            NTuple{EnzymeRules.width(C), RealRt}
+            NTuple{width, RealRt}
         end
     else
         Nothing
@@ -387,12 +390,13 @@ each `Const{Core.TypeEgal{S}}` is `Union{Const{Core.TypeEgal{S}}, Const{Type{S}}
 """
 function _relax_rule_signature(@nospecialize(TT::Type))
     @static if isdefined(Core, :TypeEgal)
+        TT_params = (TT::DataType).parameters
         params = nothing
-        for i in 1:length(TT.parameters)
-            P = TT.parameters[i]
+        for i in 1:length(TT_params)
+            P = TT_params[i]
             if P isa DataType && P <: Const && P.parameters[1] isa Core.TypeEgal
                 if params === nothing
-                    params = collect(Any, TT.parameters)
+                    params = collect(Any, TT_params)::Vector{Any}
                 end
                 params[i] = _annotation_query(Const, P.parameters[1])
             end
@@ -425,11 +429,13 @@ The result has the same variables around the full tuple. Thus a variable has the
 value at each position, and the result has no free type variable.
 """
 function _rule_query(@nospecialize(Config), @nospecialize(TT0))
-    TT = Base.unwrap_unionall(TT0)
-    ft = TT.parameters[1]
-    tt = []
-    for TTp in TT.parameters[2:end]
-        push!(tt, _annotate(TTp))
+    TT = Base.unwrap_unionall(TT0)::DataType
+    params = TT.parameters::Core.SimpleVector
+    ft = params[1]
+    n = length(params)
+    tt = Vector{Any}(undef, n - 1)
+    for i in 2:n
+        tt[i - 1] = _annotate(params[i])
     end
     query = Tuple{<:Config, _annotation_query(Annotation, ft), Type{<:Annotation}, tt...}
     return Base.rewrap_unionall(query, TT0)

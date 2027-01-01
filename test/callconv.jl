@@ -520,9 +520,9 @@ d3_default_ccall(x) = only(autodiff(Forward, d2_default_ccall, Duplicated(x, 1.0
     @test d1_inline_ccall(x) ≈ -2 / sqrt(pi) * exp(-x^2)
     @test d1_inline_ccall(x) ≈ d1_default_ccall(x)
     @test d2_inline_ccall(x) ≈ d2_default_ccall(x)
-    # Before Julia 1.14.0-beta3 the compile of an `llvmcall` adds the stack protector module
-    # flags a second time (julia#65684), and the third derivative does not verify.
-    @test d3_inline_ccall(x) ≈ d3_default_ccall(x) broken = (v"1.14-" <= VERSION < v"1.14.0-beta3")
+    # Before julia#65684 (on release-1.14 since 1.14.0-beta2.148) the compile of an `llvmcall`
+    # adds the stack protector module flags a second time, and the third derivative does not verify.
+    @test d3_inline_ccall(x) ≈ d3_default_ccall(x) broken = (v"1.14-" <= VERSION < v"1.14.0-beta2.148")
     @test sum_d1_inline_ccall([x, x]) ≈ 2 * d1_default_ccall(x)
 end
 
@@ -585,5 +585,103 @@ rooted_sret_lifetime_branch(x, i) = rooted_sret_lifetime_caller(x, i) ? sum(x) :
         @test dx == fill(i == 2 ? 1.0 : 2.0, 4)
         res = autodiff(Forward, rooted_sret_lifetime_branch, Duplicated(x, ones(4)), Const(i))
         @test res[1] ≈ (i == 2 ? 4.0 : 8.0)
+    end
+end
+
+# `LongName{Val{Symbol("x"^1200)}}` has a name of more than the 1024 characters LLVM keeps
+# of a local value name. The type is spelled out at the use, since Julia prints an alias of
+# a type by the name of the alias.
+struct LongName{T}
+    x::Float64
+end
+
+f_longname(a::LongName{T}, b::LongName{T}) where {T} = a.x * b.x
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(f_longname)}, ::Type{<:DuplicatedNoNeed},
+        a::Duplicated{LongName{T}}, b::Duplicated{LongName{T}}
+    ) where {T}
+    return a.dval.x * b.val.x + a.val.x * b.dval.x
+end
+
+@testset "InlineABI custom rule with long argument type names" begin
+    # The rule boxes every argument into an alloca. Named after the argument type, the two
+    # allocas got names that agree on the first 1024 characters. The text round trip of
+    # `InlineABI` resolved the uses of the second one to the first, so the rule saw `b`
+    # twice, or it failed with "multiple definition of local value".
+    T = LongName{Val{Symbol("x"^1200)}}
+    a = T(2.0)
+    b = T(3.0)
+    da = T(1.0)
+    db = T(0.5)
+    @test only(autodiff(ForwardInline, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
+    @test only(autodiff(Forward, f_longname, Duplicated(a, da), Duplicated(b, db))) ≈ 1.0 * 3.0 + 2.0 * 0.5
+end
+
+@testset "InlineABI pgcstack in a package image" begin
+    # The AOT compiler partitions a package image and compiles the `InlineABI` llvmcall
+    # wrapper as a standalone function. Without `"gcstack"` on 1.13+ or a `julia.get_pgcstack`
+    # call in the entry block on < 1.13, GC lowering skips the function and leaves
+    # `julia.safepoint` unlowered, failing to link the image.
+    pkg_src = """
+    module EnzymeInlineABIGCStackAOT
+    using Enzyme
+
+    function iter_step(x::Float64, n::Int)
+        y = x
+        for _ in 1:n
+            y = y / (1.0 + y * y)
+        end
+        return y
+    end
+
+    d_iter(x::Float64, n::Int) = Enzyme.autodiff(set_abi(Forward, InlineABI), iter_step, Duplicated(x, 1.0), Const(n))[1]
+
+    # Force compilation during precompilation so the package image compiles the wrapper AOT.
+    const AT_BUILD = d_iter(0.5, 3)
+    end
+    """
+    build_relevant(arg::AbstractString) = !(
+        startswith(arg, "--check-bounds") || startswith(arg, "--code-coverage") ||
+            startswith(arg, "--track-allocation") || startswith(arg, "--inline") ||
+            startswith(arg, "--pkgimages") || startswith(arg, "--depwarn")
+    )
+    exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
+    push!(exec, "--pkgimages=yes")
+    mktempdir() do load_path
+        try
+            write(joinpath(load_path, "EnzymeInlineABIGCStackAOT.jl"), pkg_src)
+            code = """
+            using Enzyme, EnzymeInlineABIGCStackAOT
+            print(EnzymeInlineABIGCStackAOT.d_iter(0.5, 4))
+            """
+            expected = begin
+                y = 0.5
+                dy = 1.0
+                for _ in 1:4
+                    denom = 1.0 + y * y
+                    dy = dy * (1.0 - y * y) / (denom * denom)
+                    y = y / denom
+                end
+                dy
+            end
+            for _ in 1:2
+                out = IOBuffer()
+                err = IOBuffer()
+                cmd = addenv(
+                    `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
+                    "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
+                )
+                ok = success(pipeline(cmd; stdout = out, stderr = err))
+                ok || println(stderr, "InlineABI pgcstack pkgimage child failed:\n", String(take!(err)))
+                @test ok
+                ok && @test parse(Float64, String(take!(out))) ≈ expected
+            end
+        finally
+            try
+                rm(load_path; recursive = true, force = true)
+            catch
+            end
+        end
     end
 end

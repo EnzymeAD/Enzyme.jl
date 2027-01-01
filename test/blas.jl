@@ -77,6 +77,7 @@ end
     tri_op(A, trans) = trans == 'N' ? A : trans == 'T' ? transpose(A) : adjoint(A)
 
     run_trmv!(uplo, trans, diag, A, x) = (BLAS.trmv!(uplo, trans, diag, A, x); nothing)
+    run_trsv!(uplo, trans, diag, A, x) = (BLAS.trsv!(uplo, trans, diag, A, x); nothing)
     run_trmm!(side, uplo, trans, diag, α, A, B) = (BLAS.trmm!(side, uplo, trans, diag, α, A, B); nothing)
     run_trsm!(side, uplo, trans, diag, α, A, B) = (BLAS.trsm!(side, uplo, trans, diag, α, A, B); nothing)
 
@@ -111,6 +112,16 @@ end
             M = tri_op(tri_mask(A, uplo, diag) + (diag == 'U' ? I : zero(A)), trans)
             dM = tri_op(tri_mask(dA, uplo, diag), trans)
             @test dx ≈ M * dx0 + dM * x0 atol = tol rtol = tol
+
+            x, dx = copy(x0), copy(dx0)
+            no_blas_fallback() do
+                autodiff(
+                    Forward, run_trsv!, Const(uplo), Const(trans), Const(diag),
+                    Duplicated(A, dA), Duplicated(x, dx),
+                )
+            end
+            y = M \ x0
+            @test dx ≈ M \ (dx0 - dM * y) atol = tol rtol = tol
         end
 
         for side in ('L', 'R'), uplo in ('L', 'U'), trans in trans_list, diag in ('N', 'U')
@@ -143,6 +154,31 @@ end
                 (M \ (dα * Bi + α * dBi - dM * X)) :
                 ((dα * Bi + α * dBi - X * dM) / M)
             @test dB ≈ exp_sm atol = tol rtol = tol
+        end
+    end
+
+    @testset "reverse trsv! $T" for T in (Float32, Float64)
+        n = 3
+        A = T.(reshape(1:(n * n), n, n)) ./ T(10) + T(3) * I
+        x0 = T[0.5, -1.2, 0.7]
+        dy0 = T[-0.3, 0.4, 0.9]
+        tol = sqrt(eps(T)) * 10
+        for uplo in ('L', 'U'), trans in ('N', 'T'), diag in ('N', 'U')
+            x, dx = copy(x0), copy(dy0)
+            dA = zero(A)
+            no_blas_fallback() do
+                autodiff(
+                    Reverse, run_trsv!, Const(uplo), Const(trans), Const(diag),
+                    Duplicated(A, dA), Duplicated(x, dx),
+                )
+            end
+            M = tri_op(tri_mask(A, uplo, diag) + (diag == 'U' ? I : zero(A)), trans)
+            y = M \ x0
+            w = transpose(M) \ dy0
+            full_dM = -w * transpose(y)
+            exp_dA = tri_mask(trans == 'N' ? full_dM : copy(transpose(full_dM)), uplo, diag)
+            @test dA ≈ exp_dA atol = tol rtol = tol
+            @test dx ≈ w atol = tol rtol = tol
         end
     end
 

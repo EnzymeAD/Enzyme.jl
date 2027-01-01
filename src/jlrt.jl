@@ -1,5 +1,38 @@
 # For julia runtime function emission
 
+"""
+    is_device_triple(triple::String)
+
+Whether `triple` names a GPU/accelerator target. Such modules have no Julia
+runtime, so exceptions have to go through GPUCompiler (see `emit_exception_site!`)
+or its `gpu_report_exception` family instead of `jl_throw`.
+"""
+function is_device_triple(triple::String)
+    # NOTE: Metal (air64-apple-macosx) is deliberately not listed here yet; it has
+    #       never taken this path and enabling it is untested.
+    return occursin("ptx", triple) ||      # nvptx64-nvidia-cuda
+        occursin("amdgcn", triple) ||      # amdgcn-amd-amdhsa
+        occursin("spir", triple)           # spirv64-unknown-unknown / spir64-unknown-unknown
+end
+
+"""
+    coerce_ptr!(B, val, ty)
+
+Bring pointer `val` into the representation `ty`. Targets whose datalayout sets a
+non-zero global address space (`-G1`: SPIR-V, AMDGPU) put string constants in
+`addrspace(1)`, while the GPUCompiler runtime declarations take an `addrspace(0)`
+pointer, so an explicit `addrspacecast` is needed -- this is what GPUCompiler
+itself emits. On targets where both are `addrspace(0)` this is a no-op.
+"""
+function coerce_ptr!(B::LLVM.IRBuilder, @nospecialize(val::LLVM.Value), @nospecialize(ty::LLVM.LLVMType))
+    vty = val.value_type
+    vty == ty && return val
+    if vty isa LLVM.PointerType && ty isa LLVM.PointerType
+        return addrspacecast!(B, val, ty)
+    end
+    return ptrtoint!(B, val, ty)
+end
+
 function emit_allocobj!(
         B::LLVM.IRBuilder,
         @nospecialize(tag::LLVM.Value),
@@ -74,7 +107,7 @@ function emit_allocobj!(B::LLVM.IRBuilder, @nospecialize(T::DataType), name::Str
     tag = type_tag_to_llvm(B, T)
 
     T_size_t = convert(LLVM.LLVMType, UInt)
-    Size = LLVM.ConstantInt(T_size_t, sizeof(T))
+    Size = LLVM.ConstantInt(T_size_t, Core.sizeof(T))
     return emit_allocobj!(B, tag, Size, false, name) #=needs_workaround=#
 end
 
@@ -288,7 +321,8 @@ function emit_conditional_throw!(B::LLVM.IRBuilder, @nospecialize(cond::LLVM.Val
     strty = LLVM.PointerType(LLVM.Int8Type())
     FT = LLVM.FunctionType(T_void, [strty, LLVM.IntType(1)])
 
-    name = "jl_conditional_throw_" * string(errty)
+    errname = errty isa DataType ? String(nameof(errty)) : ""
+    name = "jl_conditional_throw_" * errname * "_" * string(objectid(errty))
     if haskey(mod.functions, name)
         fn = mod.functions[name]
     else
@@ -533,11 +567,14 @@ function declare_ntuple_type!(mod::LLVM.Module)
     T_size = convert(LLVMType, Int)
     FT = LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, T_size])
     # The result depends only on the arguments and is interned, so the call can be
-    # treated as readnone, which also lets LLVM CSE it and hoist it out of loops.
+    # treated as readnone + willreturn + nosync, which lets LLVM DCE unused calls,
+    # CSE duplicates, and hoist calls out of loops.
     fn, _ = get_function!(
         mod, "julia.enzyme.ntuple_type", FT,
         LLVM.Attribute[
             EnumAttribute(:nounwind),
+            EnumAttribute(:willreturn),
+            EnumAttribute(:nosync),
             StringAttribute("enzyme_inactive"),
             StringAttribute("enzyme_no_escaping_allocation"),
         ];
@@ -565,6 +602,20 @@ function define_ntuple_type!(mod::LLVM.Module)
     haskey(mod.functions, "julia.enzyme.ntuple_type") || return
     fn = mod.functions["julia.enzyme.ntuple_type"]
     isempty(fn.blocks) || return
+
+    # Drop any calls whose result is already unused (e.g. in reverse passes whose
+    # tape allocation was replaced or removed) before giving the function a body
+    # containing runtime calls.
+    for u in collect(fn.uses)
+        ci = u.user
+        if ci isa LLVM.CallInst && LLVM.called_operand(ci) == fn && isempty(ci.uses)
+            erase!(ci)
+        end
+    end
+    if isempty(fn.uses)
+        eraseInst(mod, fn)
+        return
+    end
 
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
@@ -1317,6 +1368,41 @@ function emit_printf(B::LLVM.IRBuilder, string::String, v::LLVM.Value...)
     return call!(B, exc.function_type, exc, args)
 end
 
+"""
+    exception_site_job()
+
+The job of the running compilation if its back-end reports device exceptions by throw
+site (`GPUCompiler.uses_exception_sites`), and `nothing` otherwise. Such a back-end does
+not provide the `gpu_report_exception` family.
+"""
+function exception_site_job()
+    @static if isdefined(GPUCompiler, :uses_exception_sites)
+        isassigned(ENZYME_CONTEXT) || return nothing
+        job = enzyme_context().primal_job
+        job !== nothing && Enzyme._invoke_current_world(GPUCompiler.uses_exception_sites, job)::Bool && return job
+    end
+    return nothing
+end
+
+"""
+    emit_exception_site!(job, B, name, reason, orig)
+
+Report an exception called `name` by its throw site, at the location of `orig`, and trap.
+"""
+function emit_exception_site!(@nospecialize(job::CompilerJob), B::LLVM.IRBuilder, name::String, reason::String, @nospecialize(orig::Union{Nothing, LLVM.Instruction}))
+    mod = B.insert_block.parent.parent
+    trap = LLVM.Function(mod, LLVM.Intrinsic("llvm.trap"))
+    ct = call!(B, trap.function_type, trap)
+    if orig !== nothing
+        ct.debug_location = orig.debug_location
+    end
+    IRBuilder() do builder
+        position!(builder, LLVM.before(ct))
+        Enzyme._invoke_current_world(GPUCompiler.emit_exception_site!, job, builder, name, reason, ct)
+    end
+    return ct
+end
+
 function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.Instruction}), string::Union{String, LLVM.Value, Tuple{String, Core.MethodInstance, UInt}}, @nospecialize(errty::Type) = EnzymeRuntimeException, @nospecialize(cond::Union{Nothing, LLVM.Value}) = nothing)
     current_bb = B.insert_block
     fn = current_bb.parent
@@ -1326,11 +1412,17 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
     if stringv isa Tuple
         stringv = stringv[1]
     end
-    if !isa(stringv, LLVM.Value)
+
+    site_job = exception_site_job()
+    if site_job === nothing && !isa(stringv, LLVM.Value)
         stringv = globalstring_ptr!(B, stringv, "enz_exception")
     end
 
-    ct = if occursin("ptx", mod.triple) || occursin("amdgcn", mod.triple)
+    ct = if site_job !== nothing
+        # Only a constant message can be part of a throw site.
+        reason = stringv isa String ? stringv : ""
+        emit_exception_site!(site_job, B, Base.string(nameof(errty)), reason, orig)
+    elseif is_device_triple(mod.triple)
         if string isa Tuple
             errty = errty.name.wrapper{Nothing, Nothing}
         end
@@ -1340,7 +1432,7 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         exc, _ =
             get_function!(mod, "gpu_report_exception", LLVM.FunctionType(vt, [ptr]))
 
-        stringv = ptrtoint!(B, stringv, ptr)
+        stringv = coerce_ptr!(B, stringv, ptr)
 
         call!(B, exc.function_type, exc, [stringv])
 
@@ -1351,13 +1443,13 @@ function emit_error(B::LLVM.IRBuilder, @nospecialize(orig::Union{Nothing, LLVM.I
         )
 
         if orig !== nothing
-            bt = GPUCompiler.backtrace(orig)
+            bt = Enzyme._invoke_current_world(GPUCompiler.backtrace, orig)::Vector{Base.StackTraces.StackFrame}
             for (i, frame) in enumerate(bt)
                 idx = ConstantInt(ft.parameters[1], i)
                 func = globalstring_ptr!(B, String(frame.func), "di_func")
-                func = ptrtoint!(B, func, ptr)
+                func = coerce_ptr!(B, func, ptr)
                 file = globalstring_ptr!(B, String(frame.file), "di_file")
-                file = ptrtoint!(B, file, ptr)
+                file = coerce_ptr!(B, file, ptr)
                 line = ConstantInt(ft.parameters[4], frame.line)
                 call!(B, ft, framefn, [idx, func, file, line])
             end
