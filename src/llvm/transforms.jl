@@ -4055,3 +4055,420 @@ function replace_nothing_loads!(mod::LLVM.Module)
     end
     return
 end
+
+function _roots_arg_dereferenceable(
+        arg::LLVM.Value,
+        call::LLVM.CallInst,
+        call_arg_idx::Int,
+        fn::LLVM.Function,
+        needed_bytes::Int,
+        dl::LLVM.DataLayout,
+    )::Bool
+    ptr_size = sizeof(Ptr{Cvoid})
+    for attr in collect(call.argument_attributes[call_arg_idx])
+        if attr isa LLVM.EnumAttribute && attr.kind == :dereferenceable && attr.value >= needed_bytes
+            return true
+        end
+    end
+    for attr in collect(fn.parameter_attributes[call_arg_idx])
+        if attr isa LLVM.EnumAttribute && attr.kind == :dereferenceable && attr.value >= needed_bytes
+            return true
+        end
+    end
+    base, off = get_base_and_offset(arg; addrcast = false)
+    off < 0 && return false
+    if isa(base, LLVM.AllocaInst)
+        cnt = base.operands[1]
+        if isa(cnt, LLVM.ConstantInt)
+            total = Int(convert(UInt, cnt)) * Int(LLVM.storage_size(dl, base.allocated_type))
+            return off + needed_bytes <= total
+        end
+    elseif isa(base, LLVM.Argument)
+        caller = base.parent
+        for (pidx, p) in enumerate(caller.parameters)
+            p == base || continue
+            for attr in collect(caller.parameter_attributes[pidx])
+                if attr isa LLVM.EnumAttribute && attr.kind == :dereferenceable &&
+                        off + needed_bytes <= attr.value
+                    return true
+                end
+                if is_string_attr(attr, "enzymejl_rooted_typ")
+                    n_caller_roots = Int(CountTrackedPointers(get_rooted_typ(caller, pidx)).count)
+                    return off + needed_bytes <= n_caller_roots * ptr_size
+                end
+            end
+            break
+        end
+    end
+    return false
+end
+
+function _collect_roots_param_loads(
+        param::LLVM.Argument,
+        n_roots::Int,
+        T_prjlvalue::LLVM.LLVMType,
+        dl::LLVM.DataLayout,
+    )
+    ptr_size = sizeof(Ptr{Cvoid})
+    loads_by_slot = Dict{Int, Vector{LLVM.LoadInst}}()
+    dead_intermediates = LLVM.Instruction[]
+    worklist = Tuple{LLVM.Value, Int}[(param, 0)]
+
+    while !isempty(worklist)
+        cur, off = pop!(worklist)
+        for u in cur.uses
+            user = u.user
+            if isa(user, LLVM.LoadInst)
+                if user.value_type != T_prjlvalue || LLVM.isatomic(user) || user.volatile
+                    return nothing
+                end
+                if off < 0 || off % ptr_size != 0
+                    return nothing
+                end
+                slot = off ÷ ptr_size
+                if slot < 0 || slot >= n_roots
+                    return nothing
+                end
+                push!(get!(loads_by_slot, slot, LLVM.LoadInst[]), user)
+            elseif isa(user, LLVM.GetElementPtrInst) &&
+                    all(Base.Fix2(isa, LLVM.ConstantInt), user.operands[2:end])
+                gep_off = LLVM.constant_offset(Int, user, dl)
+                gep_off === nothing && return nothing
+                push!(dead_intermediates, user)
+                push!(worklist, (user, off + gep_off))
+            elseif isa(user, LLVM.BitCastInst)
+                push!(dead_intermediates, user)
+                push!(worklist, (user, off))
+            else
+                return nothing
+            end
+        end
+    end
+
+    isempty(loads_by_slot) && return nothing
+    return loads_by_slot, dead_intermediates
+end
+
+# Julia passes tracked GC roots of split-ABI aggregates (such as `Base.Generator`
+# wrapping an active closure and a constant `Base.Slices` from `eachcol`) in a
+# single `ptr` alloca `[N x ptr addrspace(10)]` marked `enzymejl_rooted_typ`.
+# When different slots of that roots array have different static activities
+# (e.g., an active closure capture alongside a constant matrix), Enzyme treats
+# the whole roots array as active and raises `EnzymeRuntimeActivityError` on the
+# store of the constant root.
+#
+# For internal/private functions whose `readonly nocapture` `enzymejl_rooted_typ`
+# parameter is only read at constant root offsets, promote each used root slot
+# to its own `ptr addrspace(10)` parameter so Enzyme can analyze each root's
+# activity independently and SROA can eliminate the heterogeneous roots alloca.
+function split_readonly_roots!(
+        mod::LLVM.Module,
+        enzyme_ctx::Union{EnzymeContext, Nothing} = nothing,
+    )::Bool
+    dl = mod.datalayout
+    ptr_size = sizeof(Ptr{Cvoid})
+    T_int8 = LLVM.Int8Type()
+    T_jlvalue = LLVM.StructType(LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+
+    any_changed = false
+    while true
+        changed = false
+        for fn in collect(mod.functions)
+            isempty(fn.blocks) && continue
+            (fn.linkage == LLVM.Linkage.Internal || fn.linkage == LLVM.Linkage.Private) || continue
+            ft = fn.function_type
+            LLVM.isvararg(ft) && continue
+
+            callers = LLVM.CallInst[]
+            valid_users = true
+            for u in fn.uses
+                user = u.user
+                if isa(user, LLVM.CallInst) &&
+                        user.called_operand == fn &&
+                        length(user.arguments) == length(fn.parameters)
+                    push!(callers, user)
+                else
+                    valid_users = false
+                    break
+                end
+            end
+            (!valid_users || isempty(callers)) && continue
+
+            # Find splittable `readonly nocapture` `enzymejl_rooted_typ` parameters.
+            split_info = Dict{Int, Tuple{Vector{Int}, Dict{Int, Vector{LLVM.LoadInst}}, Vector{LLVM.Instruction}}}()
+            for (idx, param) in enumerate(fn.parameters)
+                pty = param.value_type
+                (pty isa LLVM.PointerType && pty.addrspace == 0) || continue
+
+                has_rooted_typ = false
+                has_readonly = false
+                has_nocapture = false
+                has_sret = false
+                for attr in collect(fn.parameter_attributes[idx])
+                    if is_string_attr(attr, "enzymejl_rooted_typ")
+                        has_rooted_typ = true
+                    elseif is_readonly(attr)
+                        has_readonly = true
+                    elseif is_nocapture_attr(attr)
+                        has_nocapture = true
+                    elseif is_sret_attr(attr) ||
+                            is_string_attr(attr, "enzyme_sret") ||
+                            is_string_attr(attr, "enzymejl_returnRoots")
+                        has_sret = true
+                    end
+                end
+                (has_rooted_typ && has_readonly && has_nocapture && !has_sret) || continue
+
+                n_roots = Int(CountTrackedPointers(get_rooted_typ(fn, idx)).count)
+                n_roots >= 2 || continue
+
+                collected = _collect_roots_param_loads(param, n_roots, T_prjlvalue, dl)
+                collected === nothing && continue
+                loads_by_slot, dead_intermediates = collected
+                used_slots = sort!(collect(keys(loads_by_slot)))
+                needed_bytes = (last(used_slots) + 1) * ptr_size
+
+                all_safe = true
+                for c in callers
+                    if !_roots_arg_dereferenceable(c.arguments[idx], c, idx, fn, needed_bytes, dl)
+                        all_safe = false
+                        break
+                    end
+                end
+                all_safe || continue
+
+                split_info[idx] = (used_slots, loads_by_slot, dead_intermediates)
+            end
+            isempty(split_info) && continue
+
+            entry_bb = first(fn.blocks)
+            old_params = collect(fn.parameters)
+            old_param_types = collect(ft.parameters)
+            new_param_types = LLVMType[]
+            param_map = Dict{Int, UnitRange{Int}}()
+            for (idx, pty) in enumerate(old_param_types)
+                start_idx = length(new_param_types) + 1
+                if haskey(split_info, idx)
+                    used_slots = split_info[idx][1]
+                    for _ in used_slots
+                        push!(new_param_types, T_prjlvalue)
+                    end
+                    param_map[idx] = start_idx:(start_idx + length(used_slots) - 1)
+                else
+                    push!(new_param_types, pty)
+                    param_map[idx] = start_idx:start_idx
+                end
+            end
+
+            # Extract per-slot parameter attributes before erasing loads.
+            slot_attrs = Dict{Tuple{Int, Int}, Vector{LLVM.Attribute}}()
+            for (idx, (used_slots, loads_by_slot, _)) in split_info
+                rooted_julia_ty = nothing
+                for attr in collect(fn.parameter_attributes[idx])
+                    if is_string_attr(attr, "enzymejl_rooted_typ")
+                        rooted_julia_ty = Base.unsafe_pointer_to_objref(
+                            reinterpret(Ptr{Cvoid}, parse(UInt, attr.value))
+                        )
+                        break
+                    end
+                end
+                all_inited = rooted_julia_ty isa DataType &&
+                    !Base.issingletontype(rooted_julia_ty) &&
+                    all_fields_initialized(rooted_julia_ty)
+                for slot in used_slots
+                    lds = loads_by_slot[slot]
+                    attrs = LLVM.Attribute[]
+                    entry_lds = filter(ld -> ld.parent == entry_bb, lds)
+
+                    # Propagate `enzyme_type` if all loads agree.
+                    etypes = Set{String}()
+                    for ld in lds
+                        if haskey(ld.metadata, "enzyme_type")
+                            md = ld.metadata["enzyme_type"]
+                            if length(md.operands) >= 1 && md.operands[1] isa MDString
+                                push!(etypes, convert(String, md.operands[1]::MDString))
+                            end
+                        end
+                    end
+                    if length(etypes) == 1
+                        push!(attrs, StringAttribute("enzyme_type", first(etypes)))
+                    end
+
+                    # Propagate `enzymejl_parmtype` if `abs_typeof` resolves uniquely.
+                    if enzyme_ctx !== nothing
+                        jtypes = Set{Any}()
+                        all_mut_ref = true
+                        for ld in lds
+                            legal, jty, byref = abs_typeof(ld, enzyme_ctx)
+                            if legal && byref == GPUCompiler.MUT_REF
+                                push!(jtypes, jty)
+                            else
+                                all_mut_ref = false
+                                break
+                            end
+                        end
+                        if all_mut_ref && length(jtypes) == 1
+                            jty = first(jtypes)
+                            push!(
+                                attrs,
+                                StringAttribute(
+                                    "enzymejl_parmtype",
+                                    string(convert(UInt, unsafe_to_pointer(jty))),
+                                ),
+                            )
+                            push!(
+                                attrs,
+                                StringAttribute(
+                                    "enzymejl_parmtype_ref",
+                                    string(UInt(GPUCompiler.MUT_REF)),
+                                ),
+                            )
+                        end
+                    end
+
+                    # Propagate `nonnull`, `dereferenceable`, `align` only when all
+                    # fields of the rooted type are guaranteed initialized.
+                    if all_inited && !isempty(entry_lds)
+                        if any(ld -> haskey(ld.metadata, "nonnull"), entry_lds)
+                            push!(attrs, EnumAttribute(:nonnull))
+                        end
+                        max_deref = 0
+                        for ld in entry_lds
+                            if haskey(ld.metadata, "dereferenceable")
+                                md = ld.metadata["dereferenceable"]
+                                if length(md.operands) >= 1
+                                    op = md.operands[1]
+                                    val = op isa LLVM.ConstantAsMetadata ? LLVM.Value(op) : op
+                                    if val isa LLVM.ConstantInt
+                                        max_deref = max(max_deref, Int(convert(UInt, val)))
+                                    end
+                                end
+                            end
+                        end
+                        if max_deref > 0
+                            push!(attrs, EnumAttribute(:dereferenceable, max_deref))
+                        end
+                        max_align = 0
+                        for ld in entry_lds
+                            if haskey(ld.metadata, "align")
+                                md = ld.metadata["align"]
+                                if length(md.operands) >= 1
+                                    op = md.operands[1]
+                                    val = op isa LLVM.ConstantAsMetadata ? LLVM.Value(op) : op
+                                    if val isa LLVM.ConstantInt
+                                        max_align = max(max_align, Int(convert(UInt, val)))
+                                    end
+                                end
+                            end
+                        end
+                        if max_align > 0
+                            push!(attrs, EnumAttribute(:align, max_align))
+                        end
+                    end
+
+                    slot_attrs[(idx, slot)] = attrs
+                end
+            end
+
+            orig_name = fn.name
+            fn.name = orig_name * ".presplit"
+            nfty = LLVM.FunctionType(ft.return_type, new_param_types)
+            nfn = LLVM.Function(mod, orig_name, nfty)
+            nfn.linkage = fn.linkage
+            nfn.callconv = fn.callconv
+            nfn.unnamed_addr = fn.unnamed_addr
+            nfn.visibility = fn.visibility
+            append!(nfn.function_attributes, fn.function_attributes)
+            append!(nfn.return_attributes, fn.return_attributes)
+            for (k, v) in fn.metadata
+                nfn.metadata[k] = v
+            end
+
+            new_params = collect(nfn.parameters)
+            for (idx, old_p) in enumerate(old_params)
+                rng = param_map[idx]
+                if haskey(split_info, idx)
+                    used_slots, loads_by_slot, dead_intermediates = split_info[idx]
+                    for (pos, slot) in enumerate(used_slots)
+                        new_p = new_params[first(rng) + pos - 1]
+                        new_p.name = old_p.name * "." * string(slot)
+                        for attr in slot_attrs[(idx, slot)]
+                            push!(nfn.parameter_attributes[first(rng) + pos - 1], attr)
+                        end
+                        for ld in loads_by_slot[slot]
+                            replace_uses!(ld, new_p)
+                            erase!(ld)
+                        end
+                    end
+                    # Erase now-dead GEP/BitCast instructions in reverse dependency order.
+                    for inst in reverse(dead_intermediates)
+                        if isempty(inst.uses)
+                            erase!(inst)
+                        end
+                    end
+                else
+                    new_idx = first(rng)
+                    new_p = new_params[new_idx]
+                    new_p.name = old_p.name
+                    append!(nfn.parameter_attributes[new_idx], fn.parameter_attributes[idx])
+                    replace_uses!(old_p, new_p)
+                end
+            end
+
+            # Move basic blocks in-place from `fn` to `nfn`.
+            for bb in collect(fn.blocks)
+                LLVM.API.LLVMRemoveBasicBlockFromParent(bb)
+                LLVM.API.LLVMAppendExistingBasicBlock(nfn, bb)
+            end
+
+            # Rewrite all call sites.
+            B = IRBuilder()
+            for c in callers
+                position!(B, LLVM.before(c))
+                old_args = collect(c.arguments)
+                new_args = LLVM.Value[]
+                new_arg_attrs = Vector{LLVM.Attribute}[]
+                for (idx, arg) in enumerate(old_args)
+                    if haskey(split_info, idx)
+                        used_slots = split_info[idx][1]
+                        for slot in used_slots
+                            src = if slot == 0
+                                arg
+                            else
+                                inbounds_gep!(B, T_int8, arg, [LLVM.ConstantInt(Int64(slot * ptr_size))])
+                            end
+                            ld = load!(B, T_prjlvalue, src)
+                            LLVM.alignment!(ld, ptr_size)
+                            push!(new_args, ld)
+                            push!(new_arg_attrs, LLVM.Attribute[])
+                        end
+                    else
+                        push!(new_args, arg)
+                        push!(new_arg_attrs, collect(c.argument_attributes[idx]))
+                    end
+                end
+
+                bundles = collect(c.operand_bundles)
+                cname = c.name
+                c.name = ""
+                nc = call!(B, nfty, nfn, new_args, bundles, cname)
+                nc.callconv = c.callconv
+                append!(nc.function_attributes, c.function_attributes)
+                append!(nc.return_attributes, c.return_attributes)
+                for (nidx, attrs) in enumerate(new_arg_attrs)
+                    append!(nc.argument_attributes[nidx], attrs)
+                end
+                API.EnzymeCopyMetadata(nc, c)
+                replace_uses!(c, nc)
+                erase!(c)
+            end
+
+            erase!(fn)
+            changed = true
+            any_changed = true
+        end
+        changed || break
+    end
+    return any_changed
+end
