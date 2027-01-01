@@ -71,8 +71,13 @@ end
         end
     else
         if !atup
-            if (aref == DupState || aref == MixedState) &&
-                    if RuntimeActivity
+            if aref == ActiveState
+                return quote
+                    Base.@_inline_meta
+                    Enzyme.make_zero(primarg)
+                end
+            elseif (aref == DupState || aref == MixedState)
+                if RuntimeActivity
                     return quote
                         Base.@_inline_meta
                         primarg
@@ -297,7 +302,7 @@ function body_construct_rev(
 
             out = :(
                 # Inactive argument, don't need to update anything
-                if !($shad === nothing && $prim !== nothing)
+                if ActivityTup[$i] && !($shad === nothing && $prim !== nothing)
                     if $(Symbol("active_ref_$i")) == MixedState ||
                             $(Symbol("active_ref_$i")) == ActiveState
                         if $shad isa Base.RefValue

@@ -132,8 +132,12 @@ function setup_macro_wraps(
     modbetween = Expr[:(MB[1])]
     active_refs = Expr[]
     for i in 1:N
+        mprim = iterate ? Symbol("mprim_$i") : primargs[i]
+        mshad = iterate ? Symbol("mshad_$i") : shadowargs[i]
+        maref = iterate ? Symbol("maref_$i") : Symbol("active_ref_$i")
+        mactive = Symbol("mactive_$i")
         if iterate
-            push!(modbetween, :(ntuple(Returns(MB[$i]), Val(length($(primargs[i]))))))
+            push!(modbetween, :(ntuple(Returns(MB[$(i + 1)]), Val(length($mprim)))))
         end
         aref = Symbol("active_ref_$i")
         push!(active_refs, Expr(:(=), aref, Expr(:call, active_reg_nothrow, primtypes[i])))
@@ -141,23 +145,23 @@ function setup_macro_wraps(
             if forwardMode
                 dupexpr = if Width == 1
                     quote
-                        iterate_unwrap_fwd_dup($(primargs[i]), $(shadowargs[i]))
+                        iterate_unwrap_fwd_dup($mprim, $mshad)
                     end
                 else
                     quote
                         iterate_unwrap_fwd_batchdup(
                             Val($Width),
-                            $(primargs[i]),
-                            $(shadowargs[i]),
+                            $mprim,
+                            $mshad,
                         )
                     end
                 end
                 :(
-                    if ActivityTup[$i + 1] && !guaranteed_const($(primtypes[i]))
-                        @assert $(primtypes[i]) !== DataType
+                    if $mactive
+                        @assert Core.Typeof($mprim) !== DataType
                         $dupexpr
                     else
-                        map(Const, $(primargs[i]))
+                        map(Const, $mprim)
                     end
                 )
             else
@@ -166,8 +170,8 @@ function setup_macro_wraps(
                         iterate_unwrap_augfwd_mix(
                             Val($reverse),
                             refs,
-                            $(primargs[i]),
-                            $(shadowargs[i]),
+                            $mprim,
+                            $mshad,
                         )
                     end
                 else
@@ -176,8 +180,8 @@ function setup_macro_wraps(
                             Val($reverse),
                             refs,
                             Val($Width),
-                            $(primargs[i]),
-                            $(shadowargs[i]),
+                            $mprim,
+                            $mshad,
                         )
                     end
                 end
@@ -186,8 +190,8 @@ function setup_macro_wraps(
                         iterate_unwrap_augfwd_dup(
                             Val($reverse),
                             refs,
-                            $(primargs[i]),
-                            $(shadowargs[i]),
+                            $mprim,
+                            $mshad,
                         )
                     end
                 else
@@ -196,23 +200,23 @@ function setup_macro_wraps(
                             Val($reverse),
                             refs,
                             Val($Width),
-                            $(primargs[i]),
-                            $(shadowargs[i]),
+                            $mprim,
+                            $mshad,
                         )
                     end
                 end
                 :(
-                    if ActivityTup[$i + 1] && !guaranteed_const($(primtypes[i]))
-                        @assert $(primtypes[i]) !== DataType
-                        if $aref == ActiveState
-                            iterate_unwrap_augfwd_act($(primargs[i])...)
-                        elseif $aref == MixedState
+                    if $mactive
+                        @assert Core.Typeof($mprim) !== DataType
+                        if $maref == ActiveState
+                            iterate_unwrap_augfwd_act($mprim...)
+                        elseif $maref == MixedState
                             $mixexpr
                         else
                             $dupexpr
                         end
                     else
-                        map(Const, $(primargs[i]))
+                        map(Const, $mprim)
                     end
                 )
             end
@@ -1200,9 +1204,164 @@ end
     end
 end
 
-function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+# Iterables whose elements are already stored directly at indices `1:length(x)`
+# with matching shadows in `dx` (no differentiable computation in `Base.iterate`).
+# Any other iterable (e.g. `Base.Generator`, `Iterators.Filter`, custom iterators)
+# must be materialized under AD before splatting so iteration itself is differentiated
+# and non-indexable / unknown-length iterables work in both forward and reverse mode.
+@inline function _is_passive_iterable(@nospecialize(x))::Bool
+    return x isa Tuple ||
+        x isa NamedTuple ||
+        x isa Array ||
+        x isa Core.SimpleVector ||
+        (@static isdefined(Base, :Memory) ? x isa Memory : false)
+end
+
+function _is_passive_iterable_type(@nospecialize(T))::Bool
+    T !== Union{} || return false
+    return T <: Tuple ||
+        T <: NamedTuple ||
+        T <: Array ||
+        T === Core.SimpleVector ||
+        (@static isdefined(Base, :Memory) ? T <: Memory : false)
+end
+
+function _all_passive_iterables(origops, start::Int, enzyme_ctx::EnzymeContext)::Bool
+    for i in start:length(origops)
+        legal, ty, _ = abs_typeof(origops[i], enzyme_ctx)
+        if !(legal && _is_passive_iterable_type(ty))
+            return false
+        end
+    end
+    return true
+end
+
+function _materialize_iterable(x)
+    res = Any[]
+    for e in x
+        push!(res, e)
+    end
+    return res
+end
+
+function _materialize_iter_fwd(
+        runtimeActivity::Val{RuntimeActivity},
+        strongZero::Val{StrongZero},
+        ::Val{Width},
+        prim::PT,
+        shad,
+    ) where {RuntimeActivity, StrongZero, Width, PT}
+    arg = if Width == 1
+        Duplicated(prim, shad)
+    else
+        BatchDuplicated(prim, shad)
+    end
+    RT = Width == 1 ? Duplicated{Vector{Any}} : BatchDuplicated{Vector{Any}, Width}
+    fwd_thunk = thunk(
+        Val(0),
+        Const{typeof(_materialize_iterable)},
+        RT,
+        Tuple{Core.Typeof(arg)},
+        Val(API.DEM_ForwardMode),
+        Val(Width),
+        Val((false, false)),
+        Val(true),
+        Val(false),
+        FFIABI,
+        Val(false),
+        runtimeActivity,
+        strongZero,
+    )
+    res = fwd_thunk(Const(_materialize_iterable), arg)
+    # ForwardMode with ReturnPrimal=true returns `(shadow, primal)`.
+    return (res[2], res[1])
+end
+
+function _materialize_iter_augfwd(
+        runtimeActivity::Val{RuntimeActivity},
+        strongZero::Val{StrongZero},
+        ::Val{Width},
+        ::Val{aref},
+        prim::PT,
+        shad,
+    ) where {RuntimeActivity, StrongZero, Width, aref, PT}
+    arg = create_activity_wrapper(Val(Width), Val(true), Val(aref), prim, shad)
+    RT = Width == 1 ? Duplicated{Vector{Any}} : BatchDuplicated{Vector{Any}, Width}
+    # Conservatively mark the iterable argument as potentially modified between
+    # augmented forward and reverse because the splatted callee runs in between.
+    forward, adjoint = thunk(
+        Val(0),
+        Const{typeof(_materialize_iterable)},
+        RT,
+        Tuple{Core.Typeof(arg)},
+        Val(API.DEM_ReverseModePrimal),
+        Val(Width),
+        Val((false, true)),
+        Val(true),
+        Val(false),
+        FFIABI,
+        Val(false),
+        runtimeActivity,
+        strongZero,
+    )
+    mat_tape, res, dres = forward(Const(_materialize_iterable), arg)
+    return (res, dres, (adjoint, mat_tape, res, dres))
+end
+
+function _materialize_iter_rev(
+        ::Val{Width},
+        ::Val{aref},
+        adjoint,
+        mat_tape,
+        prim::PT,
+        batchshad,
+    ) where {Width, aref, PT}
+    shad = Width == 1 ? batchshad[1] : batchshad
+    arg = create_activity_wrapper(Val(Width), Val(true), Val(aref), prim, shad)
+    tup = adjoint(Const(_materialize_iterable), arg, mat_tape)[1]
+    darg = tup[1]
+    if darg !== nothing
+        for w in 1:Width
+            expr = Width == 1 ? darg : darg[w]
+            shad_w = batchshad[w]
+            if shad_w isa Base.RefValue
+                shad_w[] = recursive_add(shad_w[], expr)
+            else
+                throw(
+                    EnzymeNonScalarReturnException(
+                        shad_w,
+                        " darg=" * string(darg) * " w=" * string(w),
+                    ),
+                )
+            end
+        end
+    end
+    return nothing
+end
+
+function body_runtime_iterate_fwd(N, Width, wrapped, primargs, shadowargs, primtypes, active_refs)
+    mat_setup = Vector{Expr}(undef, N)
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
+        mprim = Symbol("mprim_$i")
+        mshad = Symbol("mshad_$i")
+        mactive = Symbol("mactive_$i")
+        @inbounds mat_setup[i] = quote
+            $mactive = ActivityTup[$i + 1] && !guaranteed_const($(primtypes[i]))
+            ($mprim, $mshad) = if _is_passive_iterable($(primargs[i]))
+                ($(primargs[i]), $(shadowargs[i]))
+            elseif $mactive
+                _materialize_iter_fwd(
+                    runtimeActivity,
+                    strongZero,
+                    Val($Width),
+                    $(primargs[i]),
+                    $(shadowargs[i]),
+                )
+            else
+                (_materialize_iterable($(primargs[i])), $(shadowargs[i]))
+            end
+        end
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
     end
     return quote
@@ -1212,6 +1371,7 @@ function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
             f
         end
         $(active_refs...)
+        $(mat_setup...)
         args = invoke_target_as_type(f, $(wrappedexexpand...))
         tt′ = Enzyme.vaTypeof(args...)
         FT = Core.Typeof(f)
@@ -1231,9 +1391,9 @@ function body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
 end
 
 function func_runtime_iterate_fwd(N, Width)
-    _, _, primtypes, allargs, typeargs, wrapped, _, _, active_refs, dfns =
+    primargs, shadowargs, primtypes, allargs, typeargs, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(true, N, Width, nothing, true) #=iterate=#
-    body = body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+    body = body_runtime_iterate_fwd(N, Width, wrapped, primargs, shadowargs, primtypes, active_refs)
 
     return quote
         function runtime_iterate_fwd(
@@ -1262,9 +1422,9 @@ end
         allargs...,
     ) where {ActivityTup, RuntimeActivity, StrongZero, Width, ReturnType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
-    _, _, primtypes, _, _, wrapped, _, _, active_refs, dfns =
+    primargs, shadowargs, primtypes, _, _, wrapped, _, _, active_refs, dfns =
         setup_macro_wraps(true, N, Width, :allargs, true) #=iterate=#
-    return body_runtime_iterate_fwd(N, Width, wrapped, primtypes, active_refs)
+    return body_runtime_iterate_fwd(N, Width, wrapped, primargs, shadowargs, primtypes, active_refs)
 end
 
 @generated function primal_tuple(args::Vararg{Annotation, Nargs}) where {Nargs}
@@ -1489,9 +1649,42 @@ function augfwd_with_return(
     end
 end
 
-function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs)
+function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primargs, shadowargs, primtypes, active_refs)
+    mat_setup = Vector{Expr}(undef, N)
+    mstate_syms = Vector{Symbol}(undef, N)
     wrappedexexpand = Vector{Expr}(undef, N)
     for i in 1:N
+        mprim = Symbol("mprim_$i")
+        mshad = Symbol("mshad_$i")
+        mstate = Symbol("mstate_$i")
+        maref = Symbol("maref_$i")
+        mactive = Symbol("mactive_$i")
+        aref = Symbol("active_ref_$i")
+        @inbounds mstate_syms[i] = mstate
+        @inbounds mat_setup[i] = quote
+            $mactive = ActivityTup[$i + 1] && !guaranteed_const($(primtypes[i]))
+            if _is_passive_iterable($(primargs[i]))
+                $mprim = $(primargs[i])
+                $mshad = $(shadowargs[i])
+                $mstate = nothing
+                $maref = $aref
+            elseif $mactive
+                ($mprim, $mshad, $mstate) = _materialize_iter_augfwd(
+                    runtimeActivity,
+                    strongZero,
+                    Val($Width),
+                    Val($aref),
+                    $(primargs[i]),
+                    $(shadowargs[i]),
+                )
+                $maref = DupState
+            else
+                $mprim = _materialize_iterable($(primargs[i]))
+                $mshad = $(shadowargs[i])
+                $mstate = $mprim
+                $maref = AnyState
+            end
+        end
         @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
     end
     results = Vector{Expr}(undef, Width + 1)
@@ -1506,6 +1699,7 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
         end
         refs = Base.RefValue[]
         $(active_refs...)
+        $(mat_setup...)
         args = invoke_target_as_type(f, $(wrappedexexpand...))
         tt′ = Enzyme.vaTypeof(args...)
         FT = Core.Typeof(f)
@@ -1522,15 +1716,15 @@ function body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, a
             df,
             args...,
         )::ReturnType
-        ReturnType(($(results...), (tmpvals[$(Width + 2)], refs)))
+        ReturnType(($(results...), (tmpvals[$(Width + 2)], refs, ($(mstate_syms...),))))
     end
 end
 
 function func_runtime_iterate_augfwd(N, Width)
-    _, _, primtypes, allargs, typeargs, wrapped, _, modbetween, active_refs, dfns =
+    primargs, shadowargs, primtypes, allargs, typeargs, wrapped, _, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, nothing, true) #=iterate=#
     body =
-        body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primtypes, active_refs)
+        body_runtime_iterate_augfwd(N, Width, modbetween, wrapped, primargs, shadowargs, primtypes, active_refs)
 
     return quote
         function runtime_iterate_augfwd(
@@ -1561,13 +1755,15 @@ end
         allargs...,
     ) where {ActivityTup, RuntimeActivity, StrongZero, MB, Width, ReturnType, F, DF}
     N = div(length(allargs) + 2, Width + 1) - 1
-    _, _, primtypes, _, _, wrapped, _, modbetween, active_refs, dfns =
+    primargs, shadowargs, primtypes, _, _, wrapped, _, modbetween, active_refs, dfns =
         setup_macro_wraps(false, N, Width, :allargs, true) #=iterate=#
     return body_runtime_iterate_augfwd(
         N,
         Width,
         modbetween,
         wrapped,
+        primargs,
+        shadowargs,
         primtypes,
         active_refs,
     )
@@ -1664,7 +1860,12 @@ end
                         val = @inbounds vec[idx_in_vec]
                         add_into_vec!(Base.inferencebarrier(val), $expr, vec, idx_in_vec)
                     else  # args[i] <: MixedDuplicated || args[i] <: BatchMixedDuplicated
-                        @inbounds vec[idx_in_vec] = $expr
+                        cur = @inbounds vec[idx_in_vec]
+                        if cur isa Base.RefValue
+                            cur[] = $expr
+                        else
+                            @inbounds vec[idx_in_vec] = $expr
+                        end
                     end
                 end
             else
@@ -1784,33 +1985,64 @@ function body_runtime_iterate_rev(
         wrapped,
         primargs,
         shadowargs,
+        primtypes,
         active_refs,
     )
-    shadow_ret = nothing
-    if Width == 1
-        shadowret = :(tape.shadow_return[])
-    else
-        shadowret = Expr[]
-        for w in 1:Width
-            push!(shadowret, :(tape.shadow_return[$w][]))
-        end
-        shadowret = :(($(shadowret...),))
-    end
-
+    mat_setup = Vector{Expr}(undef, N)
+    mat_rev = Vector{Expr}(undef, N)
     wrappedexexpand = Vector{Expr}(undef, N)
-    for i in 1:N
-        wrappedexexpand[i] = :($(wrapped[i])...)
-    end
     lengths = Vector{Expr}(undef, N)
+    shadowsplat = Vector{Symbol}(undef, N)
     for i in 1:N
-        lengths[i] = quote
-            ntuple_pair(Val(length($(primargs[i]))), Val($i))
+        mprim = Symbol("mprim_$i")
+        mshad = Symbol("mshad_$i")
+        mbatchshad = Symbol("mbatchshad_$i")
+        mstate = Symbol("mstate_$i")
+        maref = Symbol("maref_$i")
+        mactive = Symbol("mactive_$i")
+        aref = Symbol("active_ref_$i")
+        bs = :(($(shadowargs[i]...),))
+        single_shad = Width == 1 ? shadowargs[i][1] : bs
+        dres_batch = Width == 1 ? :(($mstate[4],)) : :($mstate[4])
+        @inbounds mat_setup[i] = quote
+            $mstate = mstates[$i]
+            if $mstate === nothing
+                $mprim = $(primargs[i])
+                $mshad = $single_shad
+                $mbatchshad = $bs
+                $maref = $aref
+                $mactive = ActivityTup[$i + 1] && !guaranteed_const($(primtypes[i]))
+            elseif $mstate isa Tuple
+                $mprim = $mstate[3]
+                $mshad = $mstate[4]
+                $mbatchshad = $dres_batch
+                $maref = DupState
+                $mactive = true
+            else
+                $mprim = $mstate
+                $mshad = $single_shad
+                $mbatchshad = $bs
+                $maref = AnyState
+                $mactive = false
+            end
         end
-    end
-
-    shadowsplat = Expr[]
-    for s in shadowargs
-        push!(shadowsplat, :(($(s...),)))
+        @inbounds mat_rev[N - i + 1] = quote
+            if $mstate isa Tuple
+                _materialize_iter_rev(
+                    Val($Width),
+                    Val($aref),
+                    $mstate[1],
+                    $mstate[2],
+                    $(primargs[i]),
+                    $bs,
+                )
+            end
+        end
+        @inbounds wrappedexexpand[i] = :($(wrapped[i])...)
+        @inbounds lengths[i] = quote
+            ntuple_pair(Val(length($mprim)), Val($i))
+        end
+        @inbounds shadowsplat[i] = mbatchshad
     end
     return quote
         f = if f isa Core.Builtin
@@ -1818,8 +2050,9 @@ function body_runtime_iterate_rev(
         else
             f
         end
-        (tape0, refs) = tape
+        (tape0, refs, mstates) = tape
         $(active_refs...)
+        $(mat_setup...)
         args = invoke_target_as_type(f, $(wrappedexexpand...))
         tt′ = Enzyme.vaTypeof(args...)
         FT = Core.Typeof(f)
@@ -1838,6 +2071,7 @@ function body_runtime_iterate_rev(
             ($(shadowsplat...),),
             args...,
         )
+        $(mat_rev...)
         return nothing
     end
 end
@@ -1859,6 +2093,7 @@ function func_runtime_iterate_rev(N, Width)
         wrapped,
         primargs,
         batchshadowargs,
+        primtypes,
         active_refs,
     )
 
@@ -1866,13 +2101,14 @@ function func_runtime_iterate_rev(N, Width)
         function runtime_iterate_rev(
                 activity::Type{Val{ActivityTup}},
                 runtimeActivity::Val{RuntimeActivity},
+                strongZero::Val{StrongZero},
                 width::Val{$Width},
                 ModifiedBetween::Val{MB},
                 tape::TapeType,
                 f::F,
                 df::DF,
                 $(allargs...),
-            ) where {ActivityTup, RuntimeActivity, MB, TapeType, F, DF, $(typeargs...)}
+            ) where {ActivityTup, RuntimeActivity, StrongZero, MB, TapeType, F, DF, $(typeargs...)}
             $body
         end
     end
@@ -1899,6 +2135,7 @@ end
         wrapped,
         primargs,
         batchshadowargs,
+        primtypes,
         active_refs,
     )
 end
@@ -2579,7 +2816,8 @@ function common_apply_iterate_fwd(offset, B, orig, gutils, normalR, shadowR)
             v2 &&
             isiter == Base.iterate &&
             istup == Base.tuple &&
-            length(orig.operands) >= offset + 4
+            length(orig.operands) >= offset + 4 &&
+            _all_passive_iterables(orig.arguments, offset + 3, enzyme_ctx)
         origops = orig.arguments
         shadowins =
             [invert_pointer(gutils, origops[i], B) for i in (offset + 3):length(origops)]

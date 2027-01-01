@@ -561,3 +561,222 @@ end
         @test res[1][2] ≈ 320.0
     end
 end
+
+struct CustomSplatIter
+    v::Vector{Float64}
+end
+Base.iterate(c::CustomSplatIter, st = 1) = st > length(c.v) ? nothing : (c.v[st]^2, st + 1)
+
+struct EnumMixedItem{T}
+    scale::Float64
+    weights::Vector{T}
+end
+
+@testset "Splatted non-passive iterables" begin
+    pts_v = Any[z -> [z[2]^2], z -> [z[3]^2]]
+    pts_s = Any[z -> z[2]^2, z -> z[3]^2]
+    pts_m = Any[z -> (z[2]^2, [z[3]^2])]
+    x = [2.0, 3.0, 5.0]
+    dx = [1.0, 1.0, 1.0]
+    dx2 = ([1.0, 0.0, 0.0], [0.0, 1.0, 1.0])
+
+    # Forward mode: Base.tuple and vcat with Base.Generator (width 1 & 2)
+    f_tup_gen(z) = (z[1]^2, (p(z) for p in pts_s)...)
+    @test autodiff(set_runtime_activity(Forward), Const(f_tup_gen), Duplicated(x, dx))[1] ==
+        (4.0, 6.0, 10.0)
+    r_tup_b = autodiff(set_runtime_activity(Forward), Const(f_tup_gen), BatchDuplicated(x, dx2))[1]
+    @test r_tup_b[1] == (4.0, 0.0, 0.0)
+    @test r_tup_b[2] == (0.0, 6.0, 10.0)
+
+    f_vcat_gen(z) = vcat(z[1]^2, (p(z) for p in pts_v)...)
+    @test autodiff(set_runtime_activity(Forward), Const(f_vcat_gen), Duplicated(x, dx))[1] ≈
+        [4.0, 6.0, 10.0]
+    r_vcat_b = autodiff(set_runtime_activity(Forward), Const(f_vcat_gen), BatchDuplicated(x, dx2))[1]
+    @test r_vcat_b[1] ≈ [4.0, 0.0, 0.0]
+    @test r_vcat_b[2] ≈ [0.0, 6.0, 10.0]
+
+    # Reverse mode: Generator yielding scalars (ActiveState) and vectors (DupState)
+    f_sum_gen_s(z) = sum(vcat(z[1]^2, (p(z) for p in pts_s)...))
+    gs = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_sum_gen_s), Active, Duplicated(x, gs))
+    @test gs ≈ [4.0, 6.0, 10.0]
+
+    f_sum_gen_v(z) = sum(vcat(z[1]^2, (p(z) for p in pts_v)...))
+    gv = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_sum_gen_v), Active, Duplicated(x, gv))
+    @test gv ≈ [4.0, 6.0, 10.0]
+
+    # ReverseSplitWithPrimal width=1 and width=2 (vector-valued vcat output)
+    mode_sp = set_runtime_activity(ReverseSplitWithPrimal)
+    fwd1, rev1 = autodiff_thunk(
+        mode_sp, Const{typeof(f_vcat_gen)}, Duplicated{Vector{Float64}}, Duplicated{Vector{Float64}}
+    )
+    for ℓ in 1:3
+        gx = zeros(3)
+        tape, y, dy = fwd1(Const(f_vcat_gen), Duplicated(x, gx))
+        @test y ≈ [4.0, 9.0, 25.0]
+        fill!(dy, 0.0)
+        dy[ℓ] = 1.0
+        rev1(Const(f_vcat_gen), Duplicated(x, gx), tape)
+        @test gx ≈ (ℓ == 1 ? [4.0, 0.0, 0.0] : ℓ == 2 ? [0.0, 6.0, 0.0] : [0.0, 0.0, 10.0])
+    end
+
+    fwd2, rev2 = autodiff_thunk(
+        mode_sp,
+        Const{typeof(f_vcat_gen)},
+        BatchDuplicated{Vector{Float64}, 2},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    gx1, gx2 = zeros(3), zeros(3)
+    tape2, y2, dy2 = fwd2(Const(f_vcat_gen), BatchDuplicated(x, (gx1, gx2)))
+    @test y2 ≈ [4.0, 9.0, 25.0]
+    fill!(dy2[1], 0.0)
+    dy2[1][2] = 1.0
+    fill!(dy2[2], 0.0)
+    dy2[2][3] = 1.0
+    rev2(Const(f_vcat_gen), BatchDuplicated(x, (gx1, gx2)), tape2)
+    @test gx1 ≈ [0.0, 6.0, 0.0]
+    @test gx2 ≈ [0.0, 0.0, 10.0]
+
+    # Generator splatted into Base.tuple in Reverse mode
+    f_tup_rev(z) = begin
+        t = (z[1]^2, (p(z) for p in pts_s)...)
+        return t[1] + 2.0 * t[2] + 3.0 * t[3]
+    end
+    gtr = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_tup_rev), Active, Duplicated(x, gtr))
+    @test gtr ≈ [4.0, 12.0, 30.0]
+
+    # Generator capturing ActiveState scalars (Forward & Reverse, width 1 & 2)
+    f_act_cap(a, b) = sum(vcat(a^2, (a * c + b for c in Any[2.0, 3.0])...))
+    da, db = autodiff(set_runtime_activity(Reverse), Const(f_act_cap), Active, Active(4.0), Active(5.0))[1]
+    @test da ≈ 13.0
+    @test db ≈ 2.0
+    @test autodiff(set_runtime_activity(Forward), Const(f_act_cap), Duplicated(4.0, 1.0), Duplicated(5.0, 0.0))[1] ≈ 13.0
+    r_act_b = autodiff(
+        set_runtime_activity(Forward),
+        Const(f_act_cap),
+        BatchDuplicated(4.0, (1.0, 0.0)),
+        BatchDuplicated(5.0, (0.0, 1.0)),
+    )[1]
+    @test r_act_b[1] ≈ 13.0
+    @test r_act_b[2] ≈ 2.0
+
+    # Batch reverse with ActiveState Generator capture
+    f_act_cap_vec(a, b) = vcat(a^2, (a * c + b for c in Any[2.0, 3.0])...)
+    fwd_ac, rev_ac = autodiff_thunk(
+        ReverseSplitWidth(mode_sp, Val(2)),
+        Const{typeof(f_act_cap_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        Active{Float64},
+        Active{Float64},
+    )
+    t_ac, y_ac, dy_ac = fwd_ac(Const(f_act_cap_vec), Active(4.0), Active(5.0))
+    @test y_ac ≈ [16.0, 13.0, 17.0]
+    fill!(dy_ac[1], 0.0)
+    dy_ac[1][2] = 1.0
+    fill!(dy_ac[2], 0.0)
+    dy_ac[2][3] = 1.0
+    (da_ac, db_ac) = rev_ac(Const(f_act_cap_vec), Active(4.0), Active(5.0), t_ac)[1]
+    @test da_ac[1] ≈ 2.0
+    @test da_ac[2] ≈ 3.0
+    @test db_ac[1] ≈ 1.0
+    @test db_ac[2] ≈ 1.0
+
+    # Generator capturing MixedState (Active scalar + Duplicated Vector), width 1 & 2
+    f_mix_cap(a, z) = sum(vcat(a^2, (a * p(z) for p in pts_s)...))
+    gz = zeros(3)
+    da_m, _ = autodiff(set_runtime_activity(Reverse), Const(f_mix_cap), Active, Active(2.0), Duplicated(x, gz))[1]
+    @test da_m ≈ 2 * 2.0 + 9.0 + 25.0
+    @test gz ≈ [0.0, 12.0, 20.0]
+
+    f_mix_cap_vec(a, z) = vcat(a^2, (a * p(z) for p in pts_s)...)
+    fwd_mc, rev_mc = autodiff_thunk(
+        mode_sp,
+        Const{typeof(f_mix_cap_vec)},
+        BatchDuplicated{Vector{Float64}, 2},
+        Active{Float64},
+        BatchDuplicated{Vector{Float64}, 2},
+    )
+    gz1, gz2 = zeros(3), zeros(3)
+    t_mc, _, dy_mc = fwd_mc(Const(f_mix_cap_vec), Active(2.0), BatchDuplicated(x, (gz1, gz2)))
+    fill!(dy_mc[1], 0.0)
+    dy_mc[1][2] = 1.0
+    fill!(dy_mc[2], 0.0)
+    dy_mc[2][3] = 1.0
+    (da_mc, _) = rev_mc(Const(f_mix_cap_vec), Active(2.0), BatchDuplicated(x, (gz1, gz2)), t_mc)[1]
+    @test da_mc[1] ≈ 9.0
+    @test da_mc[2] ≈ 25.0
+    @test gz1 ≈ [0.0, 12.0, 0.0]
+    @test gz2 ≈ [0.0, 0.0, 20.0]
+
+    # Generator yielding MixedState tuples (Float64, Vector{Float64})
+    f_mix_el(z) = begin
+        t = (z[1]^2, (p(z) for p in pts_m)...)
+        return t[1] + t[2][1] + sum(t[2][2])
+    end
+    gm = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_mix_el), Active, Duplicated(x, gm))
+    @test gm ≈ [4.0, 6.0, 10.0]
+
+    # SizeUnknown iterator (Iterators.filter) — active, constant, and empty
+    f_filt(z) = sum(vcat(0.0, Iterators.filter(v -> v > 0.0, z)...))
+    gf = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_filt), Active, Duplicated([-1.0, 2.0, 3.0], gf))
+    @test gf ≈ [0.0, 1.0, 1.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_filt), Duplicated([-1.0, 2.0, 3.0], dx))[1] ≈ 2.0
+
+    f_cfilt(z) = sum(vcat(z[1], Iterators.filter(v -> v > 2.0, 1.0:5.0)...))
+    gcf = zeros(2)
+    autodiff(set_runtime_activity(Reverse), Const(f_cfilt), Active, Duplicated([3.0, 4.0], gcf))
+    @test gcf ≈ [1.0, 0.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_cfilt), Duplicated([3.0, 4.0], [1.0, 1.0]))[1] ≈ 1.0
+
+    f_empty(z) = sum(vcat(z[1]^2, Iterators.filter(v -> v > 100.0, z)...))
+    ge = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_empty), Active, Duplicated(x, ge))
+    @test ge ≈ [4.0, 0.0, 0.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_empty), Duplicated(x, dx))[1] ≈ 4.0
+
+    # Custom non-indexable iterator, zip, flatten, and multiple splatted iterables
+    f_cust(z) = sum(vcat(0.0, CustomSplatIter(z)...))
+    gc = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_cust), Active, Duplicated(x, gc))
+    @test gc ≈ [4.0, 6.0, 10.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_cust), Duplicated(x, dx))[1] ≈ 20.0
+
+    f_zip(z) = sum(first, vcat((0.0, 0.0), Iterators.zip(z, 2 .* z)...))
+    gzp = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_zip), Active, Duplicated(x, gzp))
+    @test gzp ≈ [1.0, 1.0, 1.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_zip), Duplicated(x, dx))[1] ≈ 3.0
+
+    f_flat(z) = sum(vcat(0.0, Iterators.flatten((z, 2 .* z))...))
+    gfl = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_flat), Active, Duplicated(x, gfl))
+    @test gfl ≈ [3.0, 3.0, 3.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_flat), Duplicated(x, dx))[1] ≈ 9.0
+
+    pts1 = Any[z -> z[1]^2]
+    pts2 = Any[z -> z[2]^3, z -> z[3]^2]
+    f_multi(z) = sum(vcat((p(z) for p in pts1)..., (p(z) for p in pts2)...))
+    gmu = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_multi), Active, Duplicated(x, gmu))
+    @test gmu ≈ [4.0, 27.0, 10.0]
+    @test autodiff(set_runtime_activity(Forward), Const(f_multi), Duplicated(x, dx))[1] ≈ 41.0
+
+    # Static activity (without set_runtime_activity) with concrete Generator
+    f_static_gen(z) = sum(vcat(0.0, (z[i]^2 for i in 1:3)...))
+    gsg = zeros(3)
+    autodiff(Reverse, Const(f_static_gen), Active, Duplicated(x, gsg))
+    @test gsg ≈ [4.0, 6.0, 10.0]
+    @test autodiff(Forward, Const(f_static_gen), Duplicated(x, dx))[1] ≈ 20.0
+
+    # Generator over enumerate of heterogeneous MixedState items (exercises runtime_tuple_rev
+    # with runtime-inactive MixedState values)
+    items = Any[EnumMixedItem(2.0, [1.0, 3.0]), EnumMixedItem(4.0, [0.5f0, 1.5f0])]
+    f_enum_items(z) = sum(vcat(z[1]^2, (it.scale * z[i + 1] * Float64(it.weights[1]) for (i, it) in enumerate(items))...))
+    gei = zeros(3)
+    autodiff(set_runtime_activity(Reverse), Const(f_enum_items), Active, Duplicated(x, gei))
+    @test gei ≈ [4.0, 2.0, 2.0]
+end
