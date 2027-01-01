@@ -1919,13 +1919,14 @@ end
         @test !any(bb -> LLVM.name(bb) == "merge2", mod.functions["dominated_cuts"].blocks)
         @test !any(bb -> LLVM.name(bb) == "body", mod.functions["loop_header_cut"].blocks)
         @test @filecheck begin
-            @check_label "@dominated_cuts"
             @check_label "merge1:"
             @check "unreachable"
-            @check_label "@loop_header_cut"
+            string(mod.functions["dominated_cuts"])
+        end
+        @test @filecheck begin
             @check_label "hdr:"
             @check "unreachable"
-            string(mod)
+            string(mod.functions["loop_header_cut"])
         end
     end
 end
