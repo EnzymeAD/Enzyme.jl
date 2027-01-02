@@ -512,11 +512,9 @@ const _SparseMatrixCSCOrAdjTrans = Union{
     _SparseMatrixCSCAdjTrans,
 }
 
-@inline _sparse_copy(A::SparseArrays.SparseMatrixCSCUnion) = copy(A)
-@inline _sparse_copy(A::Adjoint{<:Any, <:SparseArrays.SparseMatrixCSCUnion}) =
-    Adjoint(copy(parent(A)))
-@inline _sparse_copy(A::Transpose{<:Any, <:SparseArrays.SparseMatrixCSCUnion}) =
-    Transpose(copy(parent(A)))
+@inline _sparse_copy(A) = copy(A)
+@inline _sparse_copy(A::Adjoint) = Adjoint(copy(parent(A)))
+@inline _sparse_copy(A::Transpose) = Transpose(copy(parent(A)))
 
 @inline _sparse_mul_copy_type(::Type{T}) where {T <: Array} = T
 @inline _sparse_mul_copy_type(::Type{T}) where {T <: StridedArray} =
@@ -566,16 +564,22 @@ end
     end
 end
 
-function EnzymeRules.augmented_primal(
-        config::EnzymeRules.RevConfig,
-        func::Const{typeof(LinearAlgebra.mul!)},
-        ::Type{RT},
-        C::Annotation{CT},
-        A::Annotation{AT},
-        B::Annotation{BT},
-        α::Annotation{<:Number},
-        β::Annotation{<:Number},
-    ) where {RT, CT <: StridedVecOrMat, AT <: _SparseMatrixCSCOrAdjTrans, BT <: StridedVecOrMat}
+EnzymeRules.augmented_primal(
+    config::EnzymeRules.RevConfig,
+    func::Const{typeof(LinearAlgebra.mul!)},
+    ::Type,
+    C::Annotation{<:StridedVecOrMat},
+    A::Annotation{<:_SparseMatrixCSCOrAdjTrans},
+    B::Annotation{<:StridedVecOrMat},
+    α::Annotation{<:Number},
+    β::Annotation{<:Number},
+) = _sparse_mul_augmented_primal(config, func, C, A, B, α, β)
+
+# Shared with the sparse GPU matrices, which only need their own methods of
+# `_sparse_accumulate_outer!` and `_sparse_adjoint_mul_and_dot!`.
+function _sparse_mul_augmented_primal(
+        config, func, C::Annotation{CT}, A::Annotation{AT}, B::Annotation{BT}, α, β
+    ) where {CT, AT, BT}
     any_C = _any_active(config, C)
     any_A = _any_active(config, A)
     any_B = _any_active(config, B)
@@ -863,17 +867,19 @@ end
     return (dα_i, dβ_i)::Tuple{Rα, Rβ}
 end
 
-function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfig,
-        func::Const{typeof(LinearAlgebra.mul!)},
-        ::Type{RT},
-        tape::_SparseMulTape,
-        C::Annotation{<:StridedVecOrMat},
-        A::Annotation{<:_SparseMatrixCSCOrAdjTrans},
-        B::Annotation{<:StridedVecOrMat},
-        α::Annotation{<:Number},
-        β::Annotation{<:Number},
-    ) where {RT}
+EnzymeRules.reverse(
+    config::EnzymeRules.RevConfig,
+    ::Const{typeof(LinearAlgebra.mul!)},
+    ::Type,
+    tape::_SparseMulTape,
+    C::Annotation{<:StridedVecOrMat},
+    A::Annotation{<:_SparseMatrixCSCOrAdjTrans},
+    B::Annotation{<:StridedVecOrMat},
+    α::Annotation{<:Number},
+    β::Annotation{<:Number},
+) = _sparse_mul_reverse(config, tape, C, A, B, α, β)
+
+function _sparse_mul_reverse(config, tape::_SparseMulTape, C, A, B, α, β)
     N = EnzymeRules.width(config)
     if N == 1
         dα, dβ = _sparse_mul_reverse_lane!(
@@ -958,16 +964,18 @@ end
     return nothing
 end
 
-function EnzymeRules.forward(
-        config::EnzymeRules.FwdConfig,
-        func::Const{typeof(LinearAlgebra.mul!)},
-        ::Type{RT},
-        C::Annotation{CT},
-        A::Annotation{AT},
-        B::Annotation{BT},
-        α::Annotation{<:Number},
-        β::Annotation{<:Number},
-    ) where {RT, CT <: StridedVecOrMat, AT <: _SparseMatrixCSCOrAdjTrans, BT <: StridedVecOrMat}
+EnzymeRules.forward(
+    config::EnzymeRules.FwdConfig,
+    func::Const{typeof(LinearAlgebra.mul!)},
+    ::Type,
+    C::Annotation{<:StridedVecOrMat},
+    A::Annotation{<:_SparseMatrixCSCOrAdjTrans},
+    B::Annotation{<:StridedVecOrMat},
+    α::Annotation{<:Number},
+    β::Annotation{<:Number},
+) = _sparse_mul_forward(config, func, C, A, B, α, β)
+
+function _sparse_mul_forward(config, func, C, A, B, α, β)
     N = EnzymeRules.width(config)
     if !(C isa Const)
         for i in 1:N
