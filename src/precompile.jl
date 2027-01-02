@@ -180,6 +180,57 @@ using PrecompileTools: @setup_workload, @compile_workload
                 EnzymeContext,
             ),
         )
+        @static if VERSION >= v"1.12-"
+            interp_t = Compiler.Interpreter.EnzymeInterpreter{Nothing}
+            infstate_t = Core.Compiler.InferenceState isa UnionAll ?
+                Core.Compiler.InferenceState{interp_t} :
+                Core.Compiler.InferenceState
+            precompile(
+                Compiler.Interpreter.try_stub_custom_rule,
+                (interp_t, Core.MethodInstance),
+            )
+            precompile(
+                Compiler.stub_primal_function!,
+                (LLVM.Function, Core.MethodInstance, Type{Float64}, Core.CodeInstance, EnzymeContext),
+            )
+            precompile(
+                Compiler.lower_primal_stubs!,
+                (LLVM.Module, UInt, EnzymeContext, LLVM.Function, Nothing),
+            )
+            precompile(
+                Compiler.lower_primal_stubs!,
+                (LLVM.Module, UInt, EnzymeContext, LLVM.Function, LLVM.Function),
+            )
+            precompile(
+                Core.Compiler.typeinf_ext,
+                (interp_t, Core.MethodInstance, UInt8),
+            )
+            @static if Compiler.Interpreter.HAS_TYPEINF_EDGE_RECURSED
+                precompile(
+                    Core.Compiler.typeinf_edge,
+                    (interp_t, Method, DataType, Core.SimpleVector, infstate_t, Bool, Bool, Bool),
+                )
+            else
+                precompile(
+                    Core.Compiler.typeinf_edge,
+                    (interp_t, Method, DataType, Core.SimpleVector, infstate_t, Bool, Bool),
+                )
+            end
+            precompile(
+                Core.Compiler.bail_out_const_call,
+                (
+                    interp_t,
+                    Core.Compiler.MethodCallResult,
+                    Core.Compiler.StmtInfo,
+                    Core.MethodMatch,
+                    infstate_t,
+                ),
+            )
+            precompile(
+                Core.Compiler.concrete_eval_invoke,
+                (interp_t, Core.CodeInstance, Vector{Any}, Core.Compiler.IRInterpretationState),
+            )
+        end
     end
 
     # Everything the workload cached belongs to this process: thunks are held as JIT

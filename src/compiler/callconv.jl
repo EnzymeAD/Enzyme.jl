@@ -643,6 +643,218 @@ function invoke_codegen!(
 end
 
 """
+    stub_primal_function!(llvmfn, mi, RT, stub_ci, enzyme_ctx)
+
+Turn a stubbed custom-ruled primal function `llvmfn` (emitted from a
+1-instruction `ReturnNode()` stub `CodeInfo` to obtain Julia's exact
+specialized signature without inferring or emitting its call graph) into a
+declaration tagged with `enzymejl_primal_stub`.
+
+Active calls are replaced by the custom rule during differentiation and the
+unused declaration is erased in [`lower_primal_stubs!`](@ref). Surviving
+inactive calls are rewritten directly at their call sites to call the natively
+compiled entry point via [`declare_native!`](@ref).
+"""
+function stub_primal_function!(
+        llvmfn::LLVM.Function,
+        mi::Core.MethodInstance,
+        @nospecialize(RT::Type),
+        stub_ci::Core.CodeInstance,
+        enzyme_ctx::EnzymeContext,
+    )
+    for bb in collect(LLVM.blocks(llvmfn))
+        LLVM.erase!(bb)
+    end
+    LLVM.API.LLVMGlobalEraseMetadata(llvmfn, LLVM.MD_dbg)
+    llvmfn.linkage = LLVM.Linkage.External
+    push!(llvmfn.function_attributes, StringAttribute("enzymejl_primal_stub"))
+
+    # Julia's sret and return-roots slots are pure outputs (never read by the
+    # callee). Mark them `writeonly` so Enzyme's activity analysis sees that
+    # passing caller stack slots to an inactive stubbed call does not read
+    # active data, matching what LLVM's FunctionAttrs infers from a real body.
+    _, sret, returnRoots = get_return_info(RT)
+    if sret !== nothing
+        push!(llvmfn.parameter_attributes[1], EnumAttribute(:writeonly))
+        if returnRoots !== nothing
+            push!(llvmfn.parameter_attributes[2], EnumAttribute(:writeonly))
+        end
+    end
+
+    push!(enzyme_ctx.edges, mi)
+    @static if VERSION >= v"1.12-"
+        push!(enzyme_ctx.edges, stub_ci)
+    end
+    return nothing
+end
+
+function is_rootable_alloca(@nospecialize(val::LLVM.Value), caller::LLVM.Function)::Bool
+    base, offset = get_base_and_offset(val; offsetAllowed = true, inttoptr = false, addrcast = false)
+    (base isa LLVM.AllocaInst && offset == 0) || return false
+    return base.parent == first(caller.blocks) && base.operands[1] isa LLVM.ConstantInt
+end
+
+"""
+    lower_primal_stubs!(mod, world, enzyme_ctx, keep1, keep2)
+
+Resolve all `enzymejl_primal_stub` declarations remaining in `mod` after
+differentiation (and before `post_optimize!` / `fixup_callconv!`).
+
+Declarations whose calls were all replaced by custom rules are erased outright.
+Any surviving inactive `CallInst` is rewritten in place to call the function's
+natively compiled entry point via [`declare_native!`](@ref) (which carries
+`enzymejl_native_invoke`, allowing outer nested differentiation to materialize
+the real primal body via [`materialize_native_invokes!`](@ref)).
+"""
+function lower_primal_stubs!(
+        mod::LLVM.Module,
+        world::UInt,
+        enzyme_ctx::EnzymeContext,
+        keep1::Union{Nothing, LLVM.Function} = nothing,
+        keep2::Union{Nothing, LLVM.Function} = nothing,
+    )
+    for llvmfn in collect(mod.functions)
+        haskey(llvmfn.function_attributes, "enzymejl_primal_stub") || continue
+        delete!(llvmfn.function_attributes, "enzymejl_primal_stub")
+
+        uses = collect(llvmfn.uses)
+        if isempty(uses)
+            if llvmfn != keep1 && llvmfn != keep2
+                eraseInst(mod, llvmfn)
+            end
+            continue
+        end
+
+        mi, RT = enzyme_custom_extract_mi(llvmfn)
+        native_ci = codeinst(mi, world)
+        native_ci === nothing && error("Enzyme: missing native CodeInstance for custom-rule stub $mi")
+        specptr, _ = Interpreter.codeinst_entry(native_ci)
+        specptr == C_NULL && error("Enzyme: missing specialized entry point for custom-rule stub $mi")
+
+        def = mi.def::Method
+        native_name = "ejl_primal_stub_" * GPUCompiler.safe_name(string(def.name))::String * "_" * string(convert(UInt, pointer_from_objref(mi)))
+        native_fn = get(mod.functions, native_name, nothing)
+        if native_fn === nothing
+            native_fn = declare_native!(mod, mi, RT, specptr, native_name, world)
+        end
+
+        @static if VERSION >= v"1.12-"
+            push!(enzyme_ctx.edges, native_ci)
+        end
+
+        _, sret, returnRoots = get_return_info(RT)
+        sret_lty = (sret !== nothing && !is_sret_union(RT)) ? sret_ty(native_fn, 1, nothing, false) : nothing
+        sret_tracked = sret_lty !== nothing ? CountTrackedPointers(sret_lty) : nothing
+        need_sret_alloca = sret_tracked !== nothing && sret_tracked.count > 0
+        sret_copy_jlvalues = sret_tracked !== nothing && (VERSION < v"1.12-" || sret_tracked.all)
+
+        nroots = returnRoots !== nothing ? return_roots_count(returnRoots) : 0
+        roots_lty = returnRoots !== nothing ? convert(LLVMType, eltype(returnRoots)) : nothing
+
+        nparams = collect(native_fn.parameters)
+        gc_idx = has_gcstack_arg(native_fn) ? gcstack_arg_index(native_fn) : 0
+        is_void = llvmfn.function_type.return_type isa LLVM.VoidType
+
+        LLVM.@dispose B = IRBuilder() begin
+            for u in uses
+                ci = u.user
+                if !(ci isa LLVM.CallInst && ci.called_operand == llvmfn)
+                    error("Enzyme: unexpected non-call use of custom-rule stub $mi: $(string(ci))")
+                end
+                caller = ci.parent.parent
+                position!(B, LLVM.before(ci))
+                cargs = collect(ci.arguments)
+                args = LLVM.Value[]
+                pidx = 1
+                for i in 1:length(nparams)
+                    if i == gc_idx
+                        push!(args, emit_pgcstack(B))
+                    else
+                        push!(args, cargs[pidx])
+                        pidx += 1
+                    end
+                end
+
+                # `enzyme-fixup-julia` skips declarations, so if reverse-mode
+                # caching promoted a stub's `sret` or `returnRoots` slot off the
+                # stack (e.g. to `malloc` when Julia 1.12+ split-roots leaves
+                # tracked fields untouched in `sret`), stage through a static
+                # entry-block `alloca` so `LateLowerGCFrame` / `MarkReturnRootsPass`
+                # always sees a rootable stack slot.
+                orig_sret = nothing
+                if need_sret_alloca && !is_rootable_alloca(args[1], caller)
+                    orig_sret = args[1]
+                    args[1] = LLVM.@dispose EB = IRBuilder() begin
+                        position!(EB, LLVM.at_begin(first(caller.blocks)))
+                        alloca!(EB, sret_lty, "stub_sret")
+                    end
+                end
+
+                orig_roots = nothing
+                if roots_lty !== nothing && !is_rootable_alloca(args[2], caller)
+                    orig_roots = args[2]
+                    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+                    tmp_roots = LLVM.@dispose EB = IRBuilder() begin
+                        position!(EB, LLVM.at_begin(first(caller.blocks)))
+                        alloca!(EB, roots_lty, "stub_roots")
+                    end
+                    for k in 0:(nroots - 1)
+                        gep = inbounds_gep!(B, roots_lty, tmp_roots, to_llvm(Cuint[k]))
+                        store!(B, LLVM.null(T_prjlvalue), gep)
+                    end
+                    args[2] = tmp_roots
+                end
+
+                bundles = collect(ci.operand_bundles)
+                res = if isempty(bundles)
+                    call!(B, native_fn.function_type, native_fn, args)
+                else
+                    call!(B, native_fn.function_type, native_fn, args, bundles, "")
+                end
+                res.callconv = native_fn.callconv
+                copy_abi_attrs!(res, native_fn)
+                if ci.debug_location !== nothing
+                    res.debug_location = ci.debug_location
+                end
+                pidx = 1
+                for i in 1:length(nparams)
+                    for attr in collect(native_fn.parameter_attributes[i])
+                        if is_sret_attr(attr) ||
+                                is_string_attr(attr, "enzymejl_sret_union_bytes") ||
+                                is_string_attr(attr, "enzymejl_returnRoots")
+                            push!(res.argument_attributes[i], attr)
+                        end
+                    end
+                    if i != gc_idx
+                        for attr in collect(ci.argument_attributes[pidx])
+                            if is_string_attr(attr, "julia.return_roots")
+                                push!(res.argument_attributes[i], attr)
+                            end
+                        end
+                        pidx += 1
+                    end
+                end
+                if orig_sret !== nothing
+                    copy_struct_into!(B, sret_lty, orig_sret, args[1], sret_copy_jlvalues)
+                end
+                if orig_roots !== nothing
+                    copy_struct_into!(B, roots_lty, orig_roots, args[2], true)
+                end
+                if !is_void
+                    replace_uses!(ci, res)
+                end
+                erase!(ci)
+            end
+        end
+
+        if isempty(llvmfn.uses) && llvmfn != keep1 && llvmfn != keep2
+            eraseInst(mod, llvmfn)
+        end
+    end
+    return nothing
+end
+
+"""
     materialize_native_invokes!(mode, mod)
 
 Give every natively called function that `mod` declares a body, so that
@@ -707,6 +919,8 @@ function materialize_native_invokes!(mode::API.CDerivativeMode, mod::LLVM.Module
         fattrs = fn.function_attributes
         delete!(fattrs, "enzymejl_needs_restoration")
         delete!(fattrs, "enzymejl_native_invoke")
+        delete!(fattrs, "enzymejl_mi")
+        delete!(fattrs, "enzymejl_rt")
         push!(fattrs, EnumAttribute(:alwaysinline))
         fn.linkage = LLVM.Linkage.Internal
     end

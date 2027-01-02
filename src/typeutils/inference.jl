@@ -22,6 +22,7 @@ function primal_interp_world(
         world::UInt
     )
     mode = Enzyme.API.DEM_ReverseModeCombined
+    stub = host_stub_custom_rules()
 
     CT = @static if VERSION >= v"1.11.0-DEV.1552"
         EnzymeCacheToken(
@@ -29,7 +30,8 @@ function primal_interp_world(
             world,
             false,
             true,
-            true
+            true,
+            stub
         )
     else
         Enzyme.Compiler.GLOBAL_REV_CACHE
@@ -43,6 +45,7 @@ function primal_interp_world(
         world::UInt
     )
     mode = Enzyme.API.DEM_ForwardMode
+    stub = host_stub_custom_rules()
 
     CT = @static if VERSION >= v"1.11.0-DEV.1552"
         EnzymeCacheToken(
@@ -50,7 +53,8 @@ function primal_interp_world(
             world,
             true,
             false,
-            true
+            true,
+            stub
         )
     else
         Enzyme.Compiler.GLOBAL_FWD_CACHE
