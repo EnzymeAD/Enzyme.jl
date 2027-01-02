@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..cached_has_attribute_preserving_rule, ..method_tables
+import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..cached_is_inactive_noinl, ..cached_has_attribute_preserving_rule, ..method_tables
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -170,9 +170,10 @@ struct EnzymeInterpreter{T} <: AbstractInterpreter
     within_autodiff_rewrite::Bool
 
     # When true (host JIT on Julia 1.12+ with GPUCompiler 2), do not infer a function
-    # that has a forward or reverse rule and that Julia calls rather than inlines: give it
-    # a stub `CodeInstance` instead (see `try_stub_custom_rule`). Derived from the
-    # `EnzymeCacheToken` so the interpreter and its cache partition cannot disagree.
+    # that has a forward, reverse, or inactive rule and that Julia calls rather than
+    # inlines: give it a stub `CodeInstance` instead (see `try_stub_custom_rule`). Derived
+    # from the `EnzymeCacheToken` so the interpreter and its cache partition cannot
+    # disagree.
     stub_custom_rules::Bool
 
     handler::T
@@ -1958,12 +1959,12 @@ function codeinst_entry(ci::Core.CodeInstance)
     return (specialized ? specfptr : C_NULL, invokeptr)
 end
 
-# A function with a forward or reverse rule is not inferred when `interp.stub_custom_rules`
-# is set. Its `CodeInstance` in Enzyme's cache is a stub instead: it has the return type,
-# the effects and the world range of the natively compiled `CodeInstance`, and a
-# placeholder for source. Julia's codegen emits the placeholder with the function's
-# specialized signature, and `prepare_llvm` turns that into a declaration (see
-# `stub_primal_function!`).
+# A function with a forward, reverse, or inactive rule is not inferred when
+# `interp.stub_custom_rules` is set. Its `CodeInstance` in Enzyme's cache is a stub
+# instead: it has the return type, the effects and the world range of the natively compiled
+# `CodeInstance`, and a placeholder for source. Julia's codegen emits the placeholder with
+# the function's specialized signature, and `prepare_llvm` turns that into a declaration
+# (see `stub_primal_function!`).
 #
 # The placeholder is not what the function does: read as code, it never returns. Nothing
 # in inference may read it. The inliner does not (`src_inlining_policy`), and neither does
@@ -2030,10 +2031,10 @@ const HAS_MERGED_FILL_CODEINST = isdefined(Core.Compiler, :CI_FLAGS_UNIQUE_BACKE
     Return the stub of `mi` in the cache of `interp`, making it first when `mi` is to be
     stubbed and the cache has no `CodeInstance` for it. Return `nothing` when `mi` is
     inferred like any other function: `interp` does not stub or has an overlay method
-    table, the cache already holds its inferred code, it has no forward or reverse rule (see
-    `enzyme_call_kind`), its rule keeps the attributes of its body, or Julia has no natively
-    compiled entry point with the specialized signature to call in its place (see
-    `Enzyme.Compiler.native_codeinst`).
+    table, the cache already holds its inferred code, it has no forward, reverse, or
+    inactive (`inactive` / `inactive_noinl`) rule (see `enzyme_call_kind`), its rule keeps
+    the attributes of its body, or Julia has no natively compiled entry point with the
+    specialized signature to call in its place (see `Enzyme.Compiler.native_codeinst`).
     """
     function try_stub_custom_rule(@nospecialize(interp::EnzymeInterpreter), mi::MethodInstance)::Union{Nothing, Core.CodeInstance}
         interp.stub_custom_rules || return nothing
@@ -2050,8 +2051,19 @@ const HAS_MERGED_FILL_CODEINST = isdefined(Core.Compiler, :CI_FLAGS_UNIQUE_BACKE
         length(specTypes.parameters) == Int(m.nargs) || return nothing
         simp = simplify_kw(specTypes)
         kind = enzyme_call_kind(interp, simp)
-        (kind === :frule || kind === :rrule) || return nothing
-        cached_has_attribute_preserving_rule(simp, interp.world) && return nothing
+        if kind === :frule || kind === :rrule
+            cached_has_attribute_preserving_rule(simp, interp.world) && return nothing
+        elseif kind === :inactive
+            # `EnzymeRules.inactive` functions are never differentiated.
+        elseif kind === nothing &&
+                interp.inactive_rules &&
+                !is_alwaysinline_func(simp) &&
+                cached_is_inactive_noinl(simp, interp.world, Core.Compiler.method_table(interp))
+            # `EnzymeRules.inactive_noinl` functions are never differentiated; inlineable
+            # ones remain inlineable because `call_convention === :call` below rejects them.
+        else
+            return nothing
+        end
 
         native_ci = Enzyme.Compiler.codeinst(mi, interp.world)
         native_ci === nothing && return nothing
