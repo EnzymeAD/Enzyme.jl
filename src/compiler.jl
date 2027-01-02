@@ -238,11 +238,11 @@ GPUCompiler.runtime_module(::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
 # both majors; every version split below keys on this one probe.
 const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
 
-# Whether jobs for the host give a function that has a rule a stub instead of inferring it
-# (see `Interpreter.try_stub_custom_rule`). A stub stands for a native entry point of this
-# process, so a package image must not hold one. GPUCompiler 1.x takes no source from a
-# `CodeInstance`: it infers every callee again with `typeinf_code`, whether it has a stub
-# or not.
+# Whether jobs for the host give a function that has a rule (or is inactive) a stub
+# instead of inferring it (see `Interpreter.try_stub_custom_rule`). A stub stands for a
+# native entry point of this process, so a package image must not hold one. GPUCompiler 1.x
+# takes no source from a `CodeInstance`: it infers every callee again with `typeinf_code`,
+# whether it has a stub or not.
 host_stub_custom_rules()::Bool =
     VERSION >= v"1.12-" && HAS_GPUCOMPILER_2 && !generating_output()
 
@@ -432,7 +432,12 @@ if VERSION >= v"1.11.0-DEV.1552"
         method_tables,
         is_forward ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.forward, Tuple{<:EnzymeCore.EnzymeRules.FwdConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}, world)...,) : nothing,
         is_reverse ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.augmented_primal, Tuple{<:EnzymeCore.EnzymeRules.RevConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}, world)...,) : nothing,
-        inactive_rule ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive, Tuple{Vararg{Any}}, world)...,) : nothing,
+        if inactive_rule
+            ina = (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive, Tuple{Vararg{Any}}, world)...,)
+            stub_custom_rules ? (ina, (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive_noinl, Tuple{Vararg{Any}}, world)...,)) : ina
+        else
+            nothing
+        end,
         stub_custom_rules
     )
 

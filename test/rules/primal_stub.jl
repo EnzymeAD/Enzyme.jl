@@ -419,4 +419,167 @@ end
     end
 end
 
+# --- Inactive and inactive_noinl stubbing fixtures ---
+
+@noinline _inactive_only_sentinel(x::Float64) = 3.0 * x + 2.0
+@noinline _inactive_noinl_sentinel(x::Float64) = 4.0 * x + 1.0
+
+@noinline stub_inactive_scalar(x::Float64) = _inactive_only_sentinel(x)
+EnzymeRules.inactive(::typeof(stub_inactive_scalar), ::Float64) = nothing
+
+@noinline stub_inactive_boxed(x::Float64) = Float64[x + 1.0, 2.0 * x]
+EnzymeRules.inactive(::typeof(stub_inactive_boxed), ::Float64) = nothing
+
+@noinline stub_inactive_sret_roots(x::Float64) = (2.0 * x, Float64[x + 3.0])
+EnzymeRules.inactive(::typeof(stub_inactive_sret_roots), ::Float64) = nothing
+
+@noinline stub_inactive_union(x::Float64) = x > 0 ? 3.0 * x : nothing
+EnzymeRules.inactive(::typeof(stub_inactive_union), ::Float64) = nothing
+
+const _INACTIVE_VOID_SINK = Ref{Float64}(0.0)
+@noinline function stub_inactive_void!(x::Float64)
+    _INACTIVE_VOID_SINK[] = _inactive_only_sentinel(x)
+    return nothing
+end
+EnzymeRules.inactive(::typeof(stub_inactive_void!), ::Float64) = nothing
+
+@noinline stub_inactive_noinl_scalar(x::Float64) = _inactive_noinl_sentinel(x)
+EnzymeRules.inactive_noinl(::typeof(stub_inactive_noinl_scalar), ::Float64) = nothing
+
+# Small inlineable `inactive_noinl` function: must stay `:inline` (not stubbed).
+stub_inactive_noinl_small(x::Float64) = floor(Int, 2.0 * x + 5.0)
+EnzymeRules.inactive_noinl(::typeof(stub_inactive_noinl_small), ::Float64) = nothing
+
+call_stub_inactive_scalar(x) = x + stub_inactive_scalar(x)
+call_stub_inactive_boxed(x) = x * sum(stub_inactive_boxed(x))
+function call_stub_inactive_sret_roots(x)
+    a, v = stub_inactive_sret_roots(x)
+    return x * (a + v[1])
+end
+function call_stub_inactive_union(x)
+    r = stub_inactive_union(x)
+    return r === nothing ? -x : x * r
+end
+function call_stub_inactive_void(x)
+    stub_inactive_void!(x)
+    return 5.0 * x
+end
+call_stub_inactive_noinl(x) = x + stub_inactive_noinl_scalar(x)
+call_stub_inactive_noinl_small(x) = x + Float64(stub_inactive_noinl_small(x))
+
+# Foldable wrappers and call-site `@inline @invoke` over stubbed inactive functions.
+semi_inactive_default(x, y = 2.0) = x + stub_inactive_scalar(y)
+semi_inactive_inline_invoke(x, flag) = x + (flag ? @inline(@invoke stub_inactive_scalar(x::Float64)) : 0.0)
+semi_inactive_noinl_default(x, y = 2.0) = x + stub_inactive_noinl_scalar(y)
+
+# Nested Forward-over-Reverse through stubbed `inactive` and `inactive_noinl` callees.
+nested_inactive_inner(x, c) = x * stub_inactive_scalar(c)
+nested_inactive_outer(c) = autodiff(Reverse, nested_inactive_inner, Active, Active(1.0), Const(c))[1][1]
+nested_inactive_noinl_inner(x, c) = x * stub_inactive_noinl_scalar(c)
+nested_inactive_noinl_outer(c) = autodiff(Reverse, nested_inactive_noinl_inner, Active, Active(1.0), Const(c))[1][1]
+
+# Targets for `inactive_noinl` rule addition invalidation and method redefinition.
+@noinline stub_late_inactive_noinl(x::Float64) = 3.0 * x
+call_late_inactive_noinl(x) = x + stub_late_inactive_noinl(x)
+
+@noinline stub_inactive_redef(x::Float64) = 2.0 * x
+EnzymeRules.inactive(::typeof(stub_inactive_redef), ::Float64) = nothing
+call_inactive_redef(x) = x * stub_inactive_redef(x)
+
+@testset "Inactive and inactive_noinl stubbing" begin
+    # Callee and top-level root (Reverse & ForwardWithPrimal)
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_scalar, Active, Active(3.0)) == ((1.0,), 14.0)
+    @test autodiff(ForwardWithPrimal, call_stub_inactive_scalar, Duplicated(3.0, 1.0)) == (1.0, 14.0)
+    @test autodiff(ReverseWithPrimal, stub_inactive_scalar, Active, Active(3.0)) == ((0.0,), 11.0)
+    @test autodiff(ForwardWithPrimal, stub_inactive_scalar, Duplicated(3.0, 1.0)) == (0.0, 11.0)
+
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_noinl, Active, Active(3.0)) == ((1.0,), 16.0)
+    @test autodiff(ForwardWithPrimal, call_stub_inactive_noinl, Duplicated(3.0, 1.0)) == (1.0, 16.0)
+    @test autodiff(ReverseWithPrimal, stub_inactive_noinl_scalar, Active, Active(3.0)) == ((0.0,), 13.0)
+    @test autodiff(ForwardWithPrimal, stub_inactive_noinl_scalar, Duplicated(3.0, 1.0)) == (0.0, 13.0)
+
+    # Inlineable `inactive_noinl` still works and stays `:inline` (not stubbed).
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_noinl_small, Active, Active(3.0)) == ((1.0,), 14.0)
+    @test autodiff(ForwardWithPrimal, call_stub_inactive_noinl_small, Duplicated(3.0, 1.0)) == (1.0, 14.0)
+
+    # Return ABI shapes & void side-effect
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_boxed, Active, Active(2.0)) == ((7.0,), 14.0)
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_sret_roots, Active, Active(2.0)) == ((9.0,), 18.0)
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_union, Active, Active(2.0)) == ((6.0,), 12.0)
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_union, Active, Active(-2.0)) == ((-1.0,), 2.0)
+    _INACTIVE_VOID_SINK[] = 0.0
+    @test autodiff(ReverseWithPrimal, call_stub_inactive_void, Active, Active(4.0)) == ((5.0,), 20.0)
+    @test _INACTIVE_VOID_SINK[] == 14.0
+
+    # Verify bodies were stubbed where host stubbing is enabled, while small `inactive_noinl` was not.
+    if Enzyme.Compiler.host_stub_custom_rules()
+        w = Base.get_world_counter()
+        interp = Enzyme.Compiler.primal_interp_world(Reverse, w)
+        for fn in (stub_inactive_scalar, stub_inactive_noinl_scalar)
+            mi = first(Base.method_instances(fn, Tuple{Float64}, w))
+            ci = Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+            @test ci isa Core.CodeInstance && Enzyme.Compiler.Interpreter.is_custom_rule_stub_ci(ci)
+        end
+        for sent in (_inactive_only_sentinel, _inactive_noinl_sentinel)
+            mi_s = first(Base.method_instances(sent, Tuple{Float64}, w))
+            @test Core.Compiler.get(Core.Compiler.code_cache(interp), mi_s, nothing) === nothing
+        end
+
+        mi_small = first(Base.method_instances(stub_inactive_noinl_small, Tuple{Float64}, w))
+        ci_small_native = Enzyme.Compiler.codeinst(mi_small, w)
+        @test Enzyme.Compiler.call_convention(mi_small, ci_small_native) === :inline
+        ci_small = Core.Compiler.get(Core.Compiler.code_cache(interp), mi_small, nothing)
+        @test !(ci_small isa Core.CodeInstance && Enzyme.Compiler.Interpreter.is_custom_rule_stub_ci(ci_small))
+
+        pre_ir_ina = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, call_stub_inactive_scalar, Active, Tuple{Active{Float64}};
+                run_enzyme = false, raw = true, dump_module = true,
+            )
+        end
+        @test !occursin("_inactive_only_sentinel", pre_ir_ina)
+
+        pre_ir_noinl = sprint() do io
+            Enzyme.Compiler.enzyme_code_llvm(
+                io, call_stub_inactive_noinl, Active, Tuple{Active{Float64}};
+                run_enzyme = false, raw = true, dump_module = true,
+            )
+        end
+        @test !occursin("_inactive_noinl_sentinel", pre_ir_noinl)
+    end
+
+    # Foldable wrappers & call-site `@inline @invoke`
+    @test autodiff(ReverseWithPrimal, semi_inactive_default, Active, Active(3.0)) == ((1.0,), 11.0)
+    @test autodiff(ForwardWithPrimal, semi_inactive_default, Duplicated(3.0, 1.0)) == (1.0, 11.0)
+    @test autodiff(ReverseWithPrimal, semi_inactive_noinl_default, Active, Active(3.0)) == ((1.0,), 12.0)
+    if Enzyme.Compiler.host_stub_custom_rules()
+        @test autodiff(ReverseWithPrimal, semi_inactive_inline_invoke, Active, Active(3.0), Const(true)) == ((1.0, nothing), 14.0)
+    end
+
+    # Nested Forward-over-Reverse stays inactive in outer AD too.
+    @test nested_inactive_outer(2.0) == 8.0
+    @test autodiff(Forward, nested_inactive_outer, Duplicated(2.0, 1.0))[1] == 0.0
+    @test nested_inactive_noinl_outer(2.0) == 9.0
+    @test autodiff(Forward, nested_inactive_noinl_outer, Duplicated(2.0, 1.0))[1] == 0.0
+
+    # Adding an `inactive_noinl` rule later invalidates the cache partition (`EnzymeCacheToken`),
+    # and redefining a stubbed `inactive` method invalidates the stubbed CodeInstance.
+    @static if VERSION >= v"1.12-"
+        @test autodiff(Reverse, call_late_inactive_noinl, Active, Active(2.0))[1][1] == 4.0
+        @eval EnzymeRules.inactive_noinl(::typeof(stub_late_inactive_noinl), ::Float64) = nothing
+        @test Base.invokelatest(() -> autodiff(Reverse, call_late_inactive_noinl, Active, Active(2.0))[1][1]) == 1.0
+        if Enzyme.Compiler.host_stub_custom_rules()
+            w_late = Base.get_world_counter()
+            interp_late = Enzyme.Compiler.primal_interp_world(Reverse, w_late)
+            mi_late = first(Base.method_instances(stub_late_inactive_noinl, Tuple{Float64}, w_late))
+            ci_late = Core.Compiler.get(Core.Compiler.code_cache(interp_late), mi_late, nothing)
+            @test ci_late isa Core.CodeInstance && Enzyme.Compiler.Interpreter.is_custom_rule_stub_ci(ci_late)
+        end
+
+        @test autodiff(Reverse, call_inactive_redef, Active, Active(3.0))[1][1] == 6.0
+        @eval @noinline stub_inactive_redef(x::Float64) = 5.0 * x
+        @test Base.invokelatest(() -> autodiff(Reverse, call_inactive_redef, Active, Active(3.0))[1][1]) == 15.0
+    end
+end
+
 end # module
