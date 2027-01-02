@@ -4811,21 +4811,7 @@ function create_abi_wrapper(
                     end
                 end
                 eval = fixup_abi(i, eval)
-                ptr = inbounds_gep!(
-                    builder,
-                    jltype,
-                    sret,
-                    [
-                        LLVM.ConstantInt(LLVM.IntType(64), 0),
-                        LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                    ],
-                    "revprimal_1_wrap_sret_gep_$returnNum"
-                )
-                ptr = pointercast!(
-                    builder, ptr, LLVM.PointerType(eval.value_type),
-                    "revprimal_1_wrap_sret_cast_$returnNum"
-                )
-                extract_struct_into!(builder, ptr, eval, "revprimal_1_wrap_sret_extract_$returnNum")
+                store_sret_field!(builder, jltype, sret, returnNum, sret_types[i], eval, "revprimal_1_wrap_sret")
                 returnNum += 1
                 if i == 3 && shadow_init
                     shadows = LLVM.Value[]
@@ -4857,18 +4843,7 @@ function create_abi_wrapper(
                 @assert Core.Compiler.isconstType(ty)
                 eval = makeInstanceOf(builder, ty)
                 eval = fixup_abi(i, eval)
-                ptr = inbounds_gep!(
-                    builder,
-                    jltype,
-                    sret,
-                    [
-                        LLVM.ConstantInt(LLVM.IntType(64), 0),
-                        LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                    ],
-                    "revprimal_2_wrap_sret_gep_$returnNum"
-                )
-                ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type), "revprimal_1_wrap_sret_cast_$returnNum")
-                extract_struct_into!(builder, ptr, eval, "revprimal_2_wrap_sret_extract_$returnNum")
+                store_sret_field!(builder, jltype, sret, returnNum, sret_types[i], eval, "revprimal_2_wrap_sret")
                 returnNum += 1
             end
         end
@@ -4958,18 +4933,7 @@ function create_abi_wrapper(
             end
 
             eval = fixup_abi(returnNum + 1, eval)
-            ptr = inbounds_gep!(
-                builder,
-                jltype,
-                sret,
-                [
-                    LLVM.ConstantInt(LLVM.IntType(64), 0),
-                    LLVM.ConstantInt(LLVM.IntType(32), returnNum),
-                ],
-                "fwd_wrap_sret_gep_$returnNum"
-            )
-            ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type), "fwd_wrap_sret_cast_$returnNum")
-            extract_struct_into!(builder, ptr, eval, "fwd_wrap_sret_extract_$returnNum")
+            store_sret_field!(builder, jltype, sret, returnNum, sret_types[returnNum + 1], eval, "fwd_wrap_sret")
         end
         @assert count_Sret == numLLVMReturns
     else
@@ -4986,24 +4950,14 @@ function create_abi_wrapper(
                             makeInstanceOf(builder, sret_types[returnNum + 1])
                         end,
                     )
-                    ptr = inbounds_gep!(
+                    store_sret_field!(
                         builder,
                         jltype,
                         sret,
-                        [
-                            LLVM.ConstantInt(LLVM.IntType(64), 0),
-                            LLVM.ConstantInt(
-                                LLVM.IntType(32),
-                                length(jltype.elements) - 1,
-                            ),
-                        ],
-                        "revcombined_wrap_sret_gep_$returnNum"
-                    )
-                    extract_struct_into!(
-                        builder,
-                        ptr,
+                        length(jltype.elements) - 1,
+                        sret_types[end],
                         eval,
-                        "revcombined_wrap_sret_extract_$returnNum"
+                        "revcombined_wrap_sret",
                     )
                     returnNum += 1
                 end
@@ -5016,22 +4970,28 @@ function create_abi_wrapper(
                 if !isboxed
                     eval = extract_value!(builder, val, returnNum)
                     tname = T′ isa DataType ? String(nameof(T′)) : ""
-                    ptr = inbounds_gep!(
+                    nt_llty = isa(jltype, LLVM.ArrayType) ? jltype.element_type : jltype.elements[1]
+                    if nt_llty == T_prjlvalue
+                        error("Unexpected boxed active return tuple: $(_safe_string(world, sret_types[1]))")
+                    end
+                    nt_ptr = inbounds_gep!(
                         builder,
                         jltype,
                         sret,
                         [
                             LLVM.ConstantInt(LLVM.IntType(64), 0),
                             LLVM.ConstantInt(LLVM.IntType(32), 0),
-                            LLVM.ConstantInt(LLVM.IntType(32), activeNum),
                         ],
-                        "revcombined_wrap_sret_gep_active_$(i)_$(tname)"
+                        "revcombined_wrap_sret_gep_active_nt_$(i)",
                     )
-                    extract_struct_into!(
+                    store_sret_field!(
                         builder,
-                        ptr,
+                        nt_llty,
+                        nt_ptr,
+                        activeNum,
+                        width == 1 ? T′ : NTuple{width, T′},
                         eval,
-                        "revcombined_wrap_sret_extract_active_$(i)_$(tname)"
+                        "revcombined_wrap_sret_active_$(i)_$(tname)",
                     )
                     returnNum += 1
                 end
@@ -5511,6 +5471,54 @@ function extract_nonjlvalues_into!(builder::LLVM.IRBuilder, jltype::LLVM.LLVMTyp
     return nothing
 end
 
+function store_sret_field!(
+        builder::LLVM.IRBuilder,
+        @nospecialize(jltype::LLVM.LLVMType),
+        sret::LLVM.Value,
+        field_idx::Int,
+        @nospecialize(field_jl_ty::Type),
+        eval::LLVM.Value,
+        name::String,
+    )
+    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+    T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)
+    slot_ty = if isa(jltype, LLVM.ArrayType)
+        jltype.element_type
+    else
+        @assert isa(jltype, LLVM.StructType)
+        jltype.elements[field_idx + 1]
+    end
+    ptr = inbounds_gep!(
+        builder,
+        jltype,
+        sret,
+        [
+            LLVM.ConstantInt(LLVM.IntType(64), 0),
+            LLVM.ConstantInt(LLVM.IntType(32), field_idx),
+        ],
+        "$(name)_gep_$(field_idx)",
+    )
+    if slot_ty == T_prjlvalue && eval.value_type != T_prjlvalue
+        @assert Base.isconcretetype(field_jl_ty) && !Base.allocatedinline(field_jl_ty)
+        obj = emit_allocobj!(builder, field_jl_ty::DataType, "$(name)_box_$(field_idx)")
+        extract_struct_into!(
+            builder,
+            struct_ptr!(builder, obj, eval.value_type),
+            eval,
+            "$(name)_box_extract_$(field_idx)",
+        )
+        if any_jltypes(eval.value_type)
+            emit_writebarrier!(builder, LLVM.Value[obj])
+        end
+        ptr = pointercast!(builder, ptr, LLVM.PointerType(T_prjlvalue), "$(name)_cast_$(field_idx)")
+        store!(builder, obj, ptr)
+    else
+        ptr = pointercast!(builder, ptr, LLVM.PointerType(eval.value_type), "$(name)_cast_$(field_idx)")
+        extract_struct_into!(builder, ptr, eval, "$(name)_extract_$(field_idx)")
+    end
+    return nothing
+end
+
 function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLVM.Value, name::String)
     count = 0
     jltype = src.value_type
@@ -5529,7 +5537,7 @@ function extract_struct_into!(builder::LLVM.IRBuilder, dst::LLVM.Value, src::LLV
         else
             LLVM.PointerType(dst.value_type.element_type, 11)
         end
-        dst = addrspacecast!(builder, PT2, dst)
+        dst = addrspacecast!(builder, dst, PT2)
     end
 
     while length(todo) != 0
