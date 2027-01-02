@@ -1156,3 +1156,86 @@ end
     @test UnoptimizedThreads.reverse([1.0, 2.0, 3.0]) ≈ [2.0, 4.0, 6.0]
     @test UnoptimizedThreads.forward([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]) ≈ 8.0
 end
+
+# Regression test: `enq_work_rev` and `wait_rev` must not depend on the paired `jl_wait` /
+# `jl_enq_work` function already existing in the module (e.g. when the paired side lives
+# behind a custom rule or opaque barrier).
+@noinline function _opaque_wait_task(t::Task)
+    Base.invokelatest(Base._wait, t)
+    return nothing
+end
+function Enzyme.EnzymeRules.augmented_primal(
+        ::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_opaque_wait_task)},
+        ::Type{Const{Nothing}},
+        t::Duplicated{Task},
+    )
+    Base._wait(t.val)
+    return Enzyme.EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function Enzyme.EnzymeRules.reverse(
+        ::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_opaque_wait_task)},
+        ::Type{Const{Nothing}},
+        ::Nothing,
+        t::Duplicated{Task},
+    )
+    Base.enq_work(t.dval)
+    return (nothing,)
+end
+
+@noinline function _opaque_enq_task(t::Task)
+    Base.invokelatest(Base.enq_work, t)
+    return nothing
+end
+function Enzyme.EnzymeRules.augmented_primal(
+        ::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_opaque_enq_task)},
+        ::Type{Const{Nothing}},
+        t::Duplicated{Task},
+    )
+    Base.enq_work(t.val)
+    return Enzyme.EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+function Enzyme.EnzymeRules.reverse(
+        ::Enzyme.EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_opaque_enq_task)},
+        ::Type{Const{Nothing}},
+        ::Nothing,
+        t::Duplicated{Task},
+    )
+    Base._wait(t.dval)
+    return (nothing,)
+end
+
+@testset "enq_work_rev and wait_rev without paired function in module ($(Threads.nthreads()))" begin
+    function f_enq_only(x::Vector{Float64})
+        y = zeros(length(x))
+        t = Task() do
+            for i in eachindex(x)
+                y[i] = x[i]^2
+            end
+            nothing
+        end
+        Base.enq_work(t)
+        _opaque_wait_task(t)
+        return sum(y)
+    end
+
+    function f_wait_only(x::Vector{Float64})
+        y = zeros(length(x))
+        t = Task() do
+            for i in eachindex(x)
+                y[i] = x[i]^2
+            end
+            nothing
+        end
+        _opaque_enq_task(t)
+        Base._wait(t)
+        return sum(y)
+    end
+
+    x = [1.0, 2.0, 3.0, 4.0]
+    @test Enzyme.gradient(Reverse, f_enq_only, x)[1] ≈ 2 .* x
+    @test Enzyme.gradient(Reverse, f_wait_only, x)[1] ≈ 2 .* x
+end
