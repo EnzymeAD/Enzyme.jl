@@ -7105,6 +7105,8 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     RealOnlyBlasDerivatives = (
         "dot",
         "ger",
+        "syr",
+        "syr2",
     )
     ComplexOnlyBlasDerivatives = (
         "dotu",

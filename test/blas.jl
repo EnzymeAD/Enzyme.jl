@@ -394,6 +394,47 @@ end
         end
     end
 
+    @testset "Native real syr! forward and reverse (no fallback)" begin
+        for T in (Float32, Float64), uplo in ('L', 'U')
+            tol = sqrt(eps(T)) * 20
+            x0 = T[0.5, -1.2, 0.7]
+            dx_f = T[-0.3, 0.4, 0.9]
+            A0 = T[1.0 0.2 0.3; 0.2 2.0 0.4; 0.3 0.4 3.0]
+            B = T[0.4 -0.1 0.2; 0.3 0.5 -0.2; -0.1 0.6 0.8]
+            α, dα = T(1.3), T(-0.2)
+
+            A_r, dA_r = copy(A0), copy(B)
+            dx_r = zero(x0)
+            res = no_blas_fallback() do
+                autodiff(
+                    Reverse,
+                    (u, a, x, A) -> (BLAS.syr!(u, a, x, A); nothing),
+                    Const(uplo),
+                    Active(α),
+                    Duplicated(x0, dx_r),
+                    Duplicated(A_r, dA_r),
+                )
+            end
+            dα_r = res[1][2]
+
+            A_f, dA_f = copy(A0), copy(B)
+            no_blas_fallback() do
+                autodiff(
+                    Forward,
+                    (u, a, x, A) -> (BLAS.syr!(u, a, x, A); nothing),
+                    Const(uplo),
+                    Duplicated(α, dα),
+                    Duplicated(x0, dx_f),
+                    Duplicated(A_f, dA_f),
+                )
+            end
+
+            mask(M) = uplo == 'L' ? tril(M) : triu(M)
+            @test dot(mask(B), mask(dA_f)) ≈
+                dα_r * dα + dot(dx_r, dx_f) + dot(mask(dA_r), mask(B)) atol = tol rtol = tol
+        end
+    end
+
     @testset "high-level wrappers (#2618, #2813, #3905)" begin
         U = [1.4 0.3 0.0; 0.0 1.2 0.2; 0.0 0.0 1.1]
         C = [0.5 -0.2 0.4; 0.1 0.8 -0.3]
