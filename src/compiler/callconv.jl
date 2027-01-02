@@ -364,12 +364,27 @@ with the signature [`specsig`](@ref) derives. Store the entry point
 `specptr` in the `enzymejl_needs_restoration` attribute. `restore_lookups`
 turns that attribute into the address once the calling module is final.
 """
-function declare_native!(mod::LLVM.Module, mi::Core.MethodInstance, @nospecialize(RT::Type), specptr::Ptr{Cvoid}, name::String, world::UInt)::LLVM.Function
+function declare_native!(
+        mod::LLVM.Module,
+        mi::Core.MethodInstance,
+        @nospecialize(RT::Type),
+        specptr::Ptr{Cvoid},
+        name::String,
+        world::UInt,
+        @nospecialize(ci::Union{Nothing, Core.CodeInstance} = nothing),
+    )::LLVM.Function
     fn = specsig_function!(mod, mi, RT, name, world)
     push!(fn.function_attributes, StringAttribute("enzymejl_needs_restoration", string(convert(UInt, specptr))))
     # `restore_lookups` leaves the declaration symbolic until the module
     # is compiled, and `materialize_native_invokes!` finds it by this marker.
     push!(fn.function_attributes, StringAttribute("enzymejl_native_invoke"))
+    apply_julia_effects!(
+        fn,
+        RT,
+        ci;
+        readonly_rule = cached_has_readonly_rule(Interpreter.simplify_kw(mi.specTypes), world),
+    )
+    apply_readonly_memory_attrs!(fn)
     return fn
 end
 
@@ -631,7 +646,7 @@ function invoke_codegen!(
 
     def = funcspec.def::Method
     name = "ejl_enzyme_" * GPUCompiler.safe_name(string(def.name))::String * "_" * string(convert(UInt, pointer_from_objref(funcspec)))
-    fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world)
+    fn = declare_native!(mod, funcspec, ci.rettype, specptr, name, world, ci)
 
     # The native code stays valid as long as its CodeInstance does.
     push!(enzyme_ctx.edges, funcspec)
