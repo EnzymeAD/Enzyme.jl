@@ -2,6 +2,8 @@ module EnzymeGPUArraysExt
 
 using GPUArrays
 using Enzyme
+using LinearAlgebra: Adjoint, Transpose, dot, mul!
+using SparseArrays: nonzeros
 using Enzyme.EnzymeCore.EnzymeRules:
     EnzymeRules,
     Annotation,
@@ -389,6 +391,104 @@ function EnzymeRules.reverse(
         rc::Annotation{<:GPUArrays.RefCounted},
     )
     return (nothing,)
+end
+
+#=
+Rules for `mul!(C, A, B, α, β)` with a sparse `A`. They are the ones of `SparseMatrixCSC`,
+and only the two products of the reverse pass are specific to the GPU.
+=#
+@static if isdefined(GPUArrays, :AbstractGPUSparseMatrixCSC) || isdefined(GPUArrays, :GPUSparseMatrixCSC)
+    # The formats are concrete types since GPUArrays 13.
+    @static if isdefined(GPUArrays, :GPUSparseMatrixCSC)
+        using GPUArrays: GPUSparseMatrixCSC, GPUSparseMatrixCSR
+    else
+        using GPUArrays: AbstractGPUSparseMatrixCSC as GPUSparseMatrixCSC,
+            AbstractGPUSparseMatrixCSR as GPUSparseMatrixCSR
+    end
+
+    const _GPUSparse{T} = Union{GPUSparseMatrixCSC{T}, GPUSparseMatrixCSR{T}}
+    const _GPUSparseOrAdjTrans{T} =
+        Union{_GPUSparse{T}, Adjoint{T, <:_GPUSparse{T}}, Transpose{T, <:_GPUSparse{T}}}
+
+    # Rows and columns of the stored entries, along the second dimension. The compressed
+    # ones are found inside the kernel.
+    _expand(ptr, inds) =
+        Broadcast.broadcasted(searchsortedlast, (ptr,), transpose(eachindex(inds)))
+    _indices(A::GPUSparseMatrixCSC) = (transpose(A.rowVal), _expand(A.colPtr, A.rowVal))
+    _indices(A::GPUSparseMatrixCSR) = (_expand(A.rowPtr, A.colVal), transpose(A.colVal))
+    _indices(A::Union{Adjoint, Transpose}) = reverse(_indices(parent(A)))
+
+    _outer(k, X, Y, i, j) = @inbounds X[i, k] * conj(Y[j, k])
+
+    function Enzyme._sparse_accumulate_outer!(
+            dA::_GPUSparseOrAdjTrans{T}, dC, B, α
+        ) where {T}
+        if axes(dA) != (axes(dC, 1), axes(B, 1)) || axes(dC, 2) != axes(B, 2)
+            Enzyme._throw_sparse_mul_dim_mismatch(dA, dC, B)
+        end
+        op = dA isa Adjoint ? conj : identity
+        f = x -> Enzyme._project(T, op(α * x))
+        vals = reshape(nonzeros(dA isa _GPUSparse ? dA : parent(dA)), 1, :)
+        terms = Broadcast.broadcasted(_outer, axes(B, 2), (dC,), (B,), _indices(dA)...)
+        if size(B, 2) == 1
+            vals .+= f.(terms)
+        else
+            Base.mapreducedim!(f, +, vals, Broadcast.instantiate(terms))
+        end
+        return nothing
+    end
+
+    _adjoint_mul(A, X) = A' * X
+    _adjoint_mul(A::Transpose{<:Complex}, X) = conj(parent(A) * conj(X))
+
+    function Enzyme._sparse_adjoint_mul_and_dot!(
+            dB, A::_GPUSparseOrAdjTrans{T}, dC, α::Number, B
+        ) where {T}
+        if B === nothing && eltype(dB) === eltype(dC) === T && !(A isa Transpose{<:Complex})
+            mul!(dB, A', dC, conj(α), true)
+            return nothing
+        end
+        AdC = _adjoint_mul(A, dC)
+        dB === nothing || _add_projected!(dB, AdC, conj(α))
+        return B === nothing ? nothing : dot(B, AdC)
+    end
+
+    _add_projected!(Y::AbstractArray{T}, X, α) where {T} =
+        Y .+= (x -> Enzyme._project(T, α * x)).(X)
+
+    EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(mul!)},
+        ::Type,
+        C::Annotation{<:AbstractGPUVecOrMat},
+        A::Annotation{<:_GPUSparseOrAdjTrans},
+        B::Annotation{<:AbstractGPUVecOrMat},
+        α::Annotation{<:Number},
+        β::Annotation{<:Number},
+    ) = Enzyme._sparse_mul_augmented_primal(config, func, C, A, B, α, β)
+
+    EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        ::Const{typeof(mul!)},
+        ::Type,
+        tape,
+        C::Annotation{<:AbstractGPUVecOrMat},
+        A::Annotation{<:_GPUSparseOrAdjTrans},
+        B::Annotation{<:AbstractGPUVecOrMat},
+        α::Annotation{<:Number},
+        β::Annotation{<:Number},
+    ) = Enzyme._sparse_mul_reverse(config, tape, C, A, B, α, β)
+
+    EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
+        func::Const{typeof(mul!)},
+        ::Type,
+        C::Annotation{<:AbstractGPUVecOrMat},
+        A::Annotation{<:_GPUSparseOrAdjTrans},
+        B::Annotation{<:AbstractGPUVecOrMat},
+        α::Annotation{<:Number},
+        β::Annotation{<:Number},
+    ) = Enzyme._sparse_mul_forward(config, func, C, A, B, α, β)
 end
 
 end # module

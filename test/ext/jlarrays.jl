@@ -1,5 +1,5 @@
-using Enzyme, Test, JLArrays
-using LinearAlgebra: mul!, dot, transpose, adjoint, Symmetric
+using Enzyme, Test, JLArrays, SparseArrays
+using LinearAlgebra: Adjoint, Transpose, mul!, dot, transpose, adjoint, Symmetric
 
 function jlres(x)
     return 2 * collect(x)
@@ -686,4 +686,57 @@ end
     re = @inferred Enzyme.tupstack(ze, (0,), (2, 2))
     @test re isa JLArray{Float32, 3}
     @test size(re) == (0, 2, 2)
+end
+
+#=
+The rules for a sparse `A` share their code with the ones of `SparseMatrixCSC`, so they are
+compared with them. GPUArrays multiplies sparse matrices since v13.
+=#
+if isdefined(JLArrays.GPUArrays, :GPUSparseMatrixCSC)
+    @testset "GPUArrays sparse mul! rules" begin
+        sparse_mul!(C, A, B, α, β) = (mul!(C, A, B, α, β); nothing)
+
+        host(x) = Array(x)
+        host(x::JLArrays.GPUArrays.GPUSparseMatrix) = Matrix(SparseMatrixCSC(x))
+        host(x::Union{Adjoint, Transpose}) = host(parent(x))
+
+        # The output, and the shadows of all the active arguments
+        function run(mode, sparse, dense, wrap, primals, shadows, active_A)
+            (C, S, B, α, β), N = primals, length(shadows)
+            dup(x, dxs) = N == 1 ? Duplicated(x, only(dxs)) : BatchDuplicated(x, dxs)
+            args = (
+                dup(dense(C), map(d -> dense(d[1]), shadows)),
+                active_A ? dup(wrap(sparse(S)), map(d -> wrap(sparse(d[2])), shadows)) :
+                    Const(wrap(sparse(S))),
+                dup(dense(B), map(d -> dense(d[3]), shadows)),
+            )
+            scalars = mode isa typeof(Forward) ?
+                (dup(α, map(d -> d[4], shadows)), dup(β, map(d -> d[5], shadows))) :
+                (Active(α), Active(β))
+            res = autodiff(mode, Const(sparse_mul!), Const, args..., scalars...)
+            arrays = [host(d) for x in args if !(x isa Const) for d in (N == 1 ? (x.dval,) : x.dval)]
+            dscalars = mode isa typeof(Forward) ? () : map(collect, res[1][4:5])
+            return [host(args[1].val), arrays..., dscalars...]
+        end
+
+        @testset "$format, $wrap, $T, B of size $((5, k...)), width $N" for (format, F, wrap, T, k, N, active_A) in (
+                ("CSC", JLSparseMatrixCSC, identity, Float64, (), 1, true),
+                ("CSC", JLSparseMatrixCSC, adjoint, ComplexF64, (3,), 1, true),
+                ("CSR", JLSparseMatrixCSR, identity, ComplexF64, (), 2, true),
+                ("CSR", JLSparseMatrixCSR, transpose, ComplexF64, (), 1, false),
+            )
+            S = sprand(T, (wrap === identity ? (6, 5) : (5, 6))..., 0.5)
+            primals = (rand(T, 6, k...), S, rand(T, 5, k...), rand(T), rand(T))
+            shadows = ntuple(N) do _
+                dS = copy(S)
+                nonzeros(dS) .= rand.(T)
+                (rand(T, 6, k...), dS, rand(T, 5, k...), rand(T), rand(T))
+            end
+            for mode in (Forward, Reverse)
+                cpu = run(mode, copy, copy, wrap, primals, shadows, active_A)
+                gpu = run(mode, F, JLArray, wrap, primals, shadows, active_A)
+                @test all(cpu .≈ gpu)
+            end
+        end
+    end
 end
