@@ -1,4 +1,4 @@
-using Enzyme, Test
+using Enzyme, LinearAlgebra, Test
 
 # A buffer reached through a raw pointer, which only `owner` keeps valid.
 mutable struct PreservedBuffer
@@ -95,4 +95,53 @@ end
     )
     @test alive[]
     @test dy == [1.0, 2.0]
+end
+
+@static if VERSION >= v"1.11"
+    # Issue #3871: Reverse mode through BLAS.gemv! into a MemoryRef-backed array
+    # must preserve the shadow Memory root across the BLAS call.
+    struct RefVec3871{T} <: DenseVector{T}
+        ref::MemoryRef{T}
+        len::Int
+    end
+    Base.size(a::RefVec3871) = (a.len,)
+    Base.getindex(a::RefVec3871, i::Int) =
+        Core.memoryrefget(Core.memoryrefnew(a.ref, i, false), :not_atomic, false)
+    Base.similar(::RefVec3871, ::Type{T}, (n,)::Tuple{Int}) where {T} =
+        RefVec3871(memoryref(Memory{T}(undef, n)), n)
+    Base.strides(::RefVec3871) = (1,)
+    Base.elsize(::Type{RefVec3871{T}}) where {T} = sizeof(T)
+    Base.cconvert(::Type{<:Ptr}, a::RefVec3871) = a.ref
+    Base.unsafe_convert(::Type{Ptr{T}}, a::RefVec3871{T}) where {T} =
+        Base.unsafe_convert(Ptr{T}, a.ref)
+
+    function gemv_memoryref_3871(A, x)
+        y = similar(x, Float64, (size(A, 1),))
+        BLAS.gemv!('N', 1.0, A, x, 0.0, y)
+        return y[1]
+    end
+
+    @testset "Reverse BLAS.gemv! into MemoryRef-backed vector (#3871)" begin
+        x = RefVec3871(memoryref(Memory{Float64}([2.0])), 1)
+        A, dA = [3.0;;], [0.0;;]
+        autodiff(Reverse, gemv_memoryref_3871, Active, Duplicated(A, dA), Const(x))
+        @test dA == [2.0;;]
+
+        # Split mode with GC between forward and reverse passes.
+        fwd, rev = autodiff_thunk(
+            ReverseSplitNoPrimal,
+            Const{typeof(gemv_memoryref_3871)},
+            Active,
+            Duplicated{Matrix{Float64}},
+            Duplicated{RefVec3871{Float64}},
+        )
+        A2, dA2 = [3.0 4.0], [0.0 0.0]
+        x2 = RefVec3871(memoryref(Memory{Float64}([2.0, 5.0])), 2)
+        dx2 = RefVec3871(memoryref(Memory{Float64}([0.0, 0.0])), 2)
+        tape = fwd(Const(gemv_memoryref_3871), Duplicated(A2, dA2), Duplicated(x2, dx2))[1]
+        GC.gc(true)
+        rev(Const(gemv_memoryref_3871), Duplicated(A2, dA2), Duplicated(x2, dx2), 1.0, tape)
+        @test dA2 == [2.0 5.0]
+        @test [dx2[1], dx2[2]] == [3.0, 4.0]
+    end
 end
