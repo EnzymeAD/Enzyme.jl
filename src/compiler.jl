@@ -7081,51 +7081,75 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     disableFallback = String[]
 
-    ForwardModeDerivatives = (
+    NativeBlasDerivatives = (
         "nrm2",
-        "dot",
         "gemm",
         "gemv",
         "axpy",
+        "axpby",
         "copy",
         "scal",
         "symv",
+        "spmv",
         "symm",
         "trmv",
         "trsv",
         "syrk",
+        "syr2k",
         "trmm",
         "trsm",
+        "trtrs",
         "potrf",
+        "potrs",
+        "lacpy",
     )
-    ReverseModeDerivatives = (
-        "nrm2",
+    RealOnlyBlasDerivatives = (
         "dot",
-        "gemm",
-        "gemv",
-        "axpy",
-        "copy",
-        "scal",
-        "symv",
-        "symm",
-        "trmv",
-        "trsv",
-        "syrk",
-        "trmm",
-        "trsm",
-        "potrf",
+        "ger",
+        "syr",
+        "syr2",
     )
-    ForwardModeTypes = ("s", "d", "c", "z")
-    ReverseModeTypes = ("s", "d")
-    for ty in (mode == API.DEM_ForwardMode ? ForwardModeTypes : ReverseModeTypes)
-        for func in (
-                mode == API.DEM_ForwardMode ? ForwardModeDerivatives :
-                    ReverseModeDerivatives
-            )
-            for prefix in ("", "cblas_")
-                for ending in ("", "_", "64_", "_64_")
+    ComplexOnlyBlasDerivatives = (
+        "dotu",
+        "dotc",
+        "dotu_sub",
+        "dotc_sub",
+        "geru",
+        "gerc",
+        "hemv",
+        "hpmv",
+        "hemm",
+        "herk",
+        "her2k",
+        "her",
+        "her2",
+    )
+    MixedComplexBlasDerivatives = (
+        ("sc", "nrm2"),
+        ("dz", "nrm2"),
+        ("cs", "scal"),
+        ("zd", "scal"),
+    )
+    BlasTypes = ("s", "d", "c", "z")
+    for prefix in ("", "cblas_")
+        for ending in ("", "_", "64_", "_64_")
+            for ty in BlasTypes
+                for func in NativeBlasDerivatives
                     push!(disableFallback, prefix * ty * func * ending)
                 end
+            end
+            for ty in ("s", "d")
+                for func in RealOnlyBlasDerivatives
+                    push!(disableFallback, prefix * ty * func * ending)
+                end
+            end
+            for ty in ("c", "z")
+                for func in ComplexOnlyBlasDerivatives
+                    push!(disableFallback, prefix * ty * func * ending)
+                end
+            end
+            for (ty, func) in MixedComplexBlasDerivatives
+                push!(disableFallback, prefix * ty * func * ending)
             end
         end
     end
