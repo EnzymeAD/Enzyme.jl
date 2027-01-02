@@ -482,7 +482,7 @@ function enzyme_custom_setup_args(
                         """
                         msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
-                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                        return nothing
                     else
                         throw(AssertionError(lazy"v1 roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
@@ -510,7 +510,7 @@ function enzyme_custom_setup_args(
                             """
                             msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                             emit_error(B, orig, (msg2, mi, world), EnzymeRuntimeActivityError{Cstring, Core.MethodInstance, UInt})
-                            return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                            return nothing
                         else
                             throw(AssertionError(lazy"roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                         end
@@ -526,7 +526,7 @@ function enzyme_custom_setup_args(
                         """
                         msg2 = msg_info * "\n" * _safe_show_backtrace(world, bt)
                         emit_error(B, orig, (msg2, mi, world), CallingConventionMismatchError{Cstring})
-                        return args, activity, (overwritten...,), actives, kwtup, mixeds, byval_tapes
+                        return nothing
                     else
                         throw(AssertionError(lazy"roots_activep ($roots_activep) != activep ($activep) arg.typ=$(arg.typ) equivalent_rooted_type=$(equivalent_rooted_type(arg.typ)) non_rooted_types=$(non_rooted_types(arg.typ))"))
                     end
@@ -1518,7 +1518,11 @@ end
 
     # TODO: don't inject the code multiple times for multiple calls
 
-    fmi, (args, TT, fwd_RT, kwtup, RT, needsPrimal, RealRt, origNeedsPrimal, activity, C) = fwd_mi(orig, gutils, B)
+    tup = fwd_mi(orig, gutils, B)
+    if tup[1] === nothing
+        return false
+    end
+    fmi, (args, TT, fwd_RT, kwtup, RT, needsPrimal, RealRt, origNeedsPrimal, activity, C) = tup
 
     if kwtup !== nothing && kwtup <: Duplicated
         mi, _ = enzyme_custom_extract_mi(orig)
@@ -1930,8 +1934,11 @@ end
     isKWCall = isKWCallSignature(mi.specTypes)
 
     # 2) Create activity, and annotate function spec
-    args, activity, overwritten, actives, kwtup, mixeds, byval_tapes =
-        enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, !forward, isKWCall, tape) #=reverse=#
+    setup = enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, !forward, isKWCall, tape) #=reverse=#
+    if setup === nothing
+        return nothing, nothing, nothing
+    end
+    args, activity, overwritten, actives, kwtup, mixeds, byval_tapes = setup
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
 
@@ -2026,8 +2033,11 @@ end
     end
 
     # 2) Create activity, and annotate function spec
-    args, activity, overwritten, actives, kwtup, _, byval_tapes =
-        enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, false, isKWCall, nothing) #=reverse=#
+    setup = enzyme_custom_setup_args(B, orig, gutils, mi, RealRt, false, isKWCall, nothing) #=reverse=#
+    if setup === nothing
+        return nothing, nothing
+    end
+    args, activity, overwritten, actives, kwtup, _, byval_tapes = setup
     @assert length(byval_tapes) == 0
     RT, needsPrimal, needsShadow, origNeedsPrimal =
         enzyme_custom_setup_ret(gutils, orig, mi, RealRt, B)
@@ -2360,6 +2370,9 @@ function enzyme_custom_common_rev(
 
     # 2) Create activity, and annotate function spec
     ami, augprimal_TT, setup = aug_fwd_mi(orig, gutils, forward, B, tape)
+    if setup === nothing
+        return C_NULL
+    end
     args,
         activity,
         overwritten,

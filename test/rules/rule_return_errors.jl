@@ -85,4 +85,26 @@ mixed_roots_caller(x, n) = (r = mixed_roots(x, n); r[1] * r[2][1])
     end
 end
 
+# https://github.com/EnzymeAD/Enzyme.jl/issues/4444
+struct Scale4444
+    w::Vector{Float64}
+    c::Float64
+end
+@noinline (s::Scale4444)(y; n = 1) = (y[1] = s.w[1] * s.c * n; nothing)
+
+function forward(config, s::Annotation{Scale4444}, ::Type{<:Annotation}, y::Annotation; n = 1)
+    y.dval[1] = s.dval.w[1] * s.val.c * n
+    return nothing
+end
+
+scale4444_caller(w, y) = (Scale4444(w, 2.0)(y; n = 3); nothing)
+
+@static if VERSION >= v"1.12"
+    @testset "Callable arg activity mismatch reports rule error (#4444)" begin
+        @test_throws Enzyme.Compiler.CallingConventionMismatchError autodiff(
+            Forward, scale4444_caller, Const, Duplicated([5.0], [1.0]), Duplicated([0.0], [0.0])
+        )
+    end
+end
+
 end # RuleReturnErrors
