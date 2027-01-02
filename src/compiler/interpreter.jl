@@ -17,7 +17,7 @@ const HAS_INTEGRATED_CACHE = VERSION >= v"1.11.0-DEV.1552"
 
 import ..Enzyme
 import ..EnzymeRules
-import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..method_tables
+import ..cached_has_frule, ..cached_has_rrule, ..cached_is_inactive, ..cached_has_attribute_preserving_rule, ..method_tables
 
 @static if VERSION ≥ v"1.11.0-DEV.1498"
     import Core.Compiler: get_inference_world
@@ -169,6 +169,12 @@ struct EnzymeInterpreter{T} <: AbstractInterpreter
     # When false, leave the check for within_autodiff to the handler.
     within_autodiff_rewrite::Bool
 
+    # When true (host JIT on Julia 1.12+ with GPUCompiler 2), do not infer a function
+    # that has a forward or reverse rule and that Julia calls rather than inlines: give it
+    # a stub `CodeInstance` instead (see `try_stub_custom_rule`). Derived from the
+    # `EnzymeCacheToken` so the interpreter and its cache partition cannot disagree.
+    stub_custom_rules::Bool
+
     handler::T
 end
 
@@ -224,6 +230,14 @@ end
 # its results were made with.
 const LastRuleWorlds = IdDict{Any, Any}()
 
+function token_stub_custom_rules(@nospecialize(cache_or_token))::Bool
+    return @static if HAS_INTEGRATED_CACHE
+        cache_or_token isa Enzyme.Compiler.EnzymeCacheToken && cache_or_token.stub_custom_rules
+    else
+        false
+    end
+end
+
 function EnzymeInterpreter(
         cache_or_token,
         mt::Union{Nothing, Core.MethodTable, Core.Compiler.MethodTableView},
@@ -233,7 +247,7 @@ function EnzymeInterpreter(
         inactive_rules::Bool,
         broadcast_rewrite::Bool = true,
         within_autodiff_rewrite::Bool = true,
-        handler = nothing
+        handler = nothing,
     )
     @assert world <= Base.get_world_counter()
 
@@ -315,6 +329,7 @@ function EnzymeInterpreter(
         inactive_rules::Bool,
         broadcast_rewrite::Bool,
         within_autodiff_rewrite::Bool,
+        token_stub_custom_rules(cache_or_token),
         handler
     )
 end
@@ -327,7 +342,7 @@ EnzymeInterpreter(
     inactive_rules::Bool,
     broadcast_rewrite::Bool = true,
     within_autodiff_rewrite::Bool = true,
-    handler = nothing
+    handler = nothing,
 ) = EnzymeInterpreter(cache_or_token, mt, world, mode == API.DEM_ForwardMode, mode == API.DEM_ReverseModeCombined || mode == API.DEM_ReverseModePrimal || mode == API.DEM_ReverseModeGradient, inactive_rules, broadcast_rewrite, within_autodiff_rewrite, handler)
 
 function EnzymeInterpreter(
@@ -363,6 +378,7 @@ function EnzymeInterpreter(
         inactive_rules,
         broadcast_rewrite,
         within_autodiff_rewrite,
+        token_stub_custom_rules(cache_or_token),
         handler
     )
 end
@@ -805,6 +821,9 @@ let # overload `inlining_policy`
 
                 return false
             end
+            # The source of a custom-rule stub is a placeholder. Its cost says not
+            # to inline it, which a call-site `@inline` would override.
+            is_custom_rule_stub_src(src) && return false
             return @invoke Core.Compiler.src_inlining_policy($(args_ex.args...))
         end
     end
@@ -1937,6 +1956,271 @@ function codeinst_entry(ci::Core.CodeInstance)
     # jl_fptr_args entry.
     specialized = (flags & 0b1) != 0
     return (specialized ? specfptr : C_NULL, invokeptr)
+end
+
+# A function with a forward or reverse rule is not inferred when `interp.stub_custom_rules`
+# is set. Its `CodeInstance` in Enzyme's cache is a stub instead: it has the return type,
+# the effects and the world range of the natively compiled `CodeInstance`, and a
+# placeholder for source. Julia's codegen emits the placeholder with the function's
+# specialized signature, and `prepare_llvm` turns that into a declaration (see
+# `stub_primal_function!`).
+#
+# The placeholder is not what the function does: read as code, it never returns. Nothing
+# in inference may read it. The inliner does not (`src_inlining_policy`), and neither does
+# constant propagation (`bail_out_const_call` and `concrete_eval_invoke` below).
+
+# The name of the first slot of a stub's source, which tells it from any other source.
+const CUSTOM_RULE_STUB_SLOTNAME = Symbol("#enzyme_custom_rule_stub#")
+
+function is_custom_rule_stub_src(@nospecialize(src))::Bool
+    src isa Core.CodeInfo || return false
+    slotnames = src.slotnames
+    return !isempty(slotnames) && slotnames[1] === CUSTOM_RULE_STUB_SLOTNAME
+end
+
+# GPUCompiler wraps host jobs in a method-table view containing its empty
+# `GLOBAL_METHOD_TABLE`, for which `Core.Compiler.isoverlayed` returns `true` even
+# though no overlay methods exist. Check whether the view has any real overlay table.
+function has_overlay_methods(@nospecialize(view::Core.Compiler.MethodTableView))::Bool
+    Core.Compiler.isoverlayed(view) || return false
+    mts = method_tables(view)::Tuple
+    for i in 1:length(mts)
+        mt = mts[i]
+        if mt === GPUCompiler.GLOBAL_METHOD_TABLE && (@atomic :monotonic (mt::Core.MethodTable).defs) === nothing
+            continue
+        end
+        return true
+    end
+    return false
+end
+
+# Julia 1.14 adds an `edgerecursed` argument to `typeinf_edge`. An override with the old
+# signature is not called.
+const HAS_TYPEINF_EDGE_RECURSED = hasmethod(
+    Core.Compiler.typeinf_edge,
+    Tuple{AbstractInterpreter, Method, Any, Core.SimpleVector, AbsIntState, Bool, Bool, Bool},
+)
+# Julia 1.14 removes `jl_update_codeinst`: `jl_fill_codeinst` takes the source and the
+# inference timings too. The same Julia has `store_backedges` say whether the edges gave no
+# backedge twice, for the `CI_FLAGS_UNIQUE_BACKEDGES` flag.
+const HAS_MERGED_FILL_CODEINST = isdefined(Core.Compiler, :CI_FLAGS_UNIQUE_BACKEDGES)
+
+@static if VERSION >= v"1.12-"
+    function is_custom_rule_stub_ci(ci::Core.CodeInstance)::Bool
+        return is_custom_rule_stub_src(@atomic :monotonic ci.inferred)
+    end
+
+    function make_custom_rule_stub_codeinfo(mi::MethodInstance, world::UInt, @nospecialize(RT))::Core.CodeInfo
+        m = mi.def::Method
+        slotnames = Symbol[Symbol(:arg, i) for i in 1:Int(m.nargs)]
+        slotnames[1] = CUSTOM_RULE_STUB_SLOTNAME
+        src = Enzyme.Compiler.create_fresh_codeinfo(nothing, m, world, slotnames, Any[Core.Compiler.ReturnNode()])
+        src.debuginfo = Core.DebugInfo(mi)
+        src.slottypes = Any[(mi.specTypes::DataType).parameters...]
+        src.ssavaluetypes = Any[Union{}]
+        src.rettype = RT
+        src.parent = mi
+        Core.Compiler.set_inlineable!(src, false)
+        return src
+    end
+
+    """
+        try_stub_custom_rule(interp, mi) -> Union{Nothing, CodeInstance}
+
+    Return the stub of `mi` in the cache of `interp`, making it first when `mi` is to be
+    stubbed and the cache has no `CodeInstance` for it. Return `nothing` when `mi` is
+    inferred like any other function: `interp` does not stub or has an overlay method
+    table, the cache already holds its inferred code, it has no forward or reverse rule (see
+    `enzyme_call_kind`), its rule keeps the attributes of its body, or Julia has no natively
+    compiled entry point with the specialized signature to call in its place (see
+    `Enzyme.Compiler.native_codeinst`).
+    """
+    function try_stub_custom_rule(@nospecialize(interp::EnzymeInterpreter), mi::MethodInstance)::Union{Nothing, Core.CodeInstance}
+        interp.stub_custom_rules || return nothing
+        has_overlay_methods(Core.Compiler.method_table(interp)) && return nothing
+        cache = Core.Compiler.code_cache(interp)
+        existing = Core.Compiler.get(cache, mi, nothing)
+        if existing isa Core.CodeInstance
+            return is_custom_rule_stub_ci(existing) ? existing : nothing
+        end
+
+        m = mi.def
+        specTypes = mi.specTypes
+        (m isa Method && !m.isva && specTypes isa DataType) || return nothing
+        length(specTypes.parameters) == Int(m.nargs) || return nothing
+        simp = simplify_kw(specTypes)
+        kind = enzyme_call_kind(interp, simp)
+        (kind === :frule || kind === :rrule) || return nothing
+        cached_has_attribute_preserving_rule(simp, interp.world) && return nothing
+
+        native_ci = Enzyme.Compiler.codeinst(mi, interp.world)
+        native_ci === nothing && return nothing
+        native_ci.def === mi || return nothing
+        native_ci.rettype === Union{} && return nothing
+        Enzyme.Compiler.call_convention(mi, native_ci) === :call || return nothing
+        codeinst_entry(native_ci)[1] == C_NULL && return nothing
+
+        # Fill and publish `ci` as `Core.Compiler.finish!(interp, mi, ci, src)` does for
+        # source that is not inferred, but with the types and effects of the native code.
+        RT = native_ci.rettype
+        exct = native_ci.exctype
+        effects = native_ci.ipo_purity_bits
+        min_world = native_ci.min_world
+        max_world = native_ci.max_world
+        edges = Core.svec(native_ci)
+        src = make_custom_rule_stub_codeinfo(mi, interp.world, RT)
+        di = src.debuginfo
+        ci = Core.Compiler.engine_reserve(interp, mi)
+        try
+            existing = Core.Compiler.get(cache, mi, nothing)
+            if existing isa Core.CodeInstance
+                return is_custom_rule_stub_ci(existing) ? existing : nothing
+            end
+            @static if HAS_MERGED_FILL_CODEINST
+                unique_backedges = max_world == typemax(UInt) && Core.Compiler.store_backedges(ci, edges)
+                ccall(
+                    :jl_fill_codeinst,
+                    Cvoid,
+                    (Any, Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
+                    ci, RT, exct, nothing, src, Int32(0), min_world, max_world, effects, nothing, 0.0, 0.0, 0.0, di, edges,
+                )
+                if unique_backedges
+                    @atomic :monotonic ci.flags |= Core.Compiler.CI_FLAGS_UNIQUE_BACKEDGES
+                end
+            else
+                max_world == typemax(UInt) && Core.Compiler.store_backedges(ci, edges)
+                ccall(
+                    :jl_fill_codeinst,
+                    Cvoid,
+                    (Any, Any, Any, Any, Int32, UInt, UInt, UInt32, Any, Any, Any),
+                    ci, RT, exct, nothing, Int32(0), min_world, max_world, effects, nothing, di, edges,
+                )
+                ccall(
+                    :jl_update_codeinst,
+                    Cvoid,
+                    (Any, Any, Int32, UInt, UInt, UInt32, Any, Float64, Float64, Float64, Any, Any),
+                    ci, src, Int32(0), min_world, max_world, effects, nothing, 0.0, 0.0, 0.0, di, edges,
+                )
+            end
+            cache[mi] = ci
+            return ci
+        finally
+            Core.Compiler.engine_reject(interp, ci)
+        end
+    end
+
+    function Core.Compiler.typeinf_ext(
+            @nospecialize(interp::EnzymeInterpreter),
+            mi::MethodInstance,
+            source_mode::UInt8,
+        )
+        # A stub has all the source there is, whatever `source_mode` asks for.
+        stub_ci = try_stub_custom_rule(interp, mi)
+        stub_ci === nothing || return stub_ci
+        return @invoke Core.Compiler.typeinf_ext(
+            interp::AbstractInterpreter,
+            mi::MethodInstance,
+            source_mode::UInt8,
+        )
+    end
+
+    # `typeinf_edge` first looks the target of the call up in the cache. Put the stub there
+    # before it does: it then returns the stub as the cached result of the call.
+    @static if HAS_TYPEINF_EDGE_RECURSED
+        function Core.Compiler.typeinf_edge(
+                @nospecialize(interp::EnzymeInterpreter),
+                method::Method,
+                @nospecialize(atype),
+                sparams::Core.SimpleVector,
+                caller::AbsIntState,
+                edgecycle::Bool,
+                edgelimited::Bool,
+                edgerecursed::Bool,
+            )
+            if interp.stub_custom_rules
+                try_stub_custom_rule(interp, Core.Compiler.specialize_method(method, atype, sparams))
+            end
+            return @invoke Core.Compiler.typeinf_edge(
+                interp::AbstractInterpreter,
+                method::Method,
+                atype::Any,
+                sparams::Core.SimpleVector,
+                caller::AbsIntState,
+                edgecycle::Bool,
+                edgelimited::Bool,
+                edgerecursed::Bool,
+            )
+        end
+    else
+        function Core.Compiler.typeinf_edge(
+                @nospecialize(interp::EnzymeInterpreter),
+                method::Method,
+                @nospecialize(atype),
+                sparams::Core.SimpleVector,
+                caller::AbsIntState,
+                edgecycle::Bool,
+                edgelimited::Bool,
+            )
+            if interp.stub_custom_rules
+                try_stub_custom_rule(interp, Core.Compiler.specialize_method(method, atype, sparams))
+            end
+            return @invoke Core.Compiler.typeinf_edge(
+                interp::AbstractInterpreter,
+                method::Method,
+                atype::Any,
+                sparams::Core.SimpleVector,
+                caller::AbsIntState,
+                edgecycle::Bool,
+                edgelimited::Bool,
+            )
+        end
+    end
+
+    # Constant propagation into a call: semi-concrete interpretation reads the cached
+    # source of the callee, and the other kinds infer its body, which a stub is there to
+    # avoid.
+    function Core.Compiler.bail_out_const_call(
+            @nospecialize(interp::EnzymeInterpreter),
+            result::Core.Compiler.MethodCallResult,
+            si::StmtInfo,
+            match::Core.MethodMatch,
+            sv::AbsIntState,
+        )
+        if interp.stub_custom_rules && result.edge isa Core.CodeInstance && is_custom_rule_stub_ci(result.edge)
+            return true
+        end
+        return @invoke Core.Compiler.bail_out_const_call(
+            interp::AbstractInterpreter,
+            result::Core.Compiler.MethodCallResult,
+            si::StmtInfo,
+            match::Core.MethodMatch,
+            sv::AbsIntState,
+        )
+    end
+
+    # Semi-concrete interpretation of a caller also descends into the source of the
+    # `CodeInstance`s that caller invokes. Reading a stub's placeholder there would tell it
+    # that the call never returns. Answer as for a `CodeInstance` without source: nothing is
+    # known beyond what the stub already says.
+    function Core.Compiler.concrete_eval_invoke(
+            @nospecialize(interp::EnzymeInterpreter),
+            ci::Core.CodeInstance,
+            argtypes::Vector{Any},
+            parent::Core.Compiler.IRInterpretationState,
+        )
+        if interp.stub_custom_rules && is_custom_rule_stub_ci(ci)
+            effects = Core.Compiler.decode_effects(ci.ipo_purity_bits)
+            return Pair{Any, Tuple{Bool, Bool}}(nothing, (Core.Compiler.is_nothrow(effects), Core.Compiler.is_noub(effects)))
+        end
+        return @invoke Core.Compiler.concrete_eval_invoke(
+            interp::AbstractInterpreter,
+            ci::Core.CodeInstance,
+            argtypes::Vector{Any},
+            parent::Core.Compiler.IRInterpretationState,
+        )
+    end
+else
+    is_custom_rule_stub_ci(::Core.CodeInstance)::Bool = false
 end
 
 end

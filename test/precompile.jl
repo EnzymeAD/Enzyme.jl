@@ -405,6 +405,17 @@ end
                 C.julia_error,
                 (String, LLVM.API.LLVMValueRef, Enzyme.API.ErrorType, Ptr{Cvoid}, LLVM.API.LLVMValueRef, LLVM.API.LLVMBuilderRef, Union{Enzyme.EnzymeContext, Nothing}),
             ),
+            (
+                @static if VERSION >= v"1.12-"
+                    (
+                        (C.Interpreter.try_stub_custom_rule, (C.Interpreter.EnzymeInterpreter, Core.MethodInstance)),
+                        (C.stub_primal_function!, (LLVM.Function, Core.MethodInstance, Type, Core.CodeInstance, Enzyme.EnzymeContext)),
+                        (C.lower_primal_stubs!, (LLVM.Module, UInt, Enzyme.EnzymeContext, LLVM.Function, Nothing)),
+                    )
+                else
+                    ()
+                end
+            )...,
         )
         all_precompiled = all(e -> has_valid_code(e[1], e[2]), entries)
 

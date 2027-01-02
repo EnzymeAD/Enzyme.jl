@@ -150,7 +150,9 @@ end
 # FIXME: Should this take something like PTXCompilerParams/CUDAParams?
 struct PrimalCompilerParams <: AbstractEnzymeCompilerParams
     mode::API.CDerivativeMode
+    stub_custom_rules::Bool
 end
+PrimalCompilerParams(mode::API.CDerivativeMode) = PrimalCompilerParams(mode, true)
 
 function EnzymeCompilerParams(
         TT, mode, width, rt, run_enzyme, abiwrap,
@@ -236,6 +238,14 @@ GPUCompiler.runtime_module(::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
 # both majors; every version split below keys on this one probe.
 const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
 
+# Whether jobs for the host give a function that has a rule a stub instead of inferring it
+# (see `Interpreter.try_stub_custom_rule`). A stub stands for a native entry point of this
+# process, so a package image must not hold one. GPUCompiler 1.x takes no source from a
+# `CodeInstance`: it infers every callee again with `typeinf_code`, whether it has a stub
+# or not.
+host_stub_custom_rules()::Bool =
+    VERSION >= v"1.12-" && HAS_GPUCOMPILER_2 && !generating_output()
+
 @static if HAS_GPUCOMPILER_2
     # Short, deterministic names of the annotations, for `relocation_namespace`.
     function annotation_tag(@nospecialize(T))
@@ -299,7 +309,8 @@ const HAS_GPUCOMPILER_2 = isdefined(GPUCompiler, :cache_owner)
             @nospecialize(job::CompilerJob{<:Any, PrimalCompilerParams})
         )
         default = invoke(GPUCompiler.relocation_namespace, Tuple{CompilerJob}, job)
-        return default * "_primal_" * mode_word(job.config.params.mode)
+        suffix = job.config.params.stub_custom_rules ? "" : "_nostub"
+        return default * "_primal_" * mode_word(job.config.params.mode) * suffix
     end
 
     function GPUCompiler.relocation_namespace(
@@ -413,26 +424,46 @@ if VERSION >= v"1.11.0-DEV.1552"
         last_fwd_rule_world::Union{Nothing, Tuple}
         last_rev_rule_world::Union{Nothing, Tuple}
         last_ina_rule_world::Union{Nothing, Tuple}
+        stub_custom_rules::Bool
     end
 
-    @inline EnzymeCacheToken(method_tables::Tuple, world::UInt, is_forward::Bool, is_reverse::Bool, inactive_rule::Bool) =
+    @inline EnzymeCacheToken(method_tables::Tuple, world::UInt, is_forward::Bool, is_reverse::Bool, inactive_rule::Bool, stub_custom_rules::Bool = false) =
         EnzymeCacheToken(
         method_tables,
         is_forward ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.forward, Tuple{<:EnzymeCore.EnzymeRules.FwdConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}, world)...,) : nothing,
         is_reverse ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.augmented_primal, Tuple{<:EnzymeCore.EnzymeRules.RevConfig, <:Annotation, Type{<:Annotation}, Vararg{Annotation}}, world)...,) : nothing,
-        inactive_rule ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive, Tuple{Vararg{Any}}, world)...,) : nothing
+        inactive_rule ? (Enzyme.Compiler.Interpreter.get_rule_signatures(EnzymeRules.inactive, Tuple{Vararg{Any}}, world)...,) : nothing,
+        stub_custom_rules
     )
+
+    function job_stub_custom_rules(@nospecialize(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}))::Bool
+        host_stub_custom_rules() || return false
+        params = job.config.params
+        if params isa PrimalCompilerParams
+            params.stub_custom_rules || return false
+        elseif params isa EnzymeCompilerParams && params.params isa PrimalCompilerParams
+            params.params.stub_custom_rules || return false
+        end
+        target = job.config.target
+        if target isa EnzymeTarget
+            target = target.target
+        end
+        return target isa GPUCompiler.NativeCompilerTarget
+    end
 
     # The owner of the code instances Enzyme infers for `job`. GPUCompiler asks for it through
     # a hook whose name differs between its majors.
-    enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
-        EnzymeCacheToken(
-        method_tables(_method_table_view(job))::Tuple,
-        job.world,
-        job.config.params.mode == API.DEM_ForwardMode,
-        job.config.params.mode != API.DEM_ForwardMode,
-        true
-    )
+    function enzyme_cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
+        mt_view = _method_table_view(job)
+        return EnzymeCacheToken(
+            method_tables(mt_view)::Tuple,
+            job.world,
+            job.config.params.mode == API.DEM_ForwardMode,
+            job.config.params.mode != API.DEM_ForwardMode,
+            true,
+            job_stub_custom_rules(job) && !Interpreter.has_overlay_methods(mt_view),
+        )
+    end
 
     @static if HAS_GPUCOMPILER_2
         GPUCompiler.cache_owner(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams}) =
@@ -902,7 +933,15 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
             end
         end
 
+        stub_ci = @static if VERSION >= v"1.12-"
+            hasproperty(k, :ci) ? k.ci : Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+        else
+            nothing
+        end
+        is_stub = stub_ci isa Core.CodeInstance && Interpreter.is_custom_rule_stub_ci(stub_ci)
+
         if startswith(llvmfn.name, "japi3") || startswith(llvmfn.name, "japi1") || startswith(llvmfn.name, "jlcapi")
+            @assert !is_stub "Enzyme: unexpected japi/jlcapi signature for custom-rule stub $mi"
             continue
         end
 
@@ -928,7 +967,11 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
             end
         end
 
-        fixup_1p12_sret!(llvmfn)
+        if fresh && is_stub
+            stub_primal_function!(llvmfn, mi, RT, stub_ci, enzyme_ctx)
+        else
+            fixup_1p12_sret!(llvmfn)
+        end
     end
 
     # We explicitly save the type of alloca's before they get lowered
@@ -1753,6 +1796,7 @@ function handleCustom(state::HandlerState, custom, k_name::String, llvmfn::LLVM.
     end
     push!(attributes, StringAttribute("enzyme_math", name))
     if noinl
+        delete!(attributes, :alwaysinline)
         push!(attributes, EnumAttribute(:noinline))
     end
     state.must_wrap |= llvmfn == state.primalf
@@ -2403,7 +2447,7 @@ function nested_codegen!(
     #  - When OrcV2 only use a MaterializationUnit to avoid mutation of the module here
 
     target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
+    params = PrimalCompilerParams(mode, false)
     job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
 
     Enzyme._invoke_current_world(GPUCompiler.prepare_job!, job)
@@ -7207,6 +7251,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             append!(wrapper_f.parameter_attributes[idx], llvmfn.parameter_attributes[idx])
         end
         append!(wrapper_f.function_attributes, llvmfn.function_attributes)
+        delete!(wrapper_f.function_attributes, "enzymejl_primal_stub")
         append!(wrapper_f.return_attributes, llvmfn.return_attributes)
 
         mi, rt = enzyme_custom_extract_mi(primalf)
@@ -7913,6 +7958,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     # an imported cached thunk any more.
     internalize_imported_thunks!(mod)
     strip_custom_rule_attrs!(mod)
+    lower_primal_stubs!(mod, job.world, enzyme_ctx, adjointf, augmented_primalf)
 
     for (fname, lnk) in custom
         haskey(mod.functions, fname) || continue
