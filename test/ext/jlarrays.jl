@@ -21,11 +21,6 @@ The rules sit on the storage-level product LinearAlgebra hands GPU arrays to
 taking wrapper chars from then on), so these tests call `mul!` into an explicit
 buffer and seed the output shadow with ones, which is what `sum(C)` would hand
 back.
-
-The allocating `A * B` isn't tested here. The shadow of the array `similar`
-returns is never zeroed for an AbstractGPUArray, so the reverse pass reads junk
-instead of the incoming cotangent. That affects any rule with a freshly allocated
-output and doesn't happen on CUDA.
 =#
 @testset "GPUArrays linalg rules" begin
     jl(x) = JLArray(x)
@@ -598,14 +593,16 @@ CUDA.
     end
 end
 
-# A view or reshape shares the buffer of its parent and retains it. The shadow view
-# releases the shadow buffer when it is finalized, so the shadow buffer must be retained
-# too (rule for `GPUArrays.retain` in EnzymeGPUArraysExt).
+# `GPUArrays.DataRef` ownership and refcounting rules in `EnzymeGPUArraysExt`:
+# `copy(::DataRef)` (`view`/`reshape`/`reinterpret`), `DataRef(finalizer, ref)`,
+# `unsafe_free!`, and `AbstractGPUArray(undef, ...)`.
 @testset "GPUArrays view and reshape keep the shadow buffer alive" begin
     refcount(a) = a.data.rc.count[]
-    @testset "$name" for (name, f) in (
-            ("view", x -> sum(view(x, 1:2))),
-            ("reshape", x -> sum(reshape(x, 2, :))),
+
+    @testset "$name" for (name, f, exp_dx) in (
+            ("view", x -> sum(view(x, 1:2)), [1.0, 1.0, 0.0, 0.0]),
+            ("reshape", x -> sum(reshape(x, 2, :)), ones(4)),
+            ("reinterpret", x -> sum(reinterpret(Float64, reshape(x, 2, :))), ones(4)),
         )
         x = JLArray(ones(4))
         dx = JLArray(zeros(4))
@@ -613,7 +610,297 @@ end
         GC.gc(true)
         @test refcount(x) == 1
         @test refcount(dx) == 1
-        @test Array(dx) == (name == "view" ? [1.0, 1.0, 0.0, 0.0] : ones(4))
+        @test Array(dx) == exp_dx
+
+        x2 = JLArray(ones(4))
+        dx2 = JLArray(collect(1.0:4.0))
+        df = autodiff(Forward, f, Duplicated(x2, dx2))[1]
+        GC.gc(true)
+        @test refcount(x2) == 1
+        @test refcount(dx2) == 1
+        @test df == dot(exp_dx, 1.0:4.0)
+    end
+
+    @testset "constant with runtime activity (#3370)" begin
+        for f in (
+                p -> sum(reshape(p.c, 2, :)) * sum(p.x),
+                p -> sum(view(p.c, 1:2)) * sum(p.x),
+            )
+            c, x, dx = JLArray(ones(4)), JLArray(ones(2)), JLArray(zeros(2))
+            autodiff(
+                set_runtime_activity(Reverse), f, Active,
+                Duplicated((; c, x), (; c, x = dx)),
+            )
+            GC.gc(true)
+            @test refcount(c) == 1
+
+            c2, x2, dx2 = JLArray(ones(4)), JLArray(ones(2)), JLArray(ones(2))
+            autodiff(
+                set_runtime_activity(Forward), f,
+                Duplicated((; c = c2, x = x2), (; c = c2, x = dx2)),
+            )
+            GC.gc(true)
+            @test refcount(c2) == 1
+        end
+
+        # Statically `Const` GPU array under runtime activity (including `Flux.gradient`
+        # closure-captured inputs).
+        f_const(a, x) = a * sum(reshape(x, 2, :))
+        c = JLArray(ones(4))
+        res = autodiff(set_runtime_activity(Reverse), f_const, Active, Active(2.0), Const(c))
+        GC.gc(true)
+        @test res[1][1] == 4.0
+        @test refcount(c) == 1
+
+        c2 = JLArray(ones(4))
+        autodiff(set_runtime_activity(Forward), f_const, Duplicated(2.0, 1.0), Const(c2))
+        GC.gc(true)
+        @test refcount(c2) == 1
+
+        W, dW = JLArray(ones(2, 2)), JLArray(zeros(2, 2))
+        cx = JLArray(ones(4))
+        g_mm(M, b) = sum(M * reshape(b, 2, :))
+        autodiff(set_runtime_activity(Reverse), g_mm, Active, Duplicated(W, dW), Const(cx))
+        GC.gc(true)
+        @test refcount(cx) == 1
+        @test refcount(W) == 1
+        @test refcount(dW) == 1
+        @test Array(dW) == fill(2.0, 2, 2)
+
+        c3 = JLArray(ones(4))
+        W2, dW2 = JLArray(ones(2, 2)), JLArray(zeros(2, 2))
+        h_cap(M) = sum(M * reshape(c3, 2, :))
+        autodiff(set_runtime_activity(Reverse), Const(h_cap), Active, Duplicated(W2, dW2))
+        GC.gc(true)
+        @test refcount(c3) == 1
+        @test Array(dW2) == fill(2.0, 2, 2)
+
+        # Without runtime activity, creating an active view of a `Const` array must error
+        # without leaking a refcount on `c4`.
+        c4 = JLArray(ones(4))
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+            Reverse, f_const, Active, Active(2.0), Const(c4),
+        )
+        GC.gc(true)
+        @test refcount(c4) == 1
+    end
+
+    @testset "batched reshape" begin
+        f_b(p) = sum(reshape(p.c, 2, :)) * sum(p.x)
+        c, x = JLArray(ones(4)), JLArray(ones(2))
+        dc2, dx1, dx2 = JLArray(ones(4)), JLArray(ones(2)), JLArray(ones(2))
+        autodiff(
+            set_runtime_activity(Forward), f_b,
+            BatchDuplicated((; c, x), ((; c, x = dx1), (; c = dc2, x = dx2))),
+        )
+        GC.gc(true)
+        @test refcount(c) == 1
+        @test refcount(dc2) == 1
+
+        c_r, x_r = JLArray(ones(4)), JLArray(ones(2))
+        dc2_r, dx1_r, dx2_r = JLArray(zeros(4)), JLArray(zeros(2)), JLArray(zeros(2))
+        autodiff(
+            set_runtime_activity(Reverse), f_b, Active,
+            BatchDuplicated(
+                (; c = c_r, x = x_r),
+                ((; c = c_r, x = dx1_r), (; c = dc2_r, x = dx2_r)),
+            ),
+        )
+        GC.gc(true)
+        @test refcount(c_r) == 1
+        @test refcount(dc2_r) == 1
+    end
+
+    @testset "forward shadow-only return" begin
+        fwd_reshape_only(c, dc) =
+            autodiff(Forward, a -> reshape(a, 2, :), Duplicated, Duplicated(c, dc))[1]
+        c, dc = JLArray(ones(4)), JLArray(ones(4))
+        sh = fwd_reshape_only(c, dc)
+        GC.gc(true)
+        @test refcount(c) == 1
+        @test refcount(dc) == 2
+        sh = nothing
+        GC.gc(true)
+        @test refcount(c) == 1
+        @test refcount(dc) == 1
+    end
+
+    @testset "unsafe_free! in forward and reverse mode" begin
+        function free_view(a)
+            v = reshape(a, 2, :)
+            s = sum(v)
+            JLArrays.GPUArrays.unsafe_free!(v)
+            return s
+        end
+
+        # Forward mode releases both primal and shadow handles immediately (no GC needed).
+        x, dx = JLArray(ones(4)), JLArray(collect(1.0:4.0))
+        df = autodiff(Forward, free_view, Duplicated(x, dx))[1]
+        @test df == 10.0
+        @test refcount(x) == 1
+        @test refcount(dx) == 1
+        GC.gc(true)
+        @test refcount(x) == 1
+        @test refcount(dx) == 1
+
+        c, y, dy = JLArray(ones(4)), JLArray(ones(2)), JLArray(ones(2))
+        function free_const_view(p)
+            v = reshape(p.c, 2, :)
+            s = sum(v) * sum(p.x)
+            JLArrays.GPUArrays.unsafe_free!(v)
+            return s
+        end
+        autodiff(
+            set_runtime_activity(Forward), free_const_view,
+            Duplicated((; c, x = y), (; c, x = dy)),
+        )
+        @test refcount(c) == 1
+        GC.gc(true)
+        @test refcount(c) == 1
+
+        xb, dxb1, dxb2 = JLArray(ones(4)), JLArray(ones(4)), JLArray(fill(2.0, 4))
+        dfb = autodiff(Forward, free_view, BatchDuplicated(xb, (dxb1, dxb2)))[1]
+        @test Tuple(dfb) == (4.0, 8.0)
+        @test refcount(xb) == 1
+        @test refcount(dxb1) == 1
+        @test refcount(dxb2) == 1
+
+        # Reverse mode defers freeing so the reverse pass can still access primal/shadow.
+        xr, dxr = JLArray(ones(4)), JLArray(zeros(4))
+        autodiff(Reverse, free_view, Active, Duplicated(xr, dxr))
+        @test Array(dxr) == ones(4)
+        GC.gc(true)
+        @test refcount(xr) == 1
+        @test refcount(dxr) == 1
+
+        function free_tmp_matmul(A, B)
+            tmp = similar(A)
+            mul!(tmp, A, B)
+            s = sum(tmp)
+            JLArrays.GPUArrays.unsafe_free!(tmp)
+            return s
+        end
+        A, dA = JLArray(ones(2, 2)), JLArray(zeros(2, 2))
+        B, dB = JLArray(fill(2.0, 2, 2)), JLArray(zeros(2, 2))
+        autodiff(Reverse, free_tmp_matmul, Active, Duplicated(A, dA), Duplicated(B, dB))
+        @test Array(dA) == fill(4.0, 2, 2)
+        @test Array(dB) == fill(2.0, 2, 2)
+        GC.gc(true)
+        @test refcount(A) == 1 && refcount(dA) == 1
+        @test refcount(B) == 1 && refcount(dB) == 1
+
+        function free_const_tmp_matmul(A, C)
+            tmp = copy(C)
+            out = similar(A)
+            mul!(out, A, tmp)
+            s = sum(out)
+            JLArrays.GPUArrays.unsafe_free!(tmp)
+            JLArrays.GPUArrays.unsafe_free!(out)
+            return s
+        end
+        A2, dA2 = JLArray(ones(2, 2)), JLArray(zeros(2, 2))
+        C2 = JLArray(fill(3.0, 2, 2))
+        autodiff(Reverse, free_const_tmp_matmul, Active, Duplicated(A2, dA2), Const(C2))
+        @test Array(dA2) == fill(6.0, 2, 2)
+        GC.gc(true)
+        @test refcount(C2) == 1
+    end
+
+    @testset "fresh AbstractGPUArray(undef, ...) allocations" begin
+        struct UndefMixedEl
+            x::Float64
+            n::Int
+        end
+
+        x, dx = JLArray(collect(1.0:4.0)), JLArray(ones(4))
+        dval, val = autodiff(ForwardWithPrimal, a -> similar(a), Duplicated, Duplicated(x, dx))
+        @test val.data !== dval.data
+        @test val.data.rc !== dval.data.rc
+        @test val.data.rc.count !== dval.data.rc.count
+        @test val.data.rc.obj !== dval.data.rc.obj
+        @test refcount(val) == 1
+        @test refcount(dval) == 1
+        @test Array(dval) == zeros(4)
+
+        d0, v0 = autodiff(ForwardWithPrimal, () -> JLArray{Float64, 0}(undef), Duplicated)
+        @test Array(d0)[] == 0.0
+        @test v0.data.rc.count !== d0.data.rc.count
+        @test refcount(v0) == 1 && refcount(d0) == 1
+
+        de, ve = autodiff(ForwardWithPrimal, () -> JLArray{Float64, 1}(undef, 0), Duplicated)
+        @test length(de) == 0
+        @test ve.data.rc.count !== de.data.rc.count
+        @test refcount(ve) == 1 && refcount(de) == 1
+
+        dm, vm = autodiff(ForwardWithPrimal, () -> JLArray{UndefMixedEl, 1}(undef, 3), Duplicated)
+        @test all(e -> e.x == 0.0 && e.n == 0, Array(dm))
+        @test refcount(vm) == 1 && refcount(dm) == 1
+
+        val = dval = v0 = d0 = ve = de = vm = dm = nothing
+        GC.gc(true)
+    end
+
+    @testset "direct DataRef(finalizer, ref)" begin
+        freed_log = Any[]
+        fin = obj -> push!(freed_log, obj)
+
+        b1, db1 = [1.0, 2.0], [3.0, 4.0]
+        dd, d = autodiff(
+            ForwardWithPrimal, JLArrays.GPUArrays.DataRef, Duplicated,
+            Const(fin), Duplicated(b1, db1),
+        )
+        @test d.rc !== dd.rc
+        @test d.rc.count !== dd.rc.count
+        @test d.rc.count[] == 1 && dd.rc.count[] == 1
+        JLArrays.GPUArrays.unsafe_free!(d)
+        JLArrays.GPUArrays.unsafe_free!(dd)
+        @test length(freed_log) == 2 && freed_log[1] === b1 && freed_log[2] === db1
+
+        # Aliased primal/shadow under runtime activity share one RefCounted so `fin` runs once.
+        empty!(freed_log)
+        b2 = [1.0, 2.0]
+        dd2, d2 = autodiff(
+            set_runtime_activity(ForwardWithPrimal), JLArrays.GPUArrays.DataRef,
+            Duplicated, Const(fin), Duplicated(b2, b2),
+        )
+        @test d2 !== dd2 && d2.rc === dd2.rc && d2.rc.count[] == 2
+        JLArrays.GPUArrays.unsafe_free!(d2)
+        @test isempty(freed_log) && d2.rc.count[] == 1
+        JLArrays.GPUArrays.unsafe_free!(dd2)
+        @test length(freed_log) == 1 && freed_log[1] === b2
+
+        # BatchDuplicated with lane 2 aliased to primal and lane 3 aliased to lane 1.
+        empty!(freed_log)
+        b3, db3 = [1.0], [2.0]
+        dd3s, d3 = autodiff(
+            set_runtime_activity(ForwardWithPrimal), JLArrays.GPUArrays.DataRef,
+            BatchDuplicated, Const(fin), BatchDuplicated(b3, (db3, b3, db3)),
+        )
+        @test d3.rc === dd3s[2].rc && d3.rc.count[] == 2
+        @test dd3s[1].rc === dd3s[3].rc && dd3s[1].rc !== d3.rc && dd3s[1].rc.count[] == 2
+        JLArrays.GPUArrays.unsafe_free!(d3)
+        foreach(JLArrays.GPUArrays.unsafe_free!, dd3s)
+        @test length(freed_log) == 2
+
+        # Const without runtime activity throws cleanly without invoking `fin`.
+        empty!(freed_log)
+        b4 = [1.0, 2.0]
+        @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(
+            ForwardWithPrimal, JLArrays.GPUArrays.DataRef, Duplicated,
+            Const(fin), Const(b4),
+        )
+        @test isempty(freed_log)
+
+        # Reverse mode through `DataRef(nothing, x)` and `unsafe_free!`.
+        function rev_dataref(x)
+            r = JLArrays.GPUArrays.DataRef(nothing, x)
+            s = sum(r[])
+            JLArrays.GPUArrays.unsafe_free!(r)
+            return s
+        end
+        xr, dxr = [1.0, 2.0, 3.0], zeros(3)
+        autodiff(Reverse, rev_dataref, Active, Duplicated(xr, dxr))
+        @test dxr == ones(3)
     end
 end
 
