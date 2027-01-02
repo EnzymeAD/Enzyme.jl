@@ -1178,14 +1178,32 @@ end
     enq_work_fwd(B, orig, gutils, normalR, shadowR)
 end
 
-function find_match(mod, name)
-    for f in mod.functions
-        at = get(f.function_attributes, "enzyme_math", nothing)
-        if at !== nothing && at.value == name
-            return f
-        end
+function call_task_runtime!(
+        B::LLVM.IRBuilder,
+        orig::LLVM.CallInst,
+        gutils::GradientUtils,
+        @nospecialize(f),
+        shadowtask::LLVM.Value,
+    )
+    mod = orig.parent.parent.parent
+    mode = get_mode(gutils)
+    funcspec = my_methodinstance(
+        mode == API.DEM_ForwardMode ? Forward : Reverse,
+        typeof(f),
+        Tuple{Task},
+        enzyme_world(),
+    )
+    fn = invoke_codegen!(mode, mod, funcspec)
+    args = if has_gcstack_arg(fn)
+        LLVM.Value[emit_pgcstack(B), shadowtask]
+    else
+        LLVM.Value[shadowtask]
     end
-    return nothing
+    cal = LLVM.call!(B, fn.function_type, fn, args)
+    debug_from_orig!(gutils, cal, orig)
+    cal.callconv = fn.callconv
+    copy_abi_attrs!(cal, fn)
+    return cal
 end
 
 @register_rev function enq_work_rev(B, orig, gutils, tape)
@@ -1195,24 +1213,11 @@ end
             is_constant_value(gutils, origops[1])
         return nothing
     end
-    mod = orig.parent.parent.parent
-    waitfn = find_match(mod, "jl_wait")
-    if waitfn === nothing
-        emit_error(
-            B,
-            orig,
-            "Enzyme: could not find jl_wait fn to create shadow of jl_enq_work",
-        )
-        return nothing
-    end
-    @assert waitfn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
     if get_width(gutils) > 1
         shadowtask = extract_value!(B, shadowtask, 0)
     end
-    cal = LLVM.call!(B, waitfn.function_type, waitfn, [shadowtask])
-    debug_from_orig!(gutils, cal, orig)
-    cal.callconv = orig.callconv
+    call_task_runtime!(B, orig, gutils, Base._wait, shadowtask)
     return nothing
 end
 
@@ -1265,23 +1270,10 @@ end
             is_constant_value(gutils, origops[1])
         return nothing
     end
-    mod = orig.parent.parent.parent
-    enq_work_fn = find_match(mod, "jl_enq_work")
-    if enq_work_fn === nothing
-        emit_error(
-            B,
-            orig,
-            "Enzyme: could not find jl_enq_work fn to create shadow of wait",
-        )
-        return nothing
-    end
-    @assert enq_work_fn !== nothing
     shadowtask = lookup_value(gutils, invert_pointer(gutils, origops[1], B), B)
     if get_width(gutils) > 1
         shadowtask = extract_value!(B, shadowtask, 0)
     end
-    cal = LLVM.call!(B, enq_work_fn.function_type, enq_work_fn, [shadowtask])
-    debug_from_orig!(gutils, cal, orig)
-    cal.callconv = orig.callconv
+    call_task_runtime!(B, orig, gutils, Base.enq_work, shadowtask)
     return nothing
 end
