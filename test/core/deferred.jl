@@ -74,4 +74,16 @@ using Enzyme, Test
         @test res ≈ -sin(3.1)
     end
 
+    # `autodiff_deferred` in a function differentiated by a deferred job, i.e. a request in
+    # the primal module of a job compiled on behalf of another one (JuliaGPU/GPUCompiler.jl#629)
+    @testset "Deferred in deferred (third order)" begin
+        f4(x) = x * x * x * x
+        df4(x) = autodiff_deferred(Forward, Const(f4), Duplicated, Duplicated(x, 1.0))[1]
+        ddf4(x) = autodiff_deferred(Reverse, Const(df4), Active, Active(x))[1][1]
+        # needs a GPUCompiler that resolves deferred requests in nested jobs
+        nested = Enzyme.Compiler.GPUCOMPILER_RESOLVES_NESTED_DEFERRED
+        @test autodiff(Forward, Const(ddf4), Duplicated, Duplicated(2.0, 1.0))[1] ≈ 48.0 skip = !nested
+        @test autodiff(Reverse, Const(ddf4), Active, Active(2.0))[1][1] ≈ 48.0 skip = !nested
+    end
+
 end # testset "deferred"
