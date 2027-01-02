@@ -3671,6 +3671,7 @@ function removeDeadArgs!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing
     end
     propagate_returned!(mod)
     pre_attr!(mod, RunAttributor[])
+    apply_readonly_memory_attrs!(mod)
     if RunAttributor[]
         API.EnzymeDetectReadonlyOrThrow(mod)
         LLVM.@dispose pb = PassBuilder() begin

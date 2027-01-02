@@ -864,6 +864,126 @@ function nested_codegen!(mode::API.CDerivativeMode, mod::LLVM.Module, @nospecial
 end
 
 
+"""
+    type_cannot_hold_pointer(T) -> Bool
+
+Whether a value of Julia type `T` cannot contain a raw or GC pointer (mirroring
+`ReadOnlyOrThrowDetector::typeCannotHoldPointer`), so a function returning `T`
+cannot hand back a pointer to memory it allocated and wrote.
+"""
+function type_cannot_hold_pointer(@nospecialize(T))::Bool
+    T === Nothing && return true
+    T isa DataType || return false
+    Base.issingletontype(T) && return true
+    T <: Base.IEEEFloat && return true
+    if T === Bool || T <: Base.BitSigned || T <: Base.BitUnsigned
+        return Core.sizeof(T) < Core.sizeof(Ptr{Cvoid})
+    end
+    Base.isbitstype(T) || return false
+    Base.isprimitivetype(T) && return false
+    for fT in fieldtypes(T)
+        type_cannot_hold_pointer(fT) || return false
+    end
+    return true
+end
+
+"""
+    apply_julia_effects!(fn, RT, ci; readonly_rule = false)
+
+Propagate Julia's inferred `Core.Compiler.Effects` (`ci.ipo_purity_bits`) and
+`EnzymeRules.has_readonly_rule` onto `fn` as `enzyme_ReadOnlyOrThrow` /
+`enzyme_LocalReadOnlyOrThrow` function attributes.
+"""
+function apply_julia_effects!(
+        fn::LLVM.Function,
+        @nospecialize(RT::Type),
+        @nospecialize(ci);
+        readonly_rule::Bool = false,
+    )
+    effect_free = false
+    if ci isa Core.CodeInstance && ci.ipo_purity_bits != 0
+        eff = Core.Compiler.decode_effects(ci.ipo_purity_bits)
+        effect_free = Core.Compiler.is_effect_free(eff) && Core.Compiler.is_notaskstate(eff)
+    end
+    (readonly_rule || effect_free) || return nothing
+
+    is_japi = startswith(fn.name, "japi3") || startswith(fn.name, "japi1") || startswith(fn.name, "jlcapi")
+    _, sret, _ = get_return_info(RT)
+    local_only = readonly_rule ||
+        is_japi ||
+        sret !== nothing ||
+        has_gcstack_arg(fn) ||
+        !type_cannot_hold_pointer(RT)
+
+    fattrs = fn.function_attributes
+    if local_only
+        if !haskey(fattrs, "enzyme_ReadOnlyOrThrow")
+            push!(fattrs, LLVM.StringAttribute("enzyme_LocalReadOnlyOrThrow"))
+        end
+    else
+        delete!(fattrs, "enzyme_LocalReadOnlyOrThrow")
+        push!(fattrs, LLVM.StringAttribute("enzyme_ReadOnlyOrThrow"))
+    end
+    return nothing
+end
+
+"""
+    apply_readonly_memory_attrs!(fn::LLVM.Function)
+
+Translate `enzyme_ReadOnlyOrThrow` / `enzyme_LocalReadOnlyOrThrow` on a Julia
+function (`enzymejl_mi`) into LLVM `memory(...)` (LLVM 16+) and parameter
+`readonly` attributes, mirroring `ReadOnlyOrThrowDetector::addReadOnlyOrThrowAttributes()`.
+
+Enzyme's C++ `ReadOnlyOrThrowDetector` skips functions that already carry
+`enzyme_ReadOnlyOrThrow` / `enzyme_LocalReadOnlyOrThrow` (as well as empty
+declarations), so applying the corresponding LLVM attributes here ensures LLVM
+alias analysis, `overwritten(config)`, and downstream passes see the read-only
+guarantee on both defined functions and external/native declarations while
+preserving `inaccessiblemem: readwrite` for GC safepoints and exceptions.
+"""
+function apply_readonly_memory_attrs!(fn::LLVM.Function)
+    fattrs = fn.function_attributes
+    (haskey(fattrs, "enzyme_ReadOnlyOrThrow") || haskey(fattrs, "enzyme_LocalReadOnlyOrThrow")) || return nothing
+    haskey(fattrs, "enzymejl_mi") || return nothing
+    if startswith(fn.name, "japi3") || startswith(fn.name, "japi1") || startswith(fn.name, "jlcapi")
+        return nothing
+    end
+
+    gc_idx = has_gcstack_arg(fn) ? gcstack_arg_index(fn) : 0
+    has_write_arg = gc_idx != 0
+    for (i, p) in enumerate(fn.parameters)
+        p.value_type isa LLVM.PointerType || continue
+        pattrs = fn.parameter_attributes[i]
+        if i == gc_idx ||
+                haskey(pattrs, :sret) ||
+                haskey(pattrs, "enzymejl_returnRoots") ||
+                haskey(pattrs, "enzymejl_sret_union_bytes")
+            has_write_arg = true
+            continue
+        end
+        if haskey(pattrs, :readnone) || haskey(pattrs, :readonly) || haskey(pattrs, :writeonly)
+            continue
+        end
+        push!(pattrs, EnumAttribute(:readonly))
+    end
+
+    @static if LLVM.version() >= v"16"
+        derived = LLVM.MemoryEffects(:read) | LLVM.MemoryEffects(inaccessiblemem = :readwrite)
+        if has_write_arg
+            derived |= LLVM.MemoryEffects(argmem = :readwrite)
+        end
+        fn.memory_effects = LLVM.MemoryEffects(fn.memory_effects) & derived
+    end
+    return nothing
+end
+
+function apply_readonly_memory_attrs!(mod::LLVM.Module)
+    for fn in mod.functions
+        apply_readonly_memory_attrs!(fn)
+    end
+    return nothing
+end
+
 function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeContext)
     for (mi, k) in meta.compiled
         k_name = GPUCompiler.safe_name(k.specfunc)
@@ -892,9 +1012,13 @@ function prepare_llvm(interp, mod::LLVM.Module, job, meta, enzyme_ctx::EnzymeCon
             StringAttribute("enzymejl_rt", string(convert(UInt, unsafe_to_pointer(RT)))),
         )
         let simp_spec = Interpreter.simplify_kw(mi.specTypes)
-            if cached_has_readonly_rule(simp_spec, job.world)
-                push!(attributes, LLVM.StringAttribute("enzyme_LocalReadOnlyOrThrow"))
-            end
+            ci = hasproperty(k, :ci) ? k.ci : Core.Compiler.get(Core.Compiler.code_cache(interp), mi, nothing)
+            apply_julia_effects!(
+                llvmfn,
+                RT,
+                ci;
+                readonly_rule = cached_has_readonly_rule(simp_spec, job.world),
+            )
             if cached_has_attribute_preserving_rule(simp_spec, job.world)
                 # The rule accesses no more than the body does, so Enzyme may keep
                 # inferring the function's full parameter attributes from the body.
@@ -6530,6 +6654,18 @@ function lower_convention(
         if prev.kind == "enzyme_no_escaping_allocation"
             push!(attributes, prev)
         end
+        if prev.kind == "enzyme_LocalReadOnlyOrThrow"
+            if !haskey(attributes, "enzyme_ReadOnlyOrThrow")
+                push!(attributes, prev)
+            end
+        end
+        if prev.kind == "enzyme_ReadOnlyOrThrow"
+            if sret_union || haskey(attributes, "enzyme_LocalReadOnlyOrThrow")
+                push!(attributes, StringAttribute("enzyme_LocalReadOnlyOrThrow"))
+            else
+                push!(attributes, prev)
+            end
+        end
     end
 
     verifier_msg = verification_error(wrapper_f)
@@ -7597,6 +7733,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         Ty = eltype(FT)
         reg = active_reg(Ty, job.world)
         if reg == DupState || reg == MixedState
+            apply_readonly_memory_attrs!(mod)
             API.EnzymeDetectReadonlyOrThrow(mod)
             sret_allocas = LLVM.AllocaInst[]
             swiftself = has_swiftself(primalf)
@@ -7798,6 +7935,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         erase_memcpy_from_undef!(mod)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         force_recompute!(mod)
+        apply_readonly_memory_attrs!(mod)
         API.EnzymeDetectReadonlyOrThrow(mod)
 
         adjointf, augmented_primalf, TapeType = enzyme!(
